@@ -1,0 +1,19 @@
+[Unit]
+# Runs beside each bluebinder start (wanted by it, not ordered after it): when the kernel's HCI
+# Reset timed out while the HAL was still loading the chip's firmware, or the HAL failed to start
+# the chip (its reset GPIO held by the btpower driver), it restarts bluebinder once the HAL is
+# ready, at most 3 times in a row (bt-hci-retry.py; docs/stage4-hardware.md, item 2)
+Description=Restart bluebinder after a failed cold start
+DefaultDependencies=no
+After=giuliac-vhci.service
+PartOf=bluebinder.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/giuliac/bt-hci-retry.py
+TimeoutStartSec=60
+# The restart it asks for stops it too (PartOf), which is not a failure
+SuccessExitStatus=SIGTERM
+
+[Install]
+WantedBy=bluebinder.service

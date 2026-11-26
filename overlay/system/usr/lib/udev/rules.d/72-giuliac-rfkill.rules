@@ -1,0 +1,6 @@
+# No seat ACL on /dev/rfkill (systemd's 70-uaccess.rules tags it; 73-seat-late.rules applies the
+# tag, so it has to go before that). With write access, ayatana-indicator-bluetooth's toggle blocks
+# every Bluetooth rfkill switch, bt_power included, which cuts the chip's power behind the
+# Android HAL; without it, the toggle sets BlueZ's Powered (docs/stage4-hardware.md, item 2).
+# The root daemons (urfkill, NetworkManager, bluebinder) are not affected.
+KERNEL=="rfkill", SUBSYSTEM=="misc", TAG-="uaccess"

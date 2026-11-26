@@ -86,6 +86,17 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTI_SO" >"$OUT/qti.so"
 python3 -I "$ROOT/tools/patch-qti-ringback.py" "$OUT/qti.so" "$GEN/$QTI_SO"
 chmod 644 "$GEN/$QTI_SO"
 rm -f "$OUT/qti.so"
+# hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it comes
+# from the same kernel build as boot.img (tools/build-kernel.sh); its symbol checksums match
+# the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). Debug info stripped only.
+VHCI=$ROOT/out/kernel/drivers/bluetooth/hci_vhci.ko
+[ -f "$VHCI" ] || { echo "no $VHCI: run tools/build-kernel.sh" >&2; exit 1; }
+KREL=$(cat "$ROOT/out/kernel/include/config/kernel.release")
+strings "$VHCI" | grep -q "^vermagic=$KREL " ||
+	{ echo "hci_vhci.ko is not from kernel $KREL" >&2; exit 1; }
+mkdir -p "$GEN/usr/lib/modules/giuliac"
+"$T/toolchain/clang-r563880c/bin/llvm-strip" --strip-debug -o "$GEN/usr/lib/modules/giuliac/hci_vhci.ko" "$VHCI"
+chmod 644 "$GEN/usr/lib/modules/giuliac/hci_vhci.ko"
 
 # umask 022: directories that tar creates for overlay files get 0755 (with this computer's
 # umask 002 they were group-writable, and sshd's StrictModes then refused the key in

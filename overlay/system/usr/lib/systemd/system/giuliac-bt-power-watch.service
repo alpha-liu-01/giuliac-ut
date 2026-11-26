@@ -1,0 +1,14 @@
+[Unit]
+# The Bluetooth toggle and flight mode also block bt_power, which cuts the chip's power behind
+# the Android HAL; on the unblock this restarts bluebinder so the HAL loads the chip again
+# (bt-power-watch.py; docs/stage4-hardware.md, item 2)
+Description=Restart bluebinder when the Bluetooth chip is powered again
+After=giuliac-vhci.service
+
+[Service]
+ExecStart=/usr/libexec/giuliac/bt-power-watch.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -28,7 +28,7 @@ From stage 2 and the maintainer:
 | USB | networking, ssh and adb (`giuliac_dev`, development images); MTP untested |
 | Storage | userdata grown to the whole partition (stage 2) |
 | **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound and ringback, SMS, MMS (Wi-Fi on or off) work (item 1); other call audio routes, SIM 2 open |
-| Bluetooth | not working |
+| **Bluetooth** | adapter, toggle, flight mode, earbuds (media) and keyboard work (item 2); call audio over Bluetooth: item 3 |
 | Haptics | not working |
 | Fingerprint | `biometryd.service` fails |
 | AppArmor | `apparmor.service` fails |
@@ -38,8 +38,9 @@ From stage 2 and the maintainer:
 
 1. Baseband: modem, SIM, IMEI, calls, SMS, data, VoLTE, MMS (Fizz, Canada; stone's notes for the
    same carrier).
-2. Audio beyond the speaker: earpiece, microphones, call audio, headsets.
-3. Bluetooth.
+2. Bluetooth (moved ahead of audio on 2026-11-26: much of the audio testing needs Bluetooth
+   devices).
+3. Audio beyond the speaker: earpiece, microphones, call audio, headsets.
 4. Haptics.
 5. Sensors and rotation, proximity, GNSS.
 6. Fingerprint (`biometryd`).
@@ -442,6 +443,8 @@ Results (2026-11-26):
   the service put them back on NetworkManager's state change, at 646 s the 15 s check found
   them missing again ("routes missing, putting them back") and restored them. All four in place
   afterwards, Wi-Fi the default route.
+- Image with the changed service: `ubuntu.img` `a7c8cf39...`, `userdata-ut.img` `4f9545b0...`, sent.
+- After installing it and rebooting (the maintainer): MMS works with Wi-Fi switched off and on.
 
 To check after the reboot:
 1. `/odm/lib64/libcom.android.tethering.connectivity_native.so` exists (host and container),
@@ -458,9 +461,268 @@ Image (2026-11-26) adding `binder.d/qti.conf`, `qcrilam-bridge.py` with
 phablet's user unit and logs both slots connected; audiosystem-passthrough-qti is skipped, not
 failed; IMS registers by itself (may take minutes); a call has sound.
 
-Still open in item 1: SMS (over IMS now), MMS, call audio on other routes (speaker, USB,
-Bluetooth: may overlap item 2), the second SIM slot, the IMS extension's reply parsing
-(upstream).
+Still open in item 1 (updated 2026-11-26): call audio on other routes (speaker, USB,
+Bluetooth: items 2 and 3), the second SIM slot, USB cable detection at full charge and the adb
+start race (section "Ringback tone left on, and the USB mode lost"), the upstream reports (the
+IMS extension's reply parsing and ringback values, telephony-service's agent after an ofono
+restart).
+
+## 2. Bluetooth
+
+Goal: BlueZ has a powered adapter; it scans, pairs and connects; audio devices (A2DP for media,
+HFP for calls), input devices (controllers, keyboards) work; the address stays the same across
+boots; the Settings toggle turns it off and on.
+
+How it works on Halium (stone's `roadmap-hardware.md` item 6): the Android Bluetooth HAL runs in
+the container and owns the chip. `bluebinder` connects to the HAL over binder and gives its HCI
+traffic to the Linux Bluetooth stack through a virtual HCI device, `/dev/vhci` (HCI: the
+Host Controller Interface, the command and event protocol between a Bluetooth host and its
+controller chip). BlueZ (`bluetoothd`) then drives that device like any adapter, and PulseAudio's
+bluez modules do the audio.
+
+What is seen (the maintainer, 2026-11-26): Bluetooth is completely dead.
+
+On the phone (2026-11-26):
+- `/dev/vhci` does not exist. `bluebinder.service` is in a restart loop (counter past 3150):
+  "Failed to open /dev/vhci device", systemd `Error: 19 (No such device)`, result `protocol`.
+  The HAL side is fine: bluebinder logged "Connected to HIDL bluetooth service".
+- `bluetooth.service` (BlueZ 5.85) is running, with no adapter.
+- The kernel has `CONFIG_BT_HCIVHCI=m`, but the stock modules on `system_dlkm`
+  (`lib/modules/android16-6.1/`) include `bluetooth.ko`, `btqca.ko` and `hci_uart.ko`, not
+  `hci_vhci.ko`: Android does not use it. The stock `bluetooth.ko` is loaded by 3.7 s into the
+  boot, before the container starts (5.4 s).
+- `rfkill`: `bt_power` (the chip's power driver), not blocked.
+- PulseAudio already loads `module-bluez5-discover` (`profile=a2dp_sink headset=auto
+  enable_msbc=false`, the fake SCO sink and source) and `module-bluetooth-policy`.
+
+Fix: our kernel build already makes `hci_vhci.ko` (`out/kernel/drivers/bluetooth/`).
+- Its vermagic is the running kernel's (`6.1.175-halium-g401c752bf56d`).
+- It imports 54 versioned symbols. The 8 from `bluetooth.ko` (`hci_register_dev`,
+  `hci_recv_frame` and so on) have the same checksums as the stock `bluetooth.ko`'s exports,
+  and the other 46 match the running kernel's `Module.symvers`. Our build's `bluetooth.ko` and
+  the stock one export identical checksums. (Checked by reading `__versions` and `__kcrctab`.)
+- `tools/build-rootfs.sh` copies it, debug info stripped (550 KB to 41 KB), to
+  `/usr/lib/modules/giuliac/hci_vhci.ko`. It refuses to build if the module's vermagic is not
+  the kernel release of `out/kernel`, the same build `boot.img` is made from. So a new kernel
+  means a new root filesystem.
+- `giuliac-vhci.service` (wanted by `bluebinder.service`, before it, after
+  `lxc-android-config.service`) waits up to 30 s for `/sys/module/bluetooth`, then `insmod`s it.
+  Skipped if `/dev/vhci` already exists.
+
+Live test (2026-11-26, the module pushed to `/home/phablet` and loaded by hand):
+- `insmod` returned 0, `/dev/vhci` appeared (`10, 137`). The next bluebinder start: "Turning
+  bluetooth on", "Bluetooth binder initialized successfully", "Successfully initialized vhci
+  bluetooth"; the service is active.
+- `hci0`: bus Virtual, Qualcomm (29), HCI and LMP 5.4, name "OnePlus Ace 5", class Phone /
+  Smart phone, `UP RUNNING`. BlueZ: powered, pairable. A second rfkill switch `hci0` appeared.
+- The address the controller reports is `persist.vendor.service.bdroid.bdaddr` byte-reversed,
+  as on stone (the HAL stores it that way). To watch: stone's address changed after some days
+  (stone `roadmap-hardware-2.md` item 13).
+- A 12-second scan found 10 devices, LE and BR/EDR.
+- The stripped copy, swapped in for the full one (bluebinder stopped, `rmmod`, `insmod`,
+  bluebinder started): same result.
+- Image with `hci_vhci.ko` and `giuliac-vhci.service`: `ubuntu.img` `af62878c...`,
+  `userdata-ut.img` `57f6adda...` (module 41080 bytes, mode 0644, and the unit's link in
+  `bluebinder.service.wants`, both checked in the image); sent, checksum matched on the phone.
+
+### First start after a cold boot (2026-11-26, image `af62878c...`)
+
+What is seen (the maintainer): after the reboot, Bluetooth stays "not discoverable", and the
+toggle turns itself off a few seconds after it is switched on.
+
+From the journal of that boot:
+- `giuliac-vhci.service` loaded the module at 5.36 s; bluebinder started at 5.42 s and created
+  its device (7.46 s), then asked the HAL to start the chip ("Turning bluetooth on").
+- 8.15 s: btpower powers the chip off and on; the HAL loads the firmware.
+- 9.48 s: `Bluetooth: hci0: Opcode 0x0c03 failed: -110`. When a new HCI device is registered,
+  the kernel powers it on at once, starting with HCI Reset (opcode 0x0c03), and waits 2 s for
+  the answer. bluebinder holds the command until the HAL is up ("delaying writing host command
+  to controller until bt is up").
+- 10.57 s: the HAL is up ("Bluetooth binder initialized successfully"), 3.1 s after the
+  request. bluebinder passes on the held Reset; the answer cannot be delivered ("Writing packet
+  from HAL to vhci device failed: No such device or address"), because the device is down.
+- bluebinder then waits for the device to come up (`check_bt_state`, an idle callback, so a
+  full CPU core) until systemd's `TimeoutStartSec=60` kills it at 67.6 s (58.9 s of CPU). The
+  restart at 68.9 s works: the chip is still powered (retention) and the HAL answers in 13 ms.
+- `bluetooth.service` is ordered after bluebinder, so BlueZ only started at 67.7 s. At 30.8 s,
+  Settings' Bluetooth page logged "Could not register agent with BlueZ service as the agent
+  manager is not available!": the toggle and "not discoverable" are this minute without
+  BlueZ.
+
+Reproduced live by restarting the HAL (`stop` and `start vendor.bluetooth-1-1-qti` in the
+container, which makes the next start cold) before starting bluebinder. The HAL took 2.08 s
+(Reset timed out 130 ms earlier), then 1.87 s (worked), then 2.04 s (timed out): it is a race
+right at the kernel's 2 s. Not seen on stone, whose HAL is faster. Upstream bluebinder 1.0.21
+has no change here.
+
+Fix, first attempt: `hciconfig hci0 up` once the HAL is up. The device came up with its
+address and bluebinder reported ready, but BlueZ had no controller ("No default controller
+available"). The kernel announces a controller to BlueZ (mgmt "Index Added") only when its
+first power-on (`hci_power_on`) succeeds, not on a later `HCIDEVUP`.
+
+Fix: restart bluebinder instead. Its stop closes the HAL, which leaves the chip in retention,
+so the new start registers a new device against a warm chip.
+- `usr/libexec/giuliac/bt-hci-retry.py` with `giuliac-bt-hci-retry.service` (wanted by
+  `bluebinder.service`, `PartOf` it, not ordered after it): follows the current bluebinder start
+  in the journal (`_SYSTEMD_INVOCATION_ID`). After "Bluetooth binder initialized successfully",
+  if a virtual HCI device is down and not initializing within 5 s, it runs `systemctl restart
+  --no-block bluebinder`, at most 3 times per boot (`/run/giuliac-bt-hci-retry.count`).
+  `SuccessExitStatus=SIGTERM`: the restart stops the helper too.
+- Live test (transient copy in `/run`, cold starts as above): the second start timed out the
+  Reset; 0.75 s after the HAL was up the helper restarted bluebinder; it was ready 0.3 s later.
+  BlueZ: controller powered; `discoverable on` works (`PSCAN ISCAN`).
+- The rfkill switch (`rfkill block` and `unblock bluetooth`) blocks `bt_power` and `hci0`;
+  bluebinder ignores it (its "global" switch must be named `bluetooth`). Toggle behaviour is
+  left to the maintainer's test with BlueZ up.
+
+For upstream (bluebinder): register the vhci device only after the HAL's initialization
+callback, or recreate it when the kernel's first power-on failed.
+
+### The toggle and flight mode cut the chip's power (2026-11-26)
+
+What is seen (the maintainer, with the helper above running live): Bluetooth still not
+discoverable, also after restarting System Settings.
+
+From the journal: the maintainer turned Bluetooth off (609.7 s) and on (610.2 s). BlueZ then
+failed to power the adapter on ("Failed to set mode: Authentication Failed (0x05)", after
+`Opcode 0x0c03 failed: -110`), and at 614 s the HAL died (bluebinder: "Remote has died").
+- The kernel log at the off: `bt_regulators_pwr: vote off`, `BT-OFF:bt-reset-gpio(318)
+  value(0)`. At the on: `vote on`, `BTON: ... Asserting BT_EN to high`.
+- Two rfkill switches are of type Bluetooth: `bt_power` (`soc:bt_kiwi`, the vendor's btpower
+  driver) and `hci0` (bluebinder's virtual device). Blocking `bt_power` cuts the chip's power.
+  Android never uses that switch; the HAL powers the chip through `/dev/btpower`.
+- After the unblock the chip is powered but has no firmware, and the HAL still takes it for
+  running: the kernel's Reset gets no answer. When the HAL is closed or used next, it gives up:
+  `persist.bluetooth.oplus.ssr.reason` = "Unable to wake SOC_Default" (SSR: subsystem restart),
+  the HAL process is killed and init restarts it.
+- Restarting bluebinder right after the unblock does not help (tried live): the HAL's
+  initialization failed ("Bluetooth binder service failed") and it died 2 s later.
+- `ayatana-indicator-bluetooth` (`src/killswitch.vala`, `src/bluez.vala`): if it can open
+  `/dev/rfkill` read and write, its toggle writes `RFKILL_OP_CHANGE_ALL` for type Bluetooth,
+  which blocks both switches; otherwise it sets BlueZ's `Adapter1.Powered`. phablet could write
+  it twice over: group `android_input` with 0660 (Halium's `85-android.rules`; phablet is in the
+  group), and the seat ACL (systemd's `uaccess` tag).
+- Flight mode (urfkill `FlightMode`, as root) also blocks all three switches (tested with
+  `busctl`); after it, the adapter stayed unpowered and the HAL had restarted itself.
+
+Fixes:
+- `usr/lib/udev/rules.d/72-giuliac-rfkill.rules` removes the `uaccess` tag (before
+  `73-seat-late.rules` applies it); `86-giuliac-rfkill.rules` makes `/dev/rfkill` root 0644
+  (after `85-android.rules`). The indicator then logs "Can't open /dev/rfkill for use as a
+  killswitch backend: Permission denied" and switches BlueZ's `Powered`: BlueZ disconnects the
+  links, the HAL and the chip stay up. urfkill, NetworkManager and bluebinder run as root.
+- `usr/libexec/giuliac/bt-power-watch.py` with `giuliac-bt-power-watch.service` (multi-user)
+  reads `/dev/rfkill` events for `bt_power`: when it is blocked (or found blocked at start: flight
+  mode at shutdown is restored by systemd-rfkill), it stops bluebinder, which closes the HAL;
+  when it is unblocked, it waits until the HAL service has kept the same process for 3 s (at most
+  30 s), then starts bluebinder, and the HAL loads the firmware again.
+- `bt-hci-retry.py`: its limit is now 3 restarts in a row; a successful start clears the count.
+
+Live tests (2026-11-26; udev rules in `/run/udev/rules.d`, the existing ACL narrowed with
+`chmod 0644`, the indicator restarted; the scripts from `/run`):
+- `Adapter1.Powered` false, then true (what the indicator now does): `bt_power` stayed
+  unblocked, powered again at once; a scan afterwards found devices.
+- Flight mode on: "bt_power blocked: ... stopping bluebinder", no adapter. Off: "bt_power
+  unblocked: waiting for the HAL", bluebinder started 3.3 s later, ready 2 s after that; adapter
+  powered.
+- Image with all of item 2 so far (`hci_vhci.ko`, `giuliac-vhci`, `giuliac-bt-hci-retry`,
+  `giuliac-bt-power-watch`, the two rfkill rules): `ubuntu.img` `266d31b8...`, `userdata-ut.img`
+  `5eef91af...`; sent, checksum matched on the phone. It replaces `3dde214a...` (sent before the
+  rfkill fixes, not installed).
+
+### Devices (2026-11-26, live state before installing `266d31b8...`)
+
+The maintainer: earbuds (A2DP media) and a Bluetooth keyboard both work. Calls through the
+earbuds: no incoming audio in the earbuds, and the earbud microphone reaches the other phone
+choppy (stone had the same before its fix).
+
+Journal of that session, from the flight mode test on:
+- No HAL death, no bluebinder error, no failed setup (the bluebinder restarts are the tests).
+- `bluetoothd`: "Set device flags return status: Invalid Parameters" when the keyboard
+  connected (BlueZ asking the controller to let the device wake the host); harmless.
+- The call (1327 s): `lomiri-telephony-service-handler` switched the earbuds to
+  `handsfree_head_unit` and `droid_card.primary` to `voicecall`, then set `sink.primary_output`
+  to port `output-bluetooth_sco`. PulseAudio: `Failed to create output audio patch "primary
+  output"->"BT SCO" (22)`. The vendor audio HAL refuses the route to its Bluetooth SCO device
+  (SCO: the synchronous link that carries call audio), likely because nothing told it the
+  Bluetooth call link is up, which Android's Bluetooth stack does. This is call audio, so it
+  goes to item 3 (audio), with the choppy microphone.
+
+### Boot with `266d31b8...` (2026-11-26)
+
+The maintainer: the keyboard reconnected after the reboot by itself. The boot log:
+- Right: `/dev/rfkill` is `crw-r--r-- root root`, `uaccess` is no longer in `CURRENT_TAGS`, the
+  indicator logs "Can't open /dev/rfkill for use as a killswitch backend"; `giuliac-vhci`,
+  `giuliac-bt-power-watch` run; `bt_power` and `hci0` unblocked; adapter powered at 69.9 s.
+- Wrong: bluebinder still hung 60 s (54 s of CPU), through a second way the first start fails.
+  - 4.78 s: the btpower driver powers the chip on by itself (`BTON: ... bt-reset-gpio(318)
+    value(1)`), before the HAL runs.
+  - 6.68 s: the HAL's power-on: `bt_configure_gpios: unable to request gpio 318 (-16)` (EBUSY:
+    the reset GPIO is held from 4.78 s), `bt_power gpio config failed`.
+  - bluebinder: "Bluetooth binder service failed", "Remote has died". The HAL's reason:
+    `persist.bluetooth.oplus.ssr.reason` = "Init failed_UART INIT failed" (it could not talk to
+    the chip over its serial line). The HAL's power-off on the way out freed the GPIO.
+  - The helper waited for "Bluetooth binder initialized successfully", which never came, and
+    gave up after its 40 s. The start after systemd's timeout (67.96 s) got the GPIO and worked.
+  - The boot with `af62878c...` had the same GPIO error at the HAL's power-on (8.15 s), but the
+    HAL got through that time.
+- A plain "unblocked" write to `bt_power` without a change does not power the chip (tried); a
+  real unblock does, and the HAL's next power-on then gets EBUSY too, but survived it in the
+  test (404.9 s).
+
+Fix: `bt-hci-retry.py` also acts on "Bluetooth binder service failed" or "Remote has died"
+during the start: it waits until the HAL service has kept the same process for 3 s (at most
+20 s), then restarts bluebinder. Same limit, 3 restarts in a row.
+
+Live test (helper from `/run` through a drop-in): the HAL process killed (`kill -9`) 0.8 s into
+a cold bluebinder start. "Remote has died" at 503.6 s; the helper restarted bluebinder at 509.3 s
+(after init restarted the HAL); that start ran into the 2 s Reset timeout, and the helper
+restarted it again; ready at 512.6 s, adapter powered.
+- While testing, a `kill -9` with a pid taken from the container's `init.svc_debug_pid`
+  property (the container's own pid namespace) hit another process on the host: the vendor's
+  `vendor.qlm-service` (Qualcomm's license manager, a one-shot started at boot). Started again
+  with `lxc-attach -n android -- /system/bin/start vendor.qlm-service`; running. Host pids come
+  from `pgrep -f '^/vendor/bin/hw/...'`.
+- Image with the extended helper: `ubuntu.img` `c0be5990...`, `userdata-ut.img` `eb878329...`
+  (the helper in the image compared equal to the repository's); sent, checksum matched.
+
+### Boot with `c0be5990...` (2026-11-26)
+
+Bluetooth ready at 19.7 s (was about 70 s); the keyboard reconnected; no 60 s hang.
+- 6.68 s: the GPIO error again (`unable to request gpio 318 (-16)`); the HAL failed and died at
+  6.92 s. The helper: "the HAL failed to start the chip; waiting for it to restart", and
+  restarted bluebinder at 13.87 s.
+- Then three more restarts as "the kernel gave up on the HCI device", at 16.45, 17.40 and
+  18.35 s, the last one refused by the limit ("already restarted bluebinder 3 times in a row");
+  that start became ready at 19.68 s. The kernel logged only one Reset timeout in the whole
+  boot (8.68 s, the first start), so those three were wrong: at boot a start that works took
+  about 2 s from "Bluetooth binder initialized successfully" to ready (0.1 s in the live tests),
+  and 0.5 s after the HAL came up the device was still down and not yet initializing.
+
+Fix: after the HAL is up, the helper waits up to 4 s (`READY_WAIT_S`, longer than the kernel's
+2 s) for bluebinder to become active, and only then looks at the device.
+
+Live test (from `/run`): a warm start, no restart, active in 0.6 s; a cold start, one restart
+4.5 s after the kernel's Reset timeout (114.7 s), active 7.4 s after the start; the HAL killed
+during a cold start, restarted after the HAL came back (131.2 s), then once more after that
+start's Reset timeout (133.3 s); active 14.1 s after the start. Every "kernel gave up" restart
+matched a timeout in the kernel log.
+- Image with it: `ubuntu.img` `3d95f8a9...`, `userdata-ut.img` `bc1e2811...` (helper compared
+  equal); sent, checksum matched.
+
+### Boot with `3d95f8a9...` (2026-11-26)
+
+Bluetooth ready at 18.0 s; the keyboard reconnected; one restart, for a real failure:
+- 6.75 s `unable to request gpio 318 (-16)`, 6.92 s the HAL failed; the helper restarted
+  bluebinder at 13.91 s once the HAL had been restarted and stayed up.
+- That start: HAL up at 15.94 s, ready at 17.98 s. The kernel's only Reset timeout (8.71 s)
+  belongs to the failed first start. No other restart.
+
+Item 2 status: adapter, toggle, flight mode, discoverable, pairing, earbuds (media) and keyboard
+work, and the adapter comes up by itself at boot. Open: call audio over Bluetooth (item 3); the
+Bluetooth address over days (stone's item 13: watch); upstream bluebinder (register the vhci
+device after the HAL is up, or recreate it after a failed first power-on); why the btpower
+driver powers the chip itself at boot (4.78 s) and holds its reset GPIO.
 
 ## Events
 
@@ -475,3 +737,19 @@ Bluetooth: may overlap item 2), the second SIM slot, the IMS extension's reply p
 - 2026-11-26: MMS fixed (stale Vidéotron MMS settings in the saved context; stone's route
   service, made to re-add the routes NetworkManager drops); confirmed both ways with Wi-Fi on
   and off.
+- 2026-11-26: item 2 (Bluetooth) begun, ahead of audio; `/dev/vhci` was missing; our build's
+  `hci_vhci.ko` loaded live, bluebinder and BlueZ up, scanning works.
+- 2026-11-26: after the reboot, the first bluebinder start races the HAL's cold start (kernel's 2 s
+  HCI Reset timeout); helper that restarts bluebinder once the HAL is warm, tested live.
+- 2026-11-26: the toggle and flight mode blocked `bt_power`, which cuts the chip's power behind the
+  HAL; `/dev/rfkill` root-only (the toggle now uses BlueZ), and a watcher that stops and restarts
+  bluebinder around flight mode; both tested live.
+- 2026-11-26: earbuds (media) and keyboard confirmed; call audio over Bluetooth fails at the audio HAL's
+  SCO route (item 3); image `266d31b8...` sent.
+- 2026-11-26: boot with `266d31b8...`: rfkill fixes work, keyboard reconnects; the first bluebinder
+  start still hung (HAL failed: reset GPIO held by btpower); the helper now also recovers from a
+  HAL failure, tested live.
+- 2026-11-26: boot with `c0be5990...`: Bluetooth at 19.7 s; the helper restarted good starts as
+  failed (checked too early); it now waits up to 4 s for ready, tested live.
+- 2026-11-26: boot with `3d95f8a9...`: Bluetooth at 18 s with one justified restart; item 2 done
+  apart from call audio (item 3).

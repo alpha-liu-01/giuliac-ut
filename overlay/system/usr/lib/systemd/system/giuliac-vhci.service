@@ -1,0 +1,19 @@
+[Unit]
+# bluebinder hands the Android Bluetooth HAL to BlueZ through a virtual HCI device
+# (/dev/vhci). CONFIG_BT_HCIVHCI is a module, and the stock modules do not include it: this
+# kernel build's hci_vhci.ko (tools/build-rootfs.sh) goes on top of the stock bluetooth.ko,
+# which Android's init loads from system_dlkm early in the boot (docs/stage4-hardware.md, item 2)
+Description=Load the Bluetooth virtual HCI driver for bluebinder
+DefaultDependencies=no
+After=local-fs.target lxc-android-config.service
+Before=bluebinder.service
+ConditionPathExists=!/dev/vhci
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'i=0; while [ ! -d /sys/module/bluetooth ] && [ $$i -lt 30 ]; do sleep 1; i=$$((i+1)); done'
+ExecStart=/usr/sbin/insmod /usr/lib/modules/giuliac/hci_vhci.ko
+
+[Install]
+WantedBy=bluebinder.service
