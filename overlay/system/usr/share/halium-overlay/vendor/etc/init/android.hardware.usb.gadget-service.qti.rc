@@ -1,0 +1,11 @@
+# Halium overlay for /vendor/etc/init/android.hardware.usb.gadget-service.qti.rc
+# (giuliac, crDroid 12.12). usb-moded on the host owns the USB gadget; Halium's
+# init does not mount configfs at /config in the container, and nothing there
+# calls the gadget HAL (no system_server). Keep the service defined but never
+# start it, as the Pixel 6a port does for its gadget HAL (ubuntu-touch-bluejay).
+service vendor.usbgadget-hal /vendor/bin/hw/android.hardware.usb.gadget-service.qti
+    interface aidl android.hardware.usb.gadget.IUsbGadget/default
+    class hal
+    user system
+    group system mtp usb
+    disabled

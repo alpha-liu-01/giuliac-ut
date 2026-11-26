@@ -1,0 +1,167 @@
+#!/bin/sh
+# giuliac: one-shot debug boot, modelled on stone's init-disk (stone-ut,
+# boot/ut-init/init-disk). Started by scripts/init-top/giuliac-early when the
+# kernel command line has "giuliac.usbdisk"; it never returns, so the normal
+# boot does not run. Reads only: userdata is mounted read-only without journal
+# replay ("noload"), and nothing is written to any partition.
+#
+# 1. Collects into a small ext4 image in /run: the previous boot's kernel log
+#    (the "giuliac.kmsglog" copy at the end of userdata), userdata's superblock
+#    and top directories, ubuntu.img's superblock, the Ubuntu Touch journal and
+#    container logs if a boot got that far, and this boot's dmesg.
+# 2. Brings up USB. On this phone the USB controller driver (dwc3-msm and its
+#    PHY and eUSB2 repeater drivers) is a second-stage module in vendor_dlkm, a
+#    logical partition in super: super is mapped read-only, vendor_dlkm (EROFS)
+#    mounted read-only, and the modules loaded from it (the same files and the
+#    same device tree as under Android).
+# 3. Exports two read-only USB disks: the log image (LUN 0) and userdata (LUN 1).
+#    When the computer ejects the log disk, the phone reboots to the bootloader.
+# Progress is blinked on the flashlight (scripts/giuliac-beacon): after
+# giuliac-early's 1 (LED driver loaded) and 2 (first-stage modules loaded):
+# 3 userdata found, 4 vendor_dlkm mounted, 5 USB controller up, 6 disks exported;
+# then a long blink every 10 s while waiting for the eject.
+
+log() { echo "giuliac-usbdisk: $*" >/dev/kmsg; }
+
+part_dev() { # part_dev PARTNAME -> /dev/sdXN
+	for ue in /sys/class/block/*/uevent; do
+		if grep -qx "PARTNAME=$1" "$ue"; then
+			echo "/dev/$(sed -n 's/^DEVNAME=//p' "$ue")"
+			return 0
+		fi
+	done
+	return 1
+}
+
+wait_part() { # wait_part PARTNAME (30 s at most)
+	i=0
+	while [ $i -lt 300 ]; do
+		part_dev "$1" && return 0
+		usleep 100000
+		i=$((i + 1))
+	done
+	return 1
+}
+
+R=/run/giuliac-report
+mkdir -p "$R" /giuliac/ud /giuliac/ub /giuliac/logs /vendor_dlkm
+log "start"
+B=/scripts/giuliac-beacon
+
+UD=$(wait_part userdata) || log "no userdata partition"
+[ -n "$UD" ] && $B 3
+SUPER=$(wait_part super) || log "no super partition"
+{
+	echo "uptime: $(cat /proc/uptime)"
+	uname -a
+	cat /proc/cmdline
+	echo "userdata: $UD, super: $SUPER"
+	echo "modules loaded: $(wc -l </proc/modules)"
+} >"$R/info.txt" 2>&1
+
+# 1. The previous boot's kernel log copy and the filesystems
+if [ -n "$UD" ]; then
+	name=${UD#/dev/}
+	sectors=$(cat "/sys/class/block/$name/size")
+	dd if="$UD" of="$R/kmsglog-raw.bin" bs=4096 skip=$((sectors / 8 - 16384)) count=256 2>/dev/null
+	dumpe2fs -h "$UD" >"$R/userdata-dumpe2fs.txt" 2>&1
+	if mount -t ext4 -o ro,noload "$UD" /giuliac/ud 2>"$R/userdata-mount.txt"; then
+		ls -la /giuliac/ud >"$R/userdata-ls.txt" 2>&1
+		find /giuliac/ud -maxdepth 3 >"$R/userdata-find.txt" 2>&1
+		mkdir -p "$R/var-log"
+		cp -a /giuliac/ud/system-data/var/log/. "$R/var-log/" 2>"$R/var-log-copy.txt"
+		cp -a /giuliac/ud/system-data/var/lib/lxc "$R/lxc" 2>/dev/null
+		if [ -f /giuliac/ud/ubuntu.img ]; then
+			dumpe2fs -h /giuliac/ud/ubuntu.img >"$R/ubuntu-dumpe2fs.txt" 2>&1
+		fi
+	fi
+fi
+
+# 2. USB: map super, mount vendor_dlkm, load the USB controller drivers
+if [ -n "$SUPER" ]; then
+	/sbin/parse-android-dynparts "$SUPER" >"$R/dynparts.sh" 2>"$R/dynparts.err"
+	sh "$R/dynparts.sh" >>"$R/dynparts.err" 2>&1
+	dmsetup mknodes >>"$R/dynparts.err" 2>&1
+	ls -la /dev/mapper >"$R/mapper.txt" 2>&1
+fi
+VD=$(ls /dev/mapper/*vendor_dlkm_a 2>/dev/null | head -1)
+if [ -n "$VD" ] && mount -t erofs -o ro "$VD" /vendor_dlkm 2>"$R/vendor_dlkm-mount.txt"; then
+	$B 4
+	MD=/vendor_dlkm/lib/modules
+	for mod in phy-generic phy-msm-ssusb-qmp eud phy-msm-snps-eusb2 repeater repeater-qti-pmic-eusb2 dwc3-msm; do
+		deps=$(sed -n "s|^$MD/$mod.ko: *||p" "$MD/modules.dep")
+		order=""
+		for m in $deps; do order="$m $order"; done
+		for m in $order "$MD/$mod.ko"; do
+			[ -f "$m" ] || continue
+			grep -q "^$(basename "$m" .ko | tr - _) " /proc/modules && continue
+			/sbin/insmod "$m" >>"$R/usb-insmod.txt" 2>&1 || echo "failed: $m" >>"$R/usb-insmod.txt"
+		done
+	done
+else
+	log "vendor_dlkm not mounted ($VD)"
+fi
+
+mount -t configfs none /config 2>/dev/null || { mkdir -p /config && mount -t configfs none /config; }
+i=0
+while [ -z "$(ls /sys/class/udc 2>/dev/null)" ] && [ $i -lt 300 ]; do
+	usleep 100000
+	i=$((i + 1))
+done
+UDC=$(ls /sys/class/udc 2>/dev/null | grep -v dummy | head -1)
+echo "udc: '$UDC' after $i x 0.1 s" >>"$R/info.txt"
+[ -n "$UDC" ] && $B 5
+dmesg >"$R/dmesg-this-boot.txt" 2>&1
+
+# The log image
+dd if=/dev/zero of=/run/giuliac-logs.img bs=1M count=0 seek=256 2>/dev/null
+mke2fs -q -F -t ext4 -L giuliac-logs /run/giuliac-logs.img >/dev/null 2>&1
+if mount -o loop /run/giuliac-logs.img /giuliac/logs; then
+	cp -a "$R/." /giuliac/logs/
+	chmod -R a+rX /giuliac/logs
+	sync
+	umount /giuliac/logs
+fi
+umount /giuliac/ud 2>/dev/null
+
+# 3. The USB disks
+G=/config/usb_gadget/g1
+mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/mass_storage.0"
+echo 0x1d6b >"$G/idVendor"
+echo 0x0104 >"$G/idProduct"
+echo 0x0100 >"$G/bcdDevice"
+echo 0x0200 >"$G/bcdUSB"
+echo giuliac-ut >"$G/strings/0x409/manufacturer"
+echo giuliac-logs >"$G/strings/0x409/product"
+echo giuliac >"$G/strings/0x409/serialnumber"
+echo disk >"$G/configs/c.1/strings/0x409/configuration"
+echo 120 >"$G/configs/c.1/MaxPower"
+F=$G/functions/mass_storage.0
+mkdir -p "$F/lun.1"
+for l in 0 1; do
+	echo 1 >"$F/lun.$l/ro"
+	echo 0 >"$F/lun.$l/cdrom"
+	echo 1 >"$F/lun.$l/removable"
+done
+echo /run/giuliac-logs.img >"$F/lun.0/file"
+[ -n "$UD" ] && echo "$UD" >"$F/lun.1/file"
+ln -s "$F" "$G/configs/c.1/" 2>/dev/null
+if [ -n "$UDC" ] && echo "$UDC" >"$G/UDC"; then
+	log "disks bound to $UDC"
+	$B 6
+else
+	log "no UDC: nothing to export"
+fi
+
+# The computer ejecting the log disk clears its backing file: then go to fastboot
+n=0
+while [ -n "$(cat "$F/lun.0/file" 2>/dev/null)" ]; do
+	sleep 2
+	n=$((n + 1))
+	[ $((n % 5)) -eq 0 ] && [ -e /sys/class/leds/led:switch_0/brightness ] &&
+		{ echo 15 >/sys/class/leds/led:torch_0/brightness; echo 15 >/sys/class/leds/led:torch_3/brightness
+		  echo 1 >/sys/class/leds/led:switch_0/brightness; sleep 1; echo 0 >/sys/class/leds/led:switch_0/brightness; }
+done
+log "log disk ejected, rebooting to the bootloader"
+sync
+exec /giuliac-reboot-bootloader

@@ -1,0 +1,10 @@
+#!/bin/sh
+# device-hacks for the OnePlus Ace 5 (giuliac): Halium 16 on the crDroid 12.12 vendor.
+
+# Android 16 libcutils opens /dev/ashmem<boot_id>; the container's ueventd
+# creates it only inside the container. Vendor copies of libcutils loaded into
+# host processes need it too (from the Pixel 6a port, ubuntu-touch-bluejay).
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)
+if [ -c /dev/ashmem ] && [ ! -e "/dev/ashmem${BOOT_ID}" ]; then
+    ln -sf /dev/ashmem "/dev/ashmem${BOOT_ID}"
+fi

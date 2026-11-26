@@ -1,0 +1,131 @@
+#!/bin/sh
+# Build the Ubuntu Touch root filesystem for giuliac, without root on this computer:
+#   out/rootfs/ubuntu.img       ext4: Ubuntu Touch 24.04-2.x with the Halium 16 image inside
+#   out/rootfs/userdata-ut.img  ext4 for the userdata partition, with ubuntu.img at its root
+#                               (UBports' "legacy" layout; the Halium initramfs grows it to the
+#                               whole partition on the first boot)
+# The steps follow UBports' system-image order: root filesystem, Halium image, device tarball
+# (halium-gki's overlay, then ours), the libhybris packages (as the Pixel 6a port), then the
+# variant files (devel: adb without authorization, ssh key, kernel messages in the journal).
+# Usage: sh tools/build-rootfs.sh [devel|release]   (default devel)
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+T=$ROOT/third_party
+VARIANT=${1:-devel}
+OUT=$ROOT/out/rootfs
+TREE=$OUT/tree
+ROOTFS_TAR=$T/rootfs/ubuntu-touch-android9plus-rootfs-arm64.tar.gz
+HALIUM_TAR=$T/rootfs/halium_halium_arm64.tar.xz
+GKI=$T/reference/halium-gki
+VNDSM=$T/reference/zumapro/overlay/system/usr/share/halium-overlay/vendor/bin/vndservicemanager
+DEBS=$T/libhybris-26.04
+UBUNTU_IMG_SIZE=${UBUNTU_IMG_SIZE:-6G}
+USERDATA_IMG_SIZE=${USERDATA_IMG_SIZE:-8G}
+# The Halium initramfs checks and grows userdata with e2fsprogs 1.43.4, which does not know
+# these newer default features of this computer's mke2fs (1.47)
+EXT4_OPTS="-t ext4 -b 4096 -O ^orphan_file,^metadata_csum_seed"
+MKE2FS=/usr/sbin/mke2fs
+DEBUGFS=/usr/sbin/debugfs
+
+case "$VARIANT" in devel|release) ;; *) echo "variant: devel or release" >&2; exit 2;; esac
+for f in "$ROOTFS_TAR" "$HALIUM_TAR" "$VNDSM" "$MKE2FS" "$DEBUGFS"; do
+	[ -e "$f" ] || { echo "missing $f (tools/fetch-inputs.sh rootfs)" >&2; exit 1; }
+done
+[ "$(git -C "$GKI" rev-parse HEAD)" = e05c1ebd0aab755747e6a0702ced130baeb42904 ] ||
+	{ echo "halium-gki is not at e05c1ebd" >&2; exit 1; }
+
+# Files only (no directory entries, so the image's directories keep their modes), owned by
+# root and not writable by group or others (Android's init skips such .rc files as
+# "insecure": stage 2, first plain boot),
+# as a tar stream from an overlay directory
+files_of() {
+	(cd "$1" && find . ! -type d -print0 | LC_ALL=C sort -z |
+		tar -c --null -T - --owner=0 --group=0 --numeric-owner --mode=go-w)
+}
+
+rm -rf "$OUT"
+mkdir -p "$TREE" "$OUT/extra"
+
+# The variant's generated files (not in git: the ssh key is this computer's)
+GEN=$OUT/extra/system
+mkdir -p "$GEN"
+if [ "$VARIANT" = devel ]; then
+	cp -a "$ROOT/overlay-devel/system/." "$GEN/"
+	KEY=${SSH_PUBKEY:-$HOME/.ssh/id_ed25519.pub}
+	if [ -f "$KEY" ]; then
+		mkdir -p "$GEN/etc/ssh/authorized_keys.d"
+		cp "$KEY" "$GEN/etc/ssh/authorized_keys.d/phablet"
+		chmod 644 "$GEN/etc/ssh/authorized_keys.d/phablet"
+		echo "ssh key for phablet: $KEY"
+	fi
+fi
+
+# umask 022: directories that tar creates for overlay files get 0755 (with this computer's
+# umask 002 they were group-writable, and sshd's StrictModes then refused the key in
+# /etc/ssh/authorized_keys.d: stage 2)
+fakeroot sh -eu -c 'umask 022
+	TREE=$1 ROOTFS_TAR=$2 HALIUM_TAR=$3 GKI=$4 OVERLAY=$5 DEBS=$6 VNDSM=$7 GEN=$8
+	files_of() { (cd "$1" && find . ! -type d -print0 | LC_ALL=C sort -z |
+		tar -c --null -T - --owner=0 --group=0 --numeric-owner --mode=go-w); }
+	# --numeric-owner: by name, tar would map system users to the host'"'"'s IDs
+	tar --numeric-owner -xzf "$ROOTFS_TAR" -C "$TREE"
+	tar -xJf "$HALIUM_TAR" -O system/var/lib/lxc/android/android-rootfs.img \
+		>"$TREE/var/lib/lxc/android/android-rootfs.img"
+	chmod 644 "$TREE/var/lib/lxc/android/android-rootfs.img"
+	files_of "$GKI/overlay/system" | tar -x --numeric-owner -C "$TREE"
+	files_of "$OVERLAY/system" | tar -x --numeric-owner -C "$TREE"
+	for deb in "$DEBS"/*.deb; do dpkg-deb -x "$deb" "$TREE"; done
+	install -D -m 755 "$VNDSM" "$TREE/usr/share/halium-overlay/vendor/bin/vndservicemanager"
+	files_of "$GEN" | tar -x --numeric-owner -C "$TREE"
+	chown -R 0:0 "$TREE/usr/share/halium-overlay"
+	/usr/sbin/mke2fs $9 -L ubuntu -d "$TREE" -F "${10}" "${11}" >/dev/null
+' sh "$TREE" "$ROOTFS_TAR" "$HALIUM_TAR" "$GKI" "$ROOT/overlay" "$DEBS" "$VNDSM" "$GEN" \
+	"$EXT4_OPTS" "$OUT/ubuntu.img" "$UBUNTU_IMG_SIZE"
+
+# fakeroot does not carry file capabilities into mke2fs: set the archive's
+# security.capability values directly in the image (as stone's build).
+python3 -I - "$ROOTFS_TAR" <<'EOF' | while read -r path hex; do
+import sys, tarfile
+for m in tarfile.open(sys.argv[1]):
+    v = m.pax_headers.get("SCHILY.xattr.security.capability")
+    if v is not None:
+        print(m.name.lstrip("."), v.encode("utf-8", "surrogateescape").hex())
+EOF
+	printf '%s' "$hex" | xxd -r -p >"$OUT/cap"
+	$DEBUGFS -w -R "ea_set -f $OUT/cap $path security.capability" "$OUT/ubuntu.img" 2>/dev/null
+	echo "capability $path"
+done
+rm -f "$OUT/cap"
+
+# Checks, read from the image itself
+has() { $DEBUGFS -R "stat $1" "$OUT/ubuntu.img" 2>/dev/null | grep -q '^Inode:'; }
+for f in /usr/lib/aarch64-linux-gnu/libhybris/linker/q.so /var/lib/lxc/android/android-rootfs.img \
+	/usr/share/halium-overlay/vendor/bin/vndservicemanager /etc/os-release; do
+	has "$f" || { echo "missing in ubuntu.img: $f" >&2; exit 1; }
+done
+for dir in "$ROOT/overlay/system" "$GEN"; do
+	(cd "$dir" && find . ! -type d) | while read -r f; do
+		$DEBUGFS -R "cat /${f#./}" "$OUT/ubuntu.img" 2>/dev/null | cmp -s - "$dir/$f" ||
+			{ echo "differs in ubuntu.img: /${f#./}" >&2; exit 1; }
+		# Android's init skips .rc files writable by group or others
+		mode=$($DEBUGFS -R "stat /${f#./}" "$OUT/ubuntu.img" 2>/dev/null | sed -n 's/.*Mode: *\([0-7]*\).*/\1/p')
+		case "$mode" in *[2367][0-7]|*[2367]) echo "group/other-writable in ubuntu.img: /${f#./} ($mode)" >&2; exit 1 ;; esac
+	done
+done
+$DEBUGFS -R "stat /var/lib/lxc/android/android-rootfs.img" "$OUT/ubuntu.img" 2>/dev/null | sed -n 's/.*\(User: .*\)/\1/p' | head -1
+/usr/sbin/dumpe2fs -h "$OUT/ubuntu.img" 2>/dev/null | grep -E '^(Filesystem features|Block count|Free blocks)'
+
+# The userdata image: ubuntu.img at its root
+mkdir -p "$OUT/userdata"
+mv "$OUT/ubuntu.img" "$OUT/userdata/ubuntu.img"
+# Development images: /userdata/.force-ssh makes UBports' force-adb service (run when usb-moded's
+# rescue mode ends, as lightdm starts) switch USB to developer_mode: USB networking and ssh at
+# 10.15.19.82. Without it USB stays charging-only, and adb needs a passcode first.
+[ "$VARIANT" = devel ] && : >"$OUT/userdata/.force-ssh"
+fakeroot sh -c 'chown 0:0 "$1"/ubuntu.img "$1"/.force-* 2>/dev/null; chmod 644 "$1/ubuntu.img" && /usr/sbin/mke2fs $2 -L userdata -d "$1" -F "$3" "$4" >/dev/null' \
+	sh "$OUT/userdata" "$EXT4_OPTS" "$OUT/userdata-ut.img" "$USERDATA_IMG_SIZE"
+mv "$OUT/userdata/ubuntu.img" "$OUT/ubuntu.img"
+rm -f "$OUT/userdata/.force-ssh"
+rmdir "$OUT/userdata"
+rm -rf "$TREE"
+(cd "$OUT" && sha256sum ubuntu.img userdata-ut.img)

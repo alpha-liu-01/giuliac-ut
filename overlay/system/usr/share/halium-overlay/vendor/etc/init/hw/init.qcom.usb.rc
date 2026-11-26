@@ -1,0 +1,5 @@
+# Halium overlay for /vendor/etc/init/hw/init.qcom.usb.rc (giuliac, crDroid 12.12), as
+# on stone (stone-ut). usb-moded owns /sys/kernel/config/usb_gadget/g1 on Ubuntu Touch.
+# The vendor file builds g1/configs/b.1 on zygote-start (5.7 s), and usb-moded's
+# configurator then cannot create c.1 (EBUSY): usb-moded failed five times and stopped
+# (stage 2, first Lomiri boot). Nothing in the container uses Android's USB stack.

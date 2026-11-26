@@ -1,0 +1,19 @@
+# Halium overlay for /vendor/etc/init/vndservicemanager.rc (giuliac, crDroid 12.12).
+# The stock Android 16 vndservicemanager checks SELinux (getPidcon(),
+# selinux_status_open()) and aborts without it, taking the vendor HALs with it.
+# tools/build-rootfs.sh puts the UBports Pixel 9 port's build (google-zumapro
+# 02787eaf, Halium's 0005-halium-disable-SELinux-checks-in-ServiceManager.patch)
+# next to this file, in ../../bin/. Its libraries are the same as the stock
+# binary's (docs/stage2-rootfs.md). Same service definition as the stock one,
+# plus libselinux_stubs.so, as the Pixel 6a port (ubuntu-touch-bluejay, GPL-3.0).
+service vndservicemanager /vendor/bin/vndservicemanager /dev/vndbinder
+    class core
+    user system
+    group system readproc
+    file /dev/kmsg w
+    setenv LD_PRELOAD libselinux_stubs.so
+    task_profiles ServiceCapacityLow
+    onrestart class_restart main
+    onrestart class_restart hal
+    onrestart class_restart early_hal
+    shutdown critical

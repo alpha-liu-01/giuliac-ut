@@ -1,0 +1,55 @@
+#!/usr/bin/python3
+"""fix-abs-ranges /dev/input/eventN: give every absolute axis with min == max a range of
+min..min+1 (EVIOCSABS), so libinput does not reject the device ("kernel bug: device has
+min == max"). Run by udev each time the device appears (70-giuliac-touchpanel.rules): the
+change lives in the kernel and is gone after a reboot, while halium-gki's
+generate-libinput-quirks runs only on the first boot.
+
+On the OnePlus Ace 5, synaptics_tcm_hbp's touchpanel registers private axes 0x21-0x23
+(ABS_TOUCH_COST_TIME_KERNEL/ALGO/DAEMON, timing statistics that are never sent with touches)
+and ABS_MT_WIDTH_MAJOR/ABS_MT_PRESSURE with min == max. 0x22 and 0x23 have no name, so no
+libinput quirk can disable them. Position axes, ABS_MISC..ABS_MT_SLOT and ABS_MT_TOOL_TYPE are
+left alone, as libinput does not check them.
+"""
+import ctypes
+import fcntl
+import os
+import sys
+
+
+class AbsInfo(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_int) for n in ("value", "minimum", "maximum", "fuzz", "flat", "resolution")]
+
+
+def ioc(direction, nr, size):
+    return (direction << 30) | (size << 16) | (ord("E") << 8) | nr
+
+
+EV_ABS = 0x03
+SIZE = ctypes.sizeof(AbsInfo)
+EVIOCGBIT_ABS = ioc(2, 0x20 + EV_ABS, 8)
+
+
+def main():
+    path = sys.argv[1]
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        bits = bytearray(8)
+        fcntl.ioctl(fd, EVIOCGBIT_ABS, bits)
+        for code in range(0x00, 0x3f):
+            if code in (0x00, 0x01, 0x35, 0x36, 0x37) or 0x28 <= code <= 0x2f:
+                continue
+            if not bits[code // 8] & (1 << (code % 8)):
+                continue
+            info = AbsInfo()
+            fcntl.ioctl(fd, ioc(2, 0x40 + code, SIZE), info)  # EVIOCGABS
+            if info.minimum == info.maximum:
+                info.maximum = info.minimum + 1
+                fcntl.ioctl(fd, ioc(1, 0xc0 + code, SIZE), info)  # EVIOCSABS
+                print(f"{path}: axis 0x{code:02x} range set to {info.minimum}..{info.maximum}")
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    main()

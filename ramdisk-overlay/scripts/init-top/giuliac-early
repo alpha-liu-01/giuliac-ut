@@ -1,0 +1,132 @@
+#!/bin/sh
+# giuliac: early work in the Halium initramfs, before udev and the Halium script.
+#
+# 1. Only with "giuliac.earlyload" (or "giuliac.usbdisk", which needs it): the
+#    first-stage modules, as Android's first-stage init loads them. Off by
+#    default: in the stage 2 flashed boots this stalled before the PMIC bus
+#    driver (module 102 of 123), while the Halium script's own load, in its usual
+#    place, works (Ubuntu Touch booted). When on: every
+#    module in the stock vendor_boot ramdisk's modules.load, in its order, with
+#    modprobe (dependencies, soft dependencies, the vendor's blocklist), before
+#    udev starts. The Halium script does the same, but only in mountroot, after
+#    udev and init-premount. Among them is the watchdog driver (gh_virt_wdt): the
+#    bootloader starts Qualcomm's watchdog (through the Gunyah hypervisor), and
+#    the phone resets unless the kernel feeds it in time. The Halium script's
+#    load later finds these modules loaded. Same layout steps as its
+#    load_kernel_modules (scripts/halium in halium-gki).
+# 2. (merged into 1: the UFS storage driver is in the same list)
+# 3. Only with "giuliac.kmsglog" on the kernel command line (debug images): the
+#    kernel log is copied every second to the last 64 MiB of the userdata
+#    partition, outside the ext4 filesystem flashed there, so it survives a
+#    reset; tools/read-kmsglog.sh reads it back. It stops for good when the
+#    Halium script starts e2fsck on userdata, because the filesystem may then
+#    grow over that area (from there the journal keeps kernel messages).
+# 4. Debug only: "giuliac.hold=N" sleeps N seconds after 1 (and the start of 3),
+#    so nothing else runs: does the phone stay up with only the watchdog driver?
+#    (A "break=" stop does not hold here: the console
+#    is ttynull, so the initramfs shell exits at once and the boot goes on.)
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case $1 in
+prereqs) prereqs; exit 0 ;;
+esac
+
+[ -d /lib/modules ] || exit 0
+kver=$(uname -r)
+if [ ! -e "/lib/modules/$kver" ]; then
+	mv /lib/modules "/lib/$kver"
+	mkdir /lib/modules
+	mv "/lib/$kver" "/lib/modules/$kver"
+fi
+M=/lib/modules/$kver
+mkdir -p /etc/modprobe.d
+sed -e 's/blocklist/blacklist/g' "$M/modules.blocklist" >/etc/modprobe.d/giuliac-blacklist.conf
+ln -sf /bin/kmod /sbin/depmod
+ln -sf /bin/kmod /sbin/insmod
+/sbin/depmod -a
+
+# The vendor's command line sets firmware_config.force_sysfs_fallback=1: a
+# driver asking for firmware waits for a userspace helper (Android's ueventd),
+# and nothing in this initramfs answers, so each request would wait out the
+# fallback timeout (60 s) and can hold up modprobe. Fail them fast while the
+# modules load here; the Android container's ueventd serves them later, with the
+# default timeout restored below.
+FWT=/sys/class/firmware/timeout
+fwt_old=$(cat "$FWT" 2>/dev/null)
+[ -w "$FWT" ] && echo 2 >"$FWT"
+
+# Debug boots blink the flashlight (scripts/giuliac-beacon): once when its
+# driver (leds-qti-flash, about two thirds through the list) is loaded, twice
+# when every first-stage module is.
+beacon=""
+grep -qwE 'giuliac\.(usbdisk|kmsglog|beacon)' /proc/cmdline && beacon=y
+
+if grep -qwE 'giuliac\.(earlyload|usbdisk)' /proc/cmdline; then
+	echo "giuliac: loading $(grep -c . "$M/modules.load") first-stage modules" >/dev/kmsg
+	n=0
+	while read -r line; do
+		set -- $line
+		[ -n "$1" ] && [ "$1" != "#" ] || continue
+		mod=$(basename "$1" .ko)
+		/sbin/modprobe -b "$mod" >/dev/kmsg 2>&1 || true
+		n=$((n + 1))
+		[ -n "$beacon" ] && [ "$mod" = leds-qti-flash ] && /scripts/giuliac-beacon 1
+	done <"$M/modules.load"
+	[ -n "$beacon" ] && /scripts/giuliac-beacon 2
+	echo "giuliac: first-stage modules done ($n), watchdog: $(grep -c -E '^(gh_virt_wdt|qcom_wdt_core) ' /proc/modules) of 2, ufs: $(grep -c '^ufs_qcom ' /proc/modules) of 1" >/dev/kmsg
+fi
+
+[ -n "$fwt_old" ] && [ -w "$FWT" ] && echo "$fwt_old" >"$FWT"
+
+# 5. Debug only: "giuliac.usbdisk" hands over to /scripts/giuliac-usbdisk, a
+#    one-shot boot that exports the logs and userdata as read-only USB disks
+#    (as stone's disk image); it never returns.
+if grep -qw giuliac.usbdisk /proc/cmdline; then
+	exec /scripts/giuliac-usbdisk
+fi
+
+hold() {
+	for x in $(cat /proc/cmdline); do
+		case $x in giuliac.hold=*)
+			echo "giuliac: holding for ${x#*=} s" >/dev/kmsg
+			sleep "${x#*=}"
+			;;
+		esac
+	done
+}
+
+grep -qw giuliac.kmsglog /proc/cmdline || { hold; exit 0; }
+
+(
+	dev=""
+	i=0
+	# up to 5 min: without the early load (the default), storage appears
+	# only when the Halium script loads the modules, late in the boot
+	while [ -z "$dev" ] && [ $i -lt 300 ]; do
+		for d in /sys/class/block/*; do
+			grep -qx 'PARTNAME=userdata' "$d/uevent" 2>/dev/null && dev=${d##*/}
+		done
+		[ -z "$dev" ] && sleep 1
+		i=$((i + 1))
+	done
+	[ -n "$dev" ] || { echo "giuliac: kmsglog: no userdata partition" >/dev/kmsg; exit 0; }
+	sectors=$(cat "/sys/class/block/$dev/size")
+	seek=$((sectors / 8 - 16384))   # in 4 KiB blocks: the last 64 MiB
+	echo "giuliac: kmsglog to /dev/$dev at block $seek (4 KiB)" >/dev/kmsg
+	n=0
+	while :; do
+		n=$((n + 1))
+		stop=""
+		pidof e2fsck >/dev/null 2>&1 || pidof resize2fs >/dev/null 2>&1 && stop=y
+		{
+			echo "GIULIAC-KMSG $n $(cut -d' ' -f1 /proc/uptime)${stop:+ final}"
+			dmesg
+			echo "GIULIAC-END"
+		} >/run/giuliac-kmsg
+		dd if=/run/giuliac-kmsg of="/dev/$dev" bs=4096 seek="$seek" conv=notrunc,fsync 2>/dev/null
+		[ -n "$stop" ] && exit 0
+		sleep 1
+	done
+) &
+hold
+exit 0

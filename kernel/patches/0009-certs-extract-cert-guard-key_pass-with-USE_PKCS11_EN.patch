@@ -1,0 +1,31 @@
+From 401c752bf56d690026346e286333d31cb192eaaf Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 20:18:08 -0500
+Subject: [PATCH] certs/extract-cert: guard key_pass with USE_PKCS11_ENGINE
+
+key_pass is declared only when USE_PKCS11_ENGINE is defined, but the
+OpenSSL ENGINE branch used it unconditionally. Android builds take the
+BoringSSL branch and never compile it; a host build against OpenSSL 3
+fails with "use of undeclared identifier 'key_pass'".
+---
+ certs/extract-cert.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/certs/extract-cert.c b/certs/extract-cert.c
+index 35fa2470d..ce60e98a0 100644
+--- a/certs/extract-cert.c
++++ b/certs/extract-cert.c
+@@ -146,8 +146,10 @@ int main(int argc, char **argv)
+ 			drain_openssl_errors();
+ 		else
+ 			ERR(1, "ENGINE_init");
++#ifdef USE_PKCS11_ENGINE
+ 		if (key_pass)
+ 			ERR(!ENGINE_ctrl_cmd_string(e, "PIN", key_pass, 0), "Set PKCS#11 PIN");
++#endif
+ 		ENGINE_ctrl_cmd(e, "LOAD_CERT_CTRL", 0, &parms, NULL, 1);
+ 		ERR(!parms.cert, "Get X.509 from PKCS#11");
+ 		write_cert(parms.cert);
+-- 
+2.53.0
+

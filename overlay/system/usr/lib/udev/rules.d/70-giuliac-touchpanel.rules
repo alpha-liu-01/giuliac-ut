@@ -1,0 +1,3 @@
+# OnePlus Ace 5 (giuliac): fix the touchpanel's degenerate axis ranges each time its input
+# device appears, before the compositor opens it (/usr/libexec/giuliac/fix-abs-ranges).
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="touchpanel", RUN+="/usr/libexec/giuliac/fix-abs-ranges $devnode"

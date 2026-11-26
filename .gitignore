@@ -1,0 +1,6 @@
+# Phone backups (partition images, probe dumps with serial numbers): never committed
+backups/
+# Downloaded inputs (crDroid zip, Halium GSI, root filesystem, toolchains, kernel trees)
+third_party/
+# Build products
+out/

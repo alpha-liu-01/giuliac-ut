@@ -1,0 +1,4 @@
+# Settings for ADB daemon. Development images of the giuliac port: no host key
+# verification, so adb works before a passcode is set (release images keep the
+# rootfs default, ADBD_SECURE=1).
+ADBD_SECURE=0

@@ -1,0 +1,22 @@
+#!/bin/sh
+# giuliac-beacon N: blink the rear flashlight N times, as a progress signal in
+# debug boots that have no screen and no USB yet. Uses the vendor's flash LED
+# driver (leds-qti-flash, a first-stage module): led:switch_0 drives torch
+# channels 0 and 3 together (led-mask 0x09, current shared). 15 mA on each,
+# 30 mA in all: 6 % of the 500 mA the device tree allows for each torch
+# channel (qcom,max-current-ma = <0x1f4>), on for 0.3 s at a time.
+L=/sys/class/leds
+[ -e "$L/led:switch_0/brightness" ] || exit 0
+n=${1:-1}
+echo 15 >"$L/led:torch_0/brightness" 2>/dev/null
+echo 15 >"$L/led:torch_3/brightness" 2>/dev/null
+while [ "$n" -gt 0 ]; do
+	echo 1 >"$L/led:switch_0/brightness" 2>/dev/null
+	usleep 300000
+	echo 0 >"$L/led:switch_0/brightness" 2>/dev/null
+	usleep 400000
+	n=$((n - 1))
+done
+echo 0 >"$L/led:torch_0/brightness" 2>/dev/null
+echo 0 >"$L/led:torch_3/brightness" 2>/dev/null
+sleep 1

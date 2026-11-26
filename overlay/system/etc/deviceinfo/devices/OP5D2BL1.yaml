@@ -1,0 +1,16 @@
+# Device name from ro.product.vendor.device=OP5D2BL1 (crDroid 12.12 vendor).
+# GridUnit: ro.sf.lcd_density=560 -> 560/160*8 = 28. Panel 1264x2780.
+# The display cutout and the panel height are set in stage 3.
+OP5D2BL1:
+  Name: giuliac
+  PrettyName: OnePlus Ace 5
+  Vendor: OnePlus
+  DeviceType: phone
+  GridUnit: 28
+  SupportedOrientations:
+    - Portrait
+    - InvertedPortrait
+    - Landscape
+    - InvertedLandscape
+  PrimaryOrientation: Portrait
+  OfonoPlugin: binder
