@@ -27,7 +27,7 @@ From stage 2 and the maintainer:
 | Wi-Fi | working (ssh over Wi-Fi); drops with the screen off (stage 3 or item 10) |
 | USB | networking, ssh and adb (`giuliac_dev`, development images); MTP untested |
 | Storage | userdata grown to the whole partition (stage 2) |
-| **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound work (item 1); SMS, MMS, other call audio routes next |
+| **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound and ringback, SMS, MMS (Wi-Fi on or off) work (item 1); other call audio routes, SIM 2 open |
 | Bluetooth | not working |
 | Haptics | not working |
 | Fingerprint | `biometryd.service` fails |
@@ -366,6 +366,83 @@ adb, separately: at 8.4 s of this boot adbd got `FUNCTIONFS_ENABLE` and 14 ms la
 gadget), dropped the connection and never got another enable; USB networking and ssh on 8022
 worked. Not seen on earlier boots: a race at boot, to look at with the USB fix.
 
+### MMS (2026-11-26)
+
+What is seen (the maintainer): SMS works both ways (over IMS); MMS fails both ways. nuntium's log:
+"Starting upload of ... m-send.req to http://media.videotron.com with proxy :0", then
+"m-send.conf ResponseStatus ... is 0" and `PermanentError`; downloads "Starting download of
+http://mms.engv.ca/... with proxy :0", then "Download issues".
+
+The same leftover state as on stone (stone's `roadmap-hardware.md`, "MMS sending: what broke it"):
+- `/ril_0/context1` (Fizz, `mobile.bm`) still had `MessageCenter=http://media.videotron.com` from
+  the first provisioning with Vidéotron's `media.ng` (`type=default,mms`): setting the APN by
+  hand above changed only `Name`, `AccessPointName` and `Protocol`. No `MessageProxy`.
+- A second context from that provisioning, "Videotron MMS and XCAP over iWLAN" (`xcap`, type
+  `mms`).
+- The generated apndb (`/usr/share/giuliac/apns-conf.xml`) is right for a new SIM: Fizz
+  `mobile.bm`, `mmsc="http://mms.mobile.bm"`, `mmsproxy="mmsproxy.mobile.bm"`, `mmsport="80"`,
+  `type="default,mms,supl"`. Only this phone's saved contexts were stale.
+
+Fix, part 1 (on the phone over D-Bus as phablet, saved by ofono per IMSI; stone's part 1):
+context1 deactivated, `MessageCenter=http://mms.mobile.bm`, `MessageProxy=mmsproxy.mobile.bm:80`,
+`Preferred=true`, activated again (ofono then gives it `Settings.Proxy`); the Vidéotron MMS
+context (`/ril_0/context2`, checked by name first) removed. context1 came back on `rmnet_data3`
+(10.118.169.59, gateway .60, carrier DNS 10.208.36.186 and 10.208.37.47); ping through it
+answers; NetworkManager shows `ril_0` connected; nuntium's `preferredContext` is context1.
+
+Fix, part 2 (in the image), for MMS while Wi-Fi is up, stone's part 2 with giuliac names:
+`usr/libexec/giuliac/mms-route.py` (stone's `mms-route.py`, unchanged but for the paths),
+`giuliac-mms-route.service` (`multi-user.target.wants`),
+`etc/NetworkManager/dnsmasq.d/20-giuliac-mms.conf` (`hostsdir=/run/giuliac-mms`) and
+`usr/lib/tmpfiles.d/giuliac-mms.conf`. It adds `/32` routes over the context's interface for the
+carrier DNS and for the MMS proxy and MMSC (resolved through the carrier DNS), and serves those
+names to NetworkManager's dnsmasq. Not tried live: that needs NetworkManager's configuration
+bind-mounted and NetworkManager restarted, and the restarts in the ringback tests showed what
+live restarts cost; the image is the test. This image has python3-dbus 1.3.2 and NetworkManager's
+dnsmasq, as stone's.
+
+The maintainer's test with Wi-Fi off (2026-11-26): still failed, now one step further. nuntium
+used the right MMSC and proxy ("Starting upload ... to http://mms.mobile.bm with proxy
+mmsproxy.mobile.bm:80"), and lomiri-upload-manager failed with `HostNotFoundError`: there was **no
+default route at all**. Cycling context1 through ofono had left NetworkManager out of step
+(stone's note, the same): `ril_0` "connected", the context back up on a new interface
+(`rmnet_data3`), but no route or DNS from NetworkManager, so mobile data was down from part 1 on.
+`sudo nmcli dev disconnect ril_0` then `connect ril_0` (NetworkManager activates the context
+itself): default route via 10.118.169.60 on `rmnet_data4`, `mms.mobile.bm` and
+`mmsproxy.mobile.bm` resolve through the carrier DNS to 10.208.106.64 and .65 (as on stone),
+`ping 1.1.1.1` answers. Lesson: change ofono contexts with mobile data off in Settings, or
+reconnect through NetworkManager afterwards.
+
+Image with part 2: `ubuntu.img` `bb4a9345...`, `userdata-ut.img` `fdf2b27f...`. To check after its
+reboot: the service logs routes over the context's rmnet interface and writes
+`/run/giuliac-mms/mms-hosts`; with Wi-Fi on, a picture sent and one received.
+
+MMS with Wi-Fi on, after the reboot into `bb4a9345...` (the maintainer: Wi-Fi off works before and
+after the image; Wi-Fi on still fails, SMS works):
+- At boot the service did its job: at 23 s routes over `rmnet_data2` (gateway 10.116.112.193)
+  for the carrier DNS (10.208.36.194, 10.208.37.45 this time) and the MMS addresses
+  (10.208.106.64, .65), and the hosts file; names resolve with Wi-Fi on.
+- By the time of the Wi-Fi-on test the four routes were gone from every table. The maintainer had
+  switched Wi-Fi off for the first test (NetworkManager: Fizz default at 141 s) and on again
+  (Wi-Fi default at 166 s); NetworkManager reconfigured `rmnet_data2` and removed the routes it
+  had not added. The service re-checks only on ofono signals and every 10 minutes, and a Wi-Fi
+  switch is no ofono signal. Stone's test passed with routes added while Wi-Fi was already up.
+- The Wi-Fi-on attempt itself left nothing in nuntium's log (it may have been in the minute Wi-Fi
+  came up); to see in the next test.
+- Restarting the service put the routes back at once.
+- Change to `mms-route.py` (the only difference from stone's but the paths): also re-check on
+  NetworkManager's `StateChanged` (the manager's and each device's), and every 15 s check the
+  installed routes with `ip route` only (no DNS) and put back what is missing.
+
+Results (2026-11-26):
+- The maintainer, with the routes back (service restarted): **MMS works both ways with Wi-Fi on**.
+  With Wi-Fi off it works too (before and after the image). MMS: done.
+- The changed `mms-route.py`, run live in place of the image's (transient unit), with Wi-Fi
+  switched off and on by `nmcli radio wifi`: NetworkManager removed the routes twice; at 629.9 s
+  the service put them back on NetworkManager's state change, at 646 s the 15 s check found
+  them missing again ("routes missing, putting them back") and restored them. All four in place
+  afterwards, Wi-Fi the default route.
+
 To check after the reboot:
 1. `/odm/lib64/libcom.android.tethering.connectivity_native.so` exists (host and container),
    `vendor.nicmd` is running, `giuliac-netd-stub.service` logged the registration and
@@ -395,3 +472,6 @@ Bluetooth: may overlap item 2), the second SIM slot, the IMS extension's reply p
 - 2026-11-26: the ringback tone was reversed (the QTI extension's AIDL START/STOP values);
   one-byte patch of the plugin at build time, source patch for upstream; image `fbe128c5...`
   confirmed (ringback and voice).
+- 2026-11-26: MMS fixed (stale Vidéotron MMS settings in the saved context; stone's route
+  service, made to re-add the routes NetworkManager drops); confirmed both ways with Wi-Fi on
+  and off.
