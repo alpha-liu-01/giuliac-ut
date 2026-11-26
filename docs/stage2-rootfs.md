@@ -440,10 +440,103 @@ Left for later stages (from the maintainer's list and this stage's notes):
 - Stage 3 (display): the 60/120 Hz switch (stone has one); the Wi-Fi drop with the screen off.
 - Stage 4 (hardware): baseband (no IMEI), Bluetooth, haptics, sound beyond the speaker,
   `biometryd` and `apparmor.service` failing.
-- Port housekeeping: grow userdata (halium-gki's resize step does not know `/dev/sd*`); USB mode
-  `rndis_adb` (networking and adb) instead of `.force-ssh`'s `developer_mode`; rescue mode off as
-  on stone; the plain `boot.img` on `boot_a`; removing the live `/etc/udev/rules.d` copy once the
-  image has the rule.
+- Port housekeeping: rescue mode off as on stone. (Done since: userdata grown, the `giuliac_dev`
+  USB mode with networking, ssh on 8022 and adb, the plain `boot.img` on `boot_a`, the live
+  `/etc/udev/rules.d` copy removed, the A/B boot marked successful at every boot.)
+
+### Housekeeping added to stage 2 (2026-11-26)
+
+The maintainer added two items to this stage.
+
+**1. Grow userdata.** `mountroot` resolves userdata with `readlink -f` (here `/dev/sda15`), and
+`resize_userdata_if_needed` took the partition size only for `/dev/mmcblk*` and `/dev/disk*`
+paths: for `/dev/sd*` the size stayed empty and nothing was resized (7.8 GB filesystem on the
+235 GB partition). `ramdisk-patches/0001-halium-resize-userdata-on-any-block-device.patch` takes
+it from `/proc/partitions` by device name instead (tested against stage 0's copy: `sda15` gives
+229,603,444 KiB and `sda1` does not match it). `tools/make-halium-images.sh` copies halium-gki's
+`scripts/halium`, applies `ramdisk-patches/*.patch` and puts it in the last ramdisk archive.
+`init_boot.img` `41a48e35...` (6,590,464 bytes). The resize runs offline in the initramfs, with
+its e2fsprogs 1.43.4, before userdata is mounted: flashing `init_boot_a` alone is enough, and the
+data stays.
+
+**2. USB: networking, ssh on 8022 and adb together.** What was seen:
+- `.force-ssh` selects `developer_mode`: USB networking at 10.15.19.82, usb-moded's DHCP server and
+  the rescue `sshd` on 10.15.19.82:8022 (`usb-moded-ssh.service`, started by
+  `run/developer_mode-ssh.ini`), but no adb.
+- `rndis_adb` has networking and adb, but leaves the address to NetworkManager's tethering
+  (`network = 0`, `usb-moded-tethering.service`): no 10.15.19.82, so the 8022 sshd cannot bind.
+- Port 8022 was missing in some boots: `force-adb` makes a single `set_mode`, and usb-moded refuses
+  it while busy ("GDBus.Error ... set_mode" at 7.99 s in the boot after the touch fix); whether 8022 came up
+  then depended on rescue mode happening to be in `developer_mode` (stone saw the same refusal).
+- The phone's Wi-Fi lease changed (10.0.0.113 now; 10.0.0.100 is another device on that network).
+
+What was done (devel overlay only):
+- A mode of our own, `giuliac_dev` (`etc/usb-moded/dyn-modes/giuliac_dev.ini.in`, rendered by the
+  configurator like UBports' modes, and its symlink into `/run/ubports-usb-moded-conf`):
+  `developer_mode` plus adb (`sysfs_value = rndis,adb`, `network = 1`, `dhcp_server = 1`), with
+  app-sync files for `usb-moded-udhcpd`, `usb-moded-ssh` and `adbd` (`systemd_wait`, as
+  `rndis_adb-adbd.ini`); `91-giuliac-devel.ini` adds it to the whitelist.
+- `giuliac-usb-dev.service` (wanted by `usb-rescue-mode-off.service`, after `force-adb.service`,
+  only when `/userdata/.giuliac-usb-dev` exists) runs `usr/libexec/giuliac/usb-dev-mode`, which
+  sets `giuliac_dev` and retries for up to 30 s until usb-moded reports it.
+- The devel userdata image carries `.giuliac-usb-dev` instead of `.force-ssh`.
+- `tools/build-rootfs.sh`'s checks compare symlinks by target (and skip their mode).
+- Images: `ubuntu.img` `0f6bafd2...`, `userdata-ut.img` `0d8f404c...`.
+
+To bring both to the phone without wiping it: flash `init_boot_a` (grows userdata), then
+`tools/update-rootfs.sh` copies the new `ubuntu.img` next to the old one (over ssh, checked by
+SHA-256) and writes `/home/phablet/giuliac-install-rootfs.sh`, which the maintainer runs with sudo:
+it renames it over `/userdata/ubuntu.img` (through `/userdata/user-data/phablet`, the same
+directory as `/home/phablet` but on the same mount as the target, so the rename is not a 6 GiB
+copy), sets `.giuliac-usb-dev`, removes `.force-ssh` and the live touch rule (the image has its
+own), then a reboot.
+
+Run 2026-11-26:
+- 09:37, with the maintainer's OK: `fastboot flash init_boot_a out/images/init_boot.img`
+  (`41a48e35...`), reboot. **userdata grown**: "resized userdata filesystem to fill /dev/sda15" at
+  2.98 s (the check and resize together took about a second); `df`: 216 GiB, 202 GiB free. The
+  phone's data stayed.
+- `tools/update-rootfs.sh` over USB (10.15.19.82:8022): 6 GiB in 1 min 19 s (gzip -1 on the
+  way), SHA-256 `0f6bafd2...` checked on the phone; `/home/phablet/giuliac-install-rootfs.sh`
+  written.
+- 09:54, the maintainer ran `sudo sh /home/phablet/giuliac-install-rootfs.sh` and rebooted:
+  **the phone stopped in fastboot at every boot.** `fastboot getvar all`:
+  `slot-retry-count:a:0`, `slot-unbootable:a:yes`, `slot-successful:a:no`. This is A/B boot
+  accounting, not the new image: the bootloader counts down a retry counter on every boot of a
+  slot not marked successful, and at 0 marks it unbootable, tries slot `_b` (no system) and stops
+  in fastboot. Android marks the boot successful through the boot-control HAL once it is up;
+  Ubuntu Touch never did, and each `fastboot flash` of the boot partitions had probably reset the
+  counter (stone's notes have nothing on it). It ran out at this reboot.
+- Also found: `boot_a` still carried `giuliac.kmsglog`, whose copy goes to the last 64 MiB of the
+  partition. That was outside the filesystem; **since the resize it is inside**, and the 09:54 boot
+  wrote there once (at most about 260 KiB). `ubuntu.img`'s highest block is 54,575,103 and the area
+  starts at 57,384,477, so the system image is clear; whether another file owns blocks there needs
+  `debugfs` as root (`/home/phablet/giuliac-checks.sh`).
+- 09:59, with the maintainer's OK: `fastboot set_active a` (retry count back to 7, unbootable
+  cleared), `fastboot flash boot_a out/images/boot.img` (the plain kernel, `29bde690...`),
+  `fastboot reboot`. **The new image runs**: USB `1209:0005` with `adb devices` listing the phone,
+  ssh on 10.15.19.82:8022, usb-moded in `giuliac_dev` (set on the 3rd try by
+  `giuliac-usb-dev.service`), `.force-ssh` and the live touch rule gone, touch working through the
+  image's own udev rule, no debug options on the kernel command line.
+- The fix for the retry counter: `giuliac-boot-successful.service` (wanted by `graphical.target`,
+  after lightdm) runs `usr/libexec/giuliac/mark-boot-successful`, which waits for the vendor's
+  boot-control HAL (`vendor.boot-qti`, running in the container) and runs the Halium image's
+  `/system/bin/bootctl mark-boot-successful` through `lxc-attach`. To be tried by hand first
+  (`/home/phablet/giuliac-checks.sh`). Until it is in the image, `fastboot set_active a` is the way
+  out if the counter runs out again.
+- `giuliac-checks.sh`, run by the maintainer with sudo: **0 of the 128 blocks** at the start of the
+  old log area are in use (nothing was hit). `bootctl hal-info`:
+  `android.hardware.boot@aidl::IBootControl`; current slot 0; marked successful 0, then
+  `mark-boot-successful`, then 1: the HAL works from the container.
+- Image with `giuliac-boot-successful.service`: `ubuntu.img` `521f9582...`, `userdata-ut.img`
+  `0ec34268...`; sent with `tools/update-rootfs.sh` (checksum checked on the phone).
+- The maintainer installed it and rebooted: `giuliac-boot-successful.service` logged "slot 0 marked
+  successful: 1" at 7.6 s on its own; `giuliac-usb-dev.service` set `giuliac_dev` (3rd try) at
+  10.1 s; adb listed, 10.15.19.82:8022 open; touch added through the image's rule.
+
+**Both housekeeping items done (2026-11-26)**, plus the A/B boot marking they ran into. Updating the
+phone's system image without wiping it now works (`tools/update-rootfs.sh`), which is how the port
+is updated from here on.
 
 ## Events
 

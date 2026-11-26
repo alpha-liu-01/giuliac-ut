@@ -6,7 +6,9 @@
 #   out/images/boot-ram-kmsglog.img  the same, with giuliac.kmsglog (tools/read-kmsglog.sh)
 #   out/images/init_boot.img  the Halium ramdisk: initramfs-tools-halium's "dynparts" initrd,
 #                             then halium-gki's ramdisk-overlay, then ours (ramdisk-overlay/),
-#                             each an LZ4 (legacy) cpio archive, concatenated; the later wins
+#                             then built files (with halium-gki's scripts/halium patched by
+#                             ramdisk-patches/), each an LZ4 (legacy) cpio archive,
+#                             concatenated; the later wins
 # vendor_boot, dtbo and vbmeta stay stock. No AVB footer: vbmeta has verification off.
 # Usage: sh tools/make-halium-images.sh
 set -eu
@@ -32,6 +34,13 @@ mkdir -p "$WORK" "$OUT" "$WORK/gen"
 	-fno-builtin -O2 -fuse-ld=lld -o "$WORK/gen/giuliac-reboot-bootloader" \
 	"$ROOT/tools/reboot-bootloader/reboot-bootloader.c"
 chmod 755 "$WORK/gen/giuliac-reboot-bootloader"
+# halium-gki's scripts/halium with ramdisk-patches/ applied (in the last archive, so it wins)
+mkdir -p "$WORK/gen/scripts"
+cp "$GKI/ramdisk-overlay/scripts/halium" "$WORK/gen/scripts/halium"
+for p in "$ROOT"/ramdisk-patches/*.patch; do
+	patch -s -d "$WORK/gen" -p1 <"$p" || { echo "patch failed: $p" >&2; exit 1; }
+done
+chmod 644 "$WORK/gen/scripts/halium"
 gzip -dc "$INITRD" | lz4 -l -9 -q - "$WORK/ramdisk.lz4"
 for dir in "$GKI/ramdisk-overlay" "$ROOT/ramdisk-overlay" "$WORK/gen"; do
 	[ -d "$dir" ] || continue

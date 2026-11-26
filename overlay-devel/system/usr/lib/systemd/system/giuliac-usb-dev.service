@@ -1,0 +1,13 @@
+# giuliac-ut development images: USB networking, ssh (10.15.19.82:8022) and adb together
+# (/etc/usb-moded/dyn-modes/giuliac_dev.ini.in), selected after rescue mode ends.
+[Unit]
+Description=giuliac-ut development USB mode (networking, ssh, adb)
+After=usb-moded.service usb-rescue-mode-off.service force-adb.service
+ConditionPathExists=/userdata/.giuliac-usb-dev
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/giuliac/usb-dev-mode
+
+[Install]
+WantedBy=usb-rescue-mode-off.service

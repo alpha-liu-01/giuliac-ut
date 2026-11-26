@@ -1,0 +1,15 @@
+# Mark the A/B slot's boot successful once the user session is up
+# (/usr/libexec/giuliac/mark-boot-successful).
+[Unit]
+Description=Mark this boot successful for the bootloader (A/B)
+After=lxc-android-config.service lightdm.service
+Requires=lxc-android-config.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/giuliac/mark-boot-successful
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical.target

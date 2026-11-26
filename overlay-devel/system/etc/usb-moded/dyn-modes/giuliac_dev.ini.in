@@ -1,0 +1,21 @@
+# giuliac-ut development mode: usb-moded's developer_mode (USB networking at 10.15.19.82, its
+# DHCP server, the rescue ssh on 10.15.19.82:8022) with adb added. rndis_adb has networking and
+# adb too, but leaves the address to NetworkManager's tethering, so the 8022 ssh (bound to
+# 10.15.19.82) would not start there. Rendered by ubports-usb-moded-configurator into
+# /run/ubports-usb-moded-conf/dyn-modes/ like UBports' own modes; selected after rescue mode
+# by giuliac-usb-dev.service when /userdata/.giuliac-usb-dev exists.
+
+[mode]
+name = giuliac_dev
+module = none
+network = 1
+network_interface = $RNDIS_IFNAME
+appsync = 1 # udhcpd, the rescue ssh, adbd
+
+[options]
+# sysfs_value = comma separated list of functions to enable in this mode
+sysfs_value = rndis,adb
+android_extra_sysfs_path =  /sys/class/android_usb/android0/f_ffs/aliases
+android_extra_sysfs_value = adb
+idProduct = $IDPRODUCT_RNDIS_ADB
+dhcp_server = 1 # Actually means write udhcpd config

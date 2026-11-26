@@ -105,6 +105,13 @@ for f in /usr/lib/aarch64-linux-gnu/libhybris/linker/q.so /var/lib/lxc/android/a
 done
 for dir in "$ROOT/overlay/system" "$GEN"; do
 	(cd "$dir" && find . ! -type d) | while read -r f; do
+		if [ -L "$dir/$f" ]; then
+			# A symlink (such as usb-moded's dyn-modes into /run): compare the target only
+			got=$($DEBUGFS -R "stat /${f#./}" "$OUT/ubuntu.img" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p')
+			[ "$got" = "$(readlink "$dir/$f")" ] ||
+				{ echo "symlink differs in ubuntu.img: /${f#./} -> '$got'" >&2; exit 1; }
+			continue
+		fi
 		$DEBUGFS -R "cat /${f#./}" "$OUT/ubuntu.img" 2>/dev/null | cmp -s - "$dir/$f" ||
 			{ echo "differs in ubuntu.img: /${f#./}" >&2; exit 1; }
 		# Android's init skips .rc files writable by group or others
@@ -118,14 +125,15 @@ $DEBUGFS -R "stat /var/lib/lxc/android/android-rootfs.img" "$OUT/ubuntu.img" 2>/
 # The userdata image: ubuntu.img at its root
 mkdir -p "$OUT/userdata"
 mv "$OUT/ubuntu.img" "$OUT/userdata/ubuntu.img"
-# Development images: /userdata/.force-ssh makes UBports' force-adb service (run when usb-moded's
-# rescue mode ends, as lightdm starts) switch USB to developer_mode: USB networking and ssh at
-# 10.15.19.82. Without it USB stays charging-only, and adb needs a passcode first.
-[ "$VARIANT" = devel ] && : >"$OUT/userdata/.force-ssh"
-fakeroot sh -c 'chown 0:0 "$1"/ubuntu.img "$1"/.force-* 2>/dev/null; chmod 644 "$1/ubuntu.img" && /usr/sbin/mke2fs $2 -L userdata -d "$1" -F "$3" "$4" >/dev/null' \
+# Development images: /userdata/.giuliac-usb-dev makes giuliac-usb-dev.service select the
+# giuliac_dev USB mode once usb-moded's rescue mode ends (as lightdm starts): USB networking at
+# 10.15.19.82, ssh on port 8022 and adb together. (It replaced UBports' .force-ssh, whose
+# developer_mode has no adb, and whose single set_mode was refused while usb-moded was busy.)
+[ "$VARIANT" = devel ] && : >"$OUT/userdata/.giuliac-usb-dev"
+fakeroot sh -c 'chown 0:0 "$1"/ubuntu.img "$1"/.giuliac-* 2>/dev/null; chmod 644 "$1/ubuntu.img" && /usr/sbin/mke2fs $2 -L userdata -d "$1" -F "$3" "$4" >/dev/null' \
 	sh "$OUT/userdata" "$EXT4_OPTS" "$OUT/userdata-ut.img" "$USERDATA_IMG_SIZE"
 mv "$OUT/userdata/ubuntu.img" "$OUT/ubuntu.img"
-rm -f "$OUT/userdata/.force-ssh"
+rm -f "$OUT/userdata/.giuliac-usb-dev"
 rmdir "$OUT/userdata"
 rm -rf "$TREE"
 (cd "$OUT" && sha256sum ubuntu.img userdata-ut.img)

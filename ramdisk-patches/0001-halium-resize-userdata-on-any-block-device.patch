@@ -1,0 +1,26 @@
+--- a/scripts/halium	2026-11-26 09:22:15.754533670 -0500
++++ b/scripts/halium	2026-11-26 09:22:15.767292855 -0500
+@@ -270,15 +270,14 @@
+ 
+ 	path=$1
+ 
+-	# Partition size in 1k blocks
+-	case $path in
+-	/dev/mmcblk*)
+-		pblocks=$(grep ${path#/dev/*} /proc/partitions | awk {'print $3'})
+-		;;
+-	/dev/disk*)
+-		pblocks=$(grep $(basename $(readlink $path)) /proc/partitions | awk {'print $3'})
+-		;;
+-	esac
++	# Partition size in 1k blocks, from /proc/partitions by device name: any kind of block
++	# device. The cases for /dev/mmcblk* and /dev/disk* missed UFS (/dev/sda15 on the OnePlus
++	# Ace 5), so the filesystem was never grown there.
++	pblocks=$(awk -v d="$(basename "$(readlink -f "$path")")" '$4 == d { print $3 }' /proc/partitions)
++	if [ -z "$pblocks" ]; then
++		tell_kmsg "resize: $path not found in /proc/partitions"
++		return 0
++	fi
+ 	# Filesystem size in 4k blocks
+ 	fsblocks=$(dumpe2fs -h $path | grep "Block count" | awk {'print $3'})
+ 	# Difference between the reported sizes in 1k blocks

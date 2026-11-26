@@ -1,0 +1,27 @@
+#!/bin/sh
+# giuliac-ut development images: select the giuliac_dev USB mode (USB networking at
+# 10.15.19.82, the rescue ssh on port 8022, adb) once usb-moded's rescue mode has ended.
+# Started by giuliac-usb-dev.service, after UBports' force-adb.service, only when
+# /userdata/.giuliac-usb-dev exists (delete it to keep the phone's own USB setting).
+# usb-moded rejects set_mode while it is busy (force-adb's single try failed that way at boot,
+# so whether port 8022 came up depended on timing): try again for up to 30 s.
+set -u
+call() {
+	m=$1
+	shift
+	gdbus call --system --dest com.meego.usb_moded --object-path /com/meego/usb_moded \
+		--method "com.meego.usb_moded.$m" "$@" 2>/dev/null | sed -e "s/^('//" -e "s/',)$//"
+}
+cur=""
+for i in $(seq 1 30); do
+	cur=$(call mode_request)
+	if [ "$cur" = giuliac_dev ]; then
+		echo "USB mode giuliac_dev (try $i)"
+		exit 0
+	fi
+	call set_config giuliac_dev >/dev/null
+	call set_mode giuliac_dev >/dev/null
+	sleep 1
+done
+echo "could not select giuliac_dev; USB mode is '$cur'"
+exit 0

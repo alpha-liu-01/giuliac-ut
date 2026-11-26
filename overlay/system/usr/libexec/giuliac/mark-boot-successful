@@ -1,0 +1,23 @@
+#!/bin/sh
+# Mark the running A/B slot's boot successful, as Android does once it has booted
+# (update_verifier / boot control). The bootloader counts down a retry counter on every boot of
+# a slot not marked successful; at 0 it marks the slot unbootable, tries the other slot (which
+# has no system here) and stops in fastboot. Ubuntu Touch never marked it, and after a few boots
+# the phone stopped in fastboot with slot-retry-count:a:0 and slot-unbootable:a:yes (stage 2).
+# Through the vendor's boot-control HAL (vendor.boot-qti, AIDL) in the Android container, with
+# the Halium image's /system/bin/bootctl. Run by giuliac-boot-successful.service once the
+# session is up.
+set -u
+i=0
+while [ "$(getprop init.svc.vendor.boot-qti 2>/dev/null)" != running ] && [ $i -lt 60 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+BC="lxc-attach -n android -- /system/bin/bootctl"
+slot=$($BC get-current-slot 2>/dev/null)
+if $BC mark-boot-successful; then
+	echo "slot $slot marked successful: $($BC is-slot-marked-successful "$slot" 2>&1)"
+else
+	echo "bootctl mark-boot-successful failed (slot '$slot')" >&2
+	exit 1
+fi
