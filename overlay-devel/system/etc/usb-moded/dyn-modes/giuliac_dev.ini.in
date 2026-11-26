@@ -2,8 +2,8 @@
 # DHCP server, the rescue ssh on 10.15.19.82:8022) with adb added. rndis_adb has networking and
 # adb too, but leaves the address to NetworkManager's tethering, so the 8022 ssh (bound to
 # 10.15.19.82) would not start there. Rendered by ubports-usb-moded-configurator into
-# /run/ubports-usb-moded-conf/dyn-modes/ like UBports' own modes; selected after rescue mode
-# by giuliac-usb-dev.service when /userdata/.giuliac-usb-dev exists.
+# /run/ubports-usb-moded-conf/dyn-modes/ like UBports' own modes; selected when the session
+# starts by giuliac-usb-dev.service when /userdata/.giuliac-usb-dev exists.
 
 [mode]
 name = giuliac_dev

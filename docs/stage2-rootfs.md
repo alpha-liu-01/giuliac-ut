@@ -440,7 +440,7 @@ Left for later stages (from the maintainer's list and this stage's notes):
 - Stage 3 (display): the 60/120 Hz switch (stone has one); the Wi-Fi drop with the screen off.
 - Stage 4 (hardware): baseband (no IMEI), Bluetooth, haptics, sound beyond the speaker,
   `biometryd` and `apparmor.service` failing.
-- Port housekeeping: rescue mode off as on stone. (Done since: userdata grown, the `giuliac_dev`
+- Port housekeeping: nothing left. (Done since: rescue mode off, userdata grown, the `giuliac_dev`
   USB mode with networking, ssh on 8022 and adb, the plain `boot.img` on `boot_a`, the live
   `/etc/udev/rules.d` copy removed, the A/B boot marked successful at every boot.)
 
@@ -537,6 +537,23 @@ Run 2026-11-26:
 **Both housekeeping items done (2026-11-26)**, plus the A/B boot marking they ran into. Updating the
 phone's system image without wiping it now works (`tools/update-rootfs.sh`), which is how the port
 is updated from here on.
+
+### Rescue mode off, and stage 2 closed (2026-11-26)
+
+- `USB_MODED_ARGS=` in `etc/default/usb-moded.d/giuliac.conf`, as on stone (an
+  `EnvironmentFile=` overrides the unit's `Environment=USB_MODED_ARGS=-r`; UBports'
+  `device-specific-config.conf` names the same switch). `/etc/default/usb-moded.d` comes from the
+  image (only `/etc/default/ufw` is a persistent mount there). `ubuntu.img` `667af685...`,
+  `userdata-ut.img` `f2078ac9...`, installed with `tools/update-rootfs.sh`.
+- Cold boot (the maintainer): touch works. usb-moded runs as
+  `usb_moded --systemd --force-syslog -f -D` (no `-r`): `charging_only` at 7.82 s, then
+  `giuliac_dev` at 7.88 s, set on the **first** try (with rescue mode gone usb-moded was not busy);
+  the boot marked successful at 7.47 s; adb listed; 10.15.19.82:8022 open; ssh over Wi-Fi
+  (`phablet@10.0.0.113`) a minute after power-on.
+
+**Stage 2 is closed.** Its goal (a shell over Wi-Fi after a cold boot, the vendor services
+running) and the items added to it (userdata grown, USB with networking, ssh and adb, rescue
+mode off) are met, with the A/B boot marking found on the way.
 
 ## Events
 

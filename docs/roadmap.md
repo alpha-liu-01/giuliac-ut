@@ -232,7 +232,10 @@ Done when: `ssh` over Wi-Fi after a cold boot, and the vendor HAL list running i
 
 **Done 2026-11-26** ([stage2-rootfs.md](stage2-rootfs.md)). Lomiri also came up, with touch, GPU
 acceleration, 120 Hz, the speaker, both cameras, the keys and charging working: much of stage 3's
-goal and some of stage 4 are already met.
+goal and some of stage 4 are already met. Also done in stage 2: userdata grown to the whole partition, USB with
+networking, ssh and adb together (`giuliac_dev`, development images), rescue mode off, the A/B
+boot marked successful at every boot, and updates of the system image without a wipe
+(`tools/update-rootfs.sh`). **Stage 2 closed 2026-11-26.**
 
 ### Stage 3: display and Lomiri
 

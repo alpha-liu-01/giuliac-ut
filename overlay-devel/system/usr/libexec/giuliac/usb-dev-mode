@@ -1,6 +1,7 @@
 #!/bin/sh
 # giuliac-ut development images: select the giuliac_dev USB mode (USB networking at
-# 10.15.19.82, the rescue ssh on port 8022, adb) once usb-moded's rescue mode has ended.
+# 10.15.19.82, the rescue ssh on port 8022, adb) when the session starts
+# (usb-rescue-mode-off.service, which runs at every boot, rescue mode on or off).
 # Started by giuliac-usb-dev.service, after UBports' force-adb.service, only when
 # /userdata/.giuliac-usb-dev exists (delete it to keep the phone's own USB setting).
 # usb-moded rejects set_mode while it is busy (force-adb's single try failed that way at boot,
