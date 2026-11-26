@@ -1,0 +1,23 @@
+[Unit]
+Description=Stub android.system.net.netd.INetd for the vendor nicmd
+# nicmd waits for INetd/default before it finishes starting, and DSI (qcril's and imsd's
+# data calls) needs nicmd (docs/stage4-hardware.md, item 1). Register as the container comes
+# up; the stub waits for servicemanager and registers again if it restarts. As stone's
+# stone-netd-stub.service: no default ordering, so nothing pushes this past the vendor services.
+DefaultDependencies=no
+After=local-fs.target lxc-android-config.service
+Before=ofono.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+# $$: systemd would expand $i itself
+ExecStartPre=/bin/sh -c 'i=0; while [ ! -e /dev/binder ] && [ $$i -lt 60 ]; do sleep 0.5; i=$$((i+1)); done'
+ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/netd-stub.py
+User=radio
+Group=radio
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

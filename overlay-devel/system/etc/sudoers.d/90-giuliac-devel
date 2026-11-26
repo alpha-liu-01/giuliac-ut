@@ -1,0 +1,4 @@
+# giuliac-ut development images only: phablet may use sudo without the passcode, so
+# that bring-up and live tests can run unattended over adb or ssh (stage 4, the
+# maintainer's OK of 2026-11-26). Release images do not carry this file.
+phablet ALL=(ALL:ALL) NOPASSWD: ALL

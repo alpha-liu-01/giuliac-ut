@@ -46,7 +46,7 @@ files_of() {
 rm -rf "$OUT"
 mkdir -p "$TREE" "$OUT/extra"
 
-# The variant's generated files (not in git: the ssh key is this computer's)
+# Generated files, not in git: the variant's (the ssh key is this computer's) and the built ones
 GEN=$OUT/extra/system
 mkdir -p "$GEN"
 if [ "$VARIANT" = devel ]; then
@@ -59,6 +59,33 @@ if [ "$VARIANT" = devel ]; then
 		echo "ssh key for phablet: $KEY"
 	fi
 fi
+# Both variants: the stand-in for the Tethering module's libcom.android.tethering.
+# connectivity_native.so, which the vendor's nicmd needs (tools/stubs/connectivity_native.c),
+# in /odm/lib64 through the Halium overlay (odm/lib64/.halium-overlay-dir: an overlayfs over it)
+STUBLIB=$GEN/usr/share/halium-overlay/odm/lib64/libcom.android.tethering.connectivity_native.so
+mkdir -p "$(dirname "$STUBLIB")"
+"$T/toolchain/clang-r563880c/bin/clang" --target=aarch64-linux-android34 -shared -fPIC -O2 \
+	-nostdlib -fuse-ld=lld -Wl,-soname,libcom.android.tethering.connectivity_native.so \
+	-Wl,--version-script="$ROOT/tools/stubs/connectivity_native.map" -Wl,--hash-style=both \
+	-Wl,-z,noexecstack -o "$STUBLIB" "$ROOT/tools/stubs/connectivity_native.c"
+chmod 644 "$STUBLIB"
+# The APN database with Fizz's entries as the plain ones for 302/500 (ofono's apndb cannot
+# match MVNOs: ofono.service.d/zz-giuliac-apndb.conf), from the root filesystem's own copy
+mkdir -p "$GEN/usr/share/giuliac"
+tar -xzf "$ROOTFS_TAR" -O --wildcards '*usr/share/lineageos-apndb/apns-conf.xml' >"$OUT/apns-conf.xml"
+python3 -I "$ROOT/tools/apndb-prefer-mvno.py" "$OUT/apns-conf.xml" \
+	"$GEN/usr/share/giuliac/apns-conf.xml" 302 500 gid 55
+chmod 644 "$GEN/usr/share/giuliac/apns-conf.xml"
+rm -f "$OUT/apns-conf.xml"
+# ofono-binder-plugin-ext-qti 0.0.1 starts the IMS ringback tone on the wrong value (STOP for
+# START): one byte, checked by SHA-256 (tools/patch-qti-ringback.py; the source patch for
+# upstream is patches/ofono-binder-plugin-ext-qti/)
+QTI_SO=usr/lib/aarch64-linux-gnu/ofono-sailfish/plugins/qtibinderpluginext.so
+mkdir -p "$GEN/$(dirname "$QTI_SO")"
+tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTI_SO" >"$OUT/qti.so"
+python3 -I "$ROOT/tools/patch-qti-ringback.py" "$OUT/qti.so" "$GEN/$QTI_SO"
+chmod 644 "$GEN/$QTI_SO"
+rm -f "$OUT/qti.so"
 
 # umask 022: directories that tar creates for overlay files get 0755 (with this computer's
 # umask 002 they were group-writable, and sshd's StrictModes then refused the key in

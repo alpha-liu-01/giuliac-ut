@@ -1,0 +1,36 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Subject: [PATCH] qti_radio_ext_aidl: ringback tone START is 2, STOP is 1
+
+The AIDL ToneOperation is INVALID = 0, STOP = 1, START = 2. Read as START = 1,
+the local ringback tone was silent while the far end rang and played from the
+answer on (and after the hang-up). Seen on an SM8650 phone (OnePlus Ace 5,
+vendor.qti.hardware.radio.ims V12): onRingbackTone(2) one second after the call
+went ALERTING, onRingbackTone(1) just before it went ACTIVE.
+---
+ src/qti_radio_ext_aidl.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/qti_radio_ext_aidl.c b/src/qti_radio_ext_aidl.c
+index d641631..0b3177b 100644
+--- a/src/qti_radio_ext_aidl.c
++++ b/src/qti_radio_ext_aidl.c
+@@ -630,13 +630,17 @@ qti_radio_ext_aidl_handle_ringback_tone_indication(
+     QtiRadioExt* self,
+     const GBinderReader* args)
+ {
+-    /* onRingbackTone(ToneOperation): INVALID = 0, START = 1, STOP = 2 */
++    /*
++     * onRingbackTone(ToneOperation): INVALID = 0, STOP = 1, START = 2.
++     * Seen on SM8650 (vendor.qti.hardware.radio.ims V12): 2 one second after
++     * ALERTING, 1 just before ACTIVE.
++     */
+     gint32 tone;
+     GBinderReader reader;
+ 
+     gbinder_reader_copy(&reader, args);
+     if (gbinder_reader_read_int32(&reader, &tone)) {
+-        qti_radio_ext_emit_ringback_tone(self, tone == 1);
++        qti_radio_ext_emit_ringback_tone(self, tone == 2);
+     } else {
+         DBG("%s: failed to parse ringback tone data", self->slot);
+     }

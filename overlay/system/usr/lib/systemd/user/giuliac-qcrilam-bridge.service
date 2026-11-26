@@ -1,0 +1,16 @@
+[Unit]
+Description=Bridge qcril's AIDL IQcRilAudio to PulseAudio's droid HAL (call audio)
+# In place of audiosystem-passthrough-qti, which only speaks the HIDL interface
+# (docs/stage4-hardware.md, item 1). As that unit: with PulseAudio, whose private D-Bus socket
+# it calls.
+After=pulseaudio.service
+PartOf=pulseaudio.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/qcrilam-bridge.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=pulseaudio.service
