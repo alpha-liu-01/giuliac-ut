@@ -23,7 +23,7 @@ From stage 2 and the maintainer:
 | Keys (power, volume) | working |
 | **Audio** | playback, recording, calls on earpiece and speaker; USB earphones for all of them; Bluetooth calls (live) (item 3); call uplink choppiness to watch |
 | **Cameras** | front and rear, photos, video, flash; Flashlight switch; 1080p60 and 4K60 video on the rear camera; hardware video decoding (item 7) |
-| Charging | working (charging indicator); battery percentage, offline charging untested |
+| **Charging** | charging indicator, battery percentage; time estimates fixed (UPower patch) (item 9); no offline charging mode (the phone boots on a charger, as on ColorOS) |
 | Wi-Fi | working (ssh over Wi-Fi); drops with the screen off (stage 3 or item 10) |
 | USB | networking, ssh and adb (`giuliac_dev`, development images); MTP untested |
 | Storage | userdata grown to the whole partition (stage 2) |
@@ -2041,6 +2041,125 @@ After the reboot into `abf06e2f...`: the plugin and the library are the image's 
 no rejected discovery and no invalid response in `nfcd`'s journal; the maintainer read the same
 card again. All services active; failed units `apparmor` and `console-setup` only.
 
+## 9. Charging
+
+Goal: the battery percentage, the charging state and the time estimates are right; offline
+charging (plugging a charger into a powered-off phone) shows the charger screen instead of
+booting the system. Read only: nothing about how the phone charges is configured (SUPERVOOC,
+OnePlus's fast charging, stays the vendor's).
+
+What is seen (the maintainer, 2026-11-27): the percentage looks right (100 % to 96 % in 8 hours
+unplugged), but the lock screen said "4539 hours, 38 minutes until full".
+
+### Time until full (2026-11-27)
+
+The battery is OPlus's charger driver (`oplus_chg_v2`, the device under
+`soc:oplus,mms_gauge`). Its sysfs values, read while charging from the PC at 100 %:
+
+| Attribute | Value | Meaning in the driver (`third_party/kernel/sm8650-modules/.../v2/oplus_chg_gki.c`) |
+| --- | --- | --- |
+| `capacity` | 100 | the percentage shown on Android (UI SOC, state of charge) |
+| `charge_full`, `charge_full_design` | 6415000 | the design capacity, µAh (correct unit) |
+| `charge_counter` | 5681000 | the gauge's remaining charge, µAh |
+| `charge_now` | 4801 | **the USB input voltage in mV** (10000 while SUPERVOOC runs, 0 on wireless), not a charge |
+| `current_now` | -431 | the battery current in **mA**, not µA (negative while charging) |
+| `energy_full` | 6207 | the gauge's Qmax in mAh, not µWh |
+| `power_now` | 0 | always 0 |
+
+UPower (the daemon that Lomiri's lock screen, the battery indicator and Settings read) takes
+the kernel's standard units: `energy_full` below 0.01 Wh makes it use charge units, so it saw
+6.415 Ah full, 0.0048 Ah now and a 0.43 mA current. That is 28.47 Wh full, 0.02 Wh stored and
+about 2 mW of charging: hundreds or thousands of hours until full (634 days at the moment of
+reading; the maintainer's 4539 hours at a higher current). The percentage was right because
+UPower takes it from `capacity` directly. The lock screen text is Lomiri's `CoverPage.qml`,
+from UPower's display device (`BatteryMonitor.timeToFull`). Stone never had this addressed.
+
+The values can only be corrected inside UPower, which reads sysfs itself. Fix:
+- **`tools/upower/`**: UPower at the packaged version (1.90.3; Ubuntu's 1.90.3-1 carries no
+  patches), plus `upower-0001-Let-udev-properties-declare-odd-charge_now-and-current_now.patch`:
+  two udev properties on a battery device:
+  - `UPOWER_BATTERY_IGNORE_CHARGE_NOW=1`: `charge_now` is not used, so UPower infers the stored
+    charge from the percentage (its existing fallback), which keeps the estimate in step with
+    the percentage shown. `charge_counter` would be the physical charge, but at UI 100 % it
+    still says 89 %, so "until full" would show hours at 100 %.
+  - `UPOWER_BATTERY_CURRENT_NOW_SCALE=1000`: `current_now` times 1000 is in µA.
+  Cross-built in Docker on tools/biometryd's image with meson, with Ubuntu's paths and
+  hardening flags; only `upowerd` is built (same libraries as the packaged one). Into the
+  overlay: `usr/libexec/upowerd` (`20c2e8c9...`).
+- **`usr/lib/udev/rules.d/60-giuliac-battery.rules`**: sets both properties on `battery` under
+  `soc:oplus,mms_gauge`.
+
+Live (the binary bind-mounted over `/usr/libexec/upowerd`, the rule in `/run/udev/rules.d`,
+udev retriggered, UPower restarted): both properties on the device; the battery 28.52 Wh of
+28.52 Wh, 1.65 W (405 mA), state `fully-charged` (the driver had changed to `Full` by then), so
+the lock screen shows "Fully charged". The "until full" text needs a charge below 100 %.
+
+### Offline charging (2026-11-27)
+
+What is seen, before any test:
+- UT's charger mode is `lxc-android-config`'s generator
+  (`lxc-android-config-charger-generator`): on a charger boot it makes `charger.target` the
+  default target (the Android container, whose init runs the charger screen, and usb-moded; no
+  Lomiri). Stone's offline charging works this way (stone's `roadmap-release.md`, item 2).
+- The generator finds a charger boot by `androidboot.mode=*charger*` on the kernel command line,
+  or by `androidboot.bootreason = "usb"` in `/proc/bootconfig` (MediaTek's). This phone's
+  bootloader passes `androidboot.mode` in `/proc/bootconfig` (`androidboot.mode = "normal"`
+  now), and on the command line only `oplusboot.mode=normal`. So a charger boot most likely
+  starts all of Ubuntu Touch.
+- The Android side has what charger mode needs: `/system/bin/charger`, `on charger` sections
+  (one in Halium's `init.halium.rc`), and the QTI health service in the charger class.
+- The kernel's command line, with `oplusboot.mode`, is in the persistent journal for every boot,
+  so a test boot can be identified afterwards.
+- giuliac already carries stone's two fixes for the boot after a charger boot (adbd's FunctionFS
+  wait, usb-moded's rescue mode off).
+
+First test (2026-11-27): the maintainer powered off with the cable to the PC. No charger screen;
+the phone came back up by itself into a normal boot (`oplusboot.mode=normal`,
+`androidboot.mode = "normal"`), with no boot in between. A first reading of the journal said
+the boot had ended in a reboot ("The system will reboot now!"). That was wrong: every boot starts
+at the same clock time before time sync (02:42:34), so `journalctl -b -1` picked an older boot.
+Boots are now read by boot ID (`_BOOT_ID=`).
+
+Second test (2026-11-27), with a temporary `dbus-monitor` unit on logind's manager
+(`giuliac-test-login1`, gone at reboot): Lomiri called `PowerOff` (its Power off button, after a
+250 ms fade-out, `Shell.qml`), logind said "The system will power off now!". Again a normal boot
+by itself.
+
+The PMIC's power-on log (`pmic_pon_log`, the last five power events, oldest first; each boot's
+copy is the previous one shifted by one) shows what happened after both power-offs:
+"Reset Trigger: PS_HOLD, Reset Type: SHUTDOWN, PON Trigger: USB_CHARGER". The phone did power
+off, and the PMIC switched it on again because a charger was present: the usual start of a
+charger boot. Earlier entries are reboots ("HARD_RESET").
+
+So the bootloader decided to boot normally (it sets `oplusboot.mode` and `androidboot.mode`;
+in a charger boot both say `charger`, which OPlus's `boot_mode` module and the charger driver
+read). UT's charger generator never came into it. What is known about that decision:
+- Android powers off the same way: AOSP's init has no charger logic at power-off
+  (`init/reboot.cpp`, `reboot_utils.cpp`: `reboot(RB_POWER_OFF)`).
+- Qualcomm's reference bootloader (ABL) boots into charger mode on a charger power-on without
+  power key or warm reset, if a "charger screen" flag in the `devinfo` partition is set
+  (`fastboot oem enable-charger-screen`). This phone's `devinfo` (4 KiB) is all zeros, so
+  OnePlus's bootloader keeps its settings elsewhere.
+- The bootloader passes no `oplusboot.startupmode` (OPlus's power-on reason; "parse poweron
+  reason i = 0") and no `oplus_charger_present`.
+- Stone's bootloader (an older OnePlus) does boot into charger mode with `force_normal_boot=1`.
+
+Third test (2026-11-27): the cable plugged into the phone after it was off. It booted the system
+again; the PMIC log's new entry is again "SHUTDOWN, PON Trigger: USB_CHARGER", and the boot has
+`oplusboot.mode=normal`. The maintainer found that this is the phone's own behavior: on ColorOS
+and OxygenOS too, a charger plugged into the powered-off phone (or present at power-off) starts
+the system, with no charger screen. So there is no offline charging mode to support; the
+bootloader never asks for one. **Offline charging: skipped** (vendor behavior). The charger
+generator's missing `/proc/bootconfig` case does not matter on this phone for the same reason.
+
+Item 9 status: done. Battery percentage and charging state were already right; the time
+estimates are fixed (rebuilt `upowerd` and the udev rule, live only so far); offline charging
+does not exist on this phone.
+
+Image with the UPower fix: `ubuntu.img` `4362d9b4...`, `userdata-ut.img` `1430911c...` (`upowerd`
+`20c2e8c9...` and the rule checked in it); sent over USB, checksum matched. To check after its
+reboot: the battery's udev properties, UPower's energy and rate, the lock screen's estimate.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -2156,3 +2275,10 @@ card again. All services active; failed units `apparmor` and `console-setup` onl
   early) and rejected the active poll mode (libncicore); both patched and rebuilt; a bank card
   read as ISO-DEP Type 4A/4B, power off and on with the screen works; item 8 done.
 - 2026-11-27: image `abf06e2f...`: NFC from boot, the card read again (the maintainer).
+- 2026-11-27: item 9 (charging) begun: "4539 hours until full" is the OPlus driver's
+  `charge_now` (the USB voltage) and `current_now` (mA); UPower rebuilt with two udev properties
+  for them, a udev rule sets them; sane values live. Offline charging: UT's charger generator
+  does not read `androidboot.mode` from `/proc/bootconfig`, where this bootloader puts it.
+- 2026-11-27: offline charging: three tests (power off with the cable in, twice; plugged in
+  while off): a real power-off each time, the PMIC powers on for the charger, the bootloader boots
+  normally; the same on ColorOS and OxygenOS (the maintainer); skipped; item 9 done.

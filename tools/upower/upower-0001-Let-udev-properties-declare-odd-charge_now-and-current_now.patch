@@ -1,0 +1,50 @@
+From caf091001a246f327c6e5f5ecd86852e40229ed7 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:12:30 -0500
+Subject: [PATCH] linux: Let udev properties declare odd charge_now and
+ current_now
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+OPlus's charger driver (oplus_chg_v2, OnePlus and OPPO phones) reports
+current_now in mA instead of µA, and puts the USB input voltage in mV in
+charge_now. UPower then sees a battery holding a few mWh and charging at
+a few mW, and estimates thousands of hours until full.
+
+Two udev properties on the battery device now correct this:
+UPOWER_BATTERY_IGNORE_CHARGE_NOW=1 ignores charge_now, so the current
+charge is inferred from the percentage, and
+UPOWER_BATTERY_CURRENT_NOW_SCALE=<n> multiplies current_now by n.
+---
+ src/linux/up-device-supply-battery.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/linux/up-device-supply-battery.c b/src/linux/up-device-supply-battery.c
+index a5e68a4..bc65d83 100644
+--- a/src/linux/up-device-supply-battery.c
++++ b/src/linux/up-device-supply-battery.c
+@@ -201,6 +201,20 @@ up_device_supply_battery_refresh (UpDevice *device,
+ 		 */
+ 		values.energy.rate = fabs (g_udev_device_get_sysfs_attr_as_double_uncached (native, "current_now") / 1000000.0);
+ 		values.energy.cur = fabs (g_udev_device_get_sysfs_attr_as_double_uncached (native, "charge_now") / 1000000.0);
++
++		/* QUIRK:
++		 * Some drivers give these attributes their own meaning, which a udev
++		 * rule can declare:
++		 * UPOWER_BATTERY_IGNORE_CHARGE_NOW=1: charge_now is not the charge
++		 * (OPlus's oplus_chg_v2 puts the USB input voltage there), so the
++		 * current charge is inferred from the percentage below;
++		 * UPOWER_BATTERY_CURRENT_NOW_SCALE=<n>: current_now times n is in
++		 * µA (1000 for a driver that reports mA).
++		 */
++		if (g_udev_device_get_property_as_boolean (native, "UPOWER_BATTERY_IGNORE_CHARGE_NOW"))
++			values.energy.cur = 0;
++		if (g_udev_device_get_property_as_double (native, "UPOWER_BATTERY_CURRENT_NOW_SCALE") > 0)
++			values.energy.rate *= g_udev_device_get_property_as_double (native, "UPOWER_BATTERY_CURRENT_NOW_SCALE");
+ 		break;
+ 	case UP_BATTERY_UNIT_ENERGY:
+ 		values.energy.rate = fabs (g_udev_device_get_sysfs_attr_as_double_uncached (native, "power_now") / 1000000.0);
+-- 
+2.53.0
+

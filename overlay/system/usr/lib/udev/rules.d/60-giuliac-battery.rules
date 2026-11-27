@@ -1,0 +1,5 @@
+# The battery of OPlus's charger driver (oplus_chg_v2, the gauge under soc:oplus,mms_gauge):
+# its charge_now is the USB input voltage in mV, not the charge, and its current_now is in mA,
+# not µA. UPower's rebuilt upowerd (tools/upower) reads these two properties: it then infers the
+# charge from the percentage, and scales the current to µA. See docs/stage4-hardware.md, item 9.
+SUBSYSTEM=="power_supply", KERNEL=="battery", DEVPATH=="*/soc:oplus,mms_gauge/*", ENV{UPOWER_BATTERY_IGNORE_CHARGE_NOW}="1", ENV{UPOWER_BATTERY_CURRENT_NOW_SCALE}="1000"

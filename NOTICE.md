@@ -20,6 +20,7 @@ Files in this repository that come from, or are based on, other projects:
 | `overlay/system/usr/share/halium-overlay/vendor/etc/media_profiles_pineapple.xml` | the vendor's (OnePlus, Qualcomm) `/vendor/etc/media_profiles_pineapple.xml`, with two values changed (`maxFrameRate` 60 for h264 and hevc) | the vendor's |
 | `overlay/system/usr/lib/nfcd/plugins/binder.so` (built by `tools/nfcd-binder-plugin/build.sh` with `tools/nfcd-binder-plugin/nfcd-binder-plugin-0001-Report-power-on-after-coreInitialized-and-prediscover.patch`, ours) | nfcd-binder-plugin, github.com/mer-hybris/nfcd-binder-plugin (`25a67ba`, 1.2.1; Slava Monich, Jolla) | BSD-3-Clause |
 | `overlay/system/usr/lib/aarch64-linux-gnu/libncicore.so.1.1.32` (built by `tools/libncicore/build.sh` with `tools/libncicore/libncicore-0001-Poll-passively-only-in-reader-writer-mode.patch`, ours) | libncicore, github.com/mer-hybris/libncicore (`2e91ac7`, 1.1.32; Slava Monich, Jolla, Open Mobile Platform) | BSD-3-Clause |
+| `overlay/system/usr/libexec/upowerd` (built by `tools/upower/build.sh` with `tools/upower/upower-0001-Let-udev-properties-declare-odd-charge_now-and-current_now.patch`, ours) | UPower, gitlab.freedesktop.org/upower/upower (`v1.90.3`; David Zeuthen, Richard Hughes and contributors) | GPL-2.0-or-later |
 
 Not in this repository, fetched by `tools/fetch-inputs.sh` and put into the images: the Pixel 9
 port's `vndservicemanager` (UBports `google-zumapro`, Apache-2.0), UBports' `halium-gki` overlays,
