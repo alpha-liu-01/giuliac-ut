@@ -34,7 +34,8 @@ From stage 2 and the maintainer:
 | AppArmor | `apparmor.service` fails |
 | **Sensors** | rotation, proximity; light sensor readings, automatic brightness, compass, GNSS (first fix in 32 s outdoors), XTRA assistance (item 5) |
 | **Alert slider** | ring, vibrate, silent (item 8) |
-| IR, NFC | untested |
+| **IR emitter** | works through the vendor's HAL; `giuliac-ir` to send codes (item 8) |
+| **NFC** | reads tags (bank card: ISO-DEP Type 4A/4B); patched nfcd binder plugin and libncicore (item 8) |
 
 ## Order
 
@@ -1938,6 +1939,108 @@ now set back.)
 Image with it: `ubuntu.img` `baaca5e9...`, `userdata-ut.img` `1afb7850...`; sent over USB,
 checksum matched. To check after its reboot: the service sets the slider's position at boot.
 
+After the reboot into `baaca5e9...`: "start: position 3, ring" at 6.8 s; failed units `apparmor`
+and `console-setup` only.
+
+### The IR emitter (2026-11-27)
+
+Unlike stone (the kernel's LIRC device `/dev/lirc0`, and a vendor HAL that could not drive it),
+this phone has no LIRC device. It has OnePlus's own: `/dev/oplus_consumer_ir` (drivers
+`oplus_ir_core`, `oplus_ir_spi`) and the AIDL HAL `android.hardware.ir-service.oplus`
+(`vendor.ir-default`, user `system`), registered as `android.hardware.ir.IConsumerIr/default`.
+- The node is `root:root 0600` on the Ubuntu side, but the container has its own `/dev`, where
+  the vendor's `on boot` rules apply (`chown system system`, `chmod 0644`; the ODM's
+  `init.oplus.sensor.rc` `chmod 0666`): `system:system 0666` there. So the HAL can use it.
+- The HAL over `/dev/binder` as phablet: `getCarrierFreqs` (transaction 1) one range, 20000 to
+  60000 Hz; `transmit(38000, [500, 500, 500])` (transaction 2) no exception, and the kernel
+  logged `oplus_ir_spi: transmit for 1500 uS at 38000 Hz`. So it already works; nothing to fix
+  below.
+- Ubuntu Touch has no consumer IR API or remote app. The test tool: `usr/bin/giuliac-ir`, stone's
+  `stone-ir` (the same commands: `info`, `samsung`, `samsung-tv KEY`, `nec`, `raw`, `-r N`) with
+  the sending through the HAL instead of `/dev/lirc0`, so it needs no device permissions. Its
+  encodings checked on the computer: Samsung 0x07/0x02 `E0E040BF`, NEC 0x04/0x08 `20DF10EF`.
+  As phablet: `giuliac-ir info` "carrier 20000 to 60000 Hz"; `giuliac-ir nec 0x04 0x08`: the
+  kernel "transmit for 68030 uS at 38000 Hz" (the whole NEC frame).
+
+Result: `giuliac-ir samsung-tv power` (61.2 ms frame, the kernel "transmit for 61220 uS at
+38000 Hz") turned the maintainer's Samsung TV off, the same TV as stone's test. Done. Not done:
+a user facing remote app (Ubuntu Touch has none).
+
+Image with `giuliac-ir`: `ubuntu.img` `d8849191...`, `userdata-ut.img` `6eed9b14...`; sent over
+USB, checksum matched.
+
+After the reboot into `d8849191...`: `/usr/bin/giuliac-ir` in place, the slider service "start:
+position 3, ring"; failed units `apparmor` and `console-setup` only.
+
+### NFC (2026-11-27)
+
+What is seen: the phone reads and writes 13.56 MHz cards on Android; in System Settings the NFC
+switch is on, with nothing below it.
+
+On the phone:
+- The controller: an NXP SN220 (the HAL: "processChipType Product : SN220", firmware
+  `sn220u.bin`; NCI 2.0, manufacturer 0x04), `/dev/nq-nci`, behind NXP's AIDL HAL
+  `android.hardware.nfc-service.nxp` (`android.hardware.nfc.INfc/default`).
+- `nfcd` 1.2.6 with `nfcd-binder-plugin` 1.2.1 (AIDL backend), `libncicore` 1.1.32,
+  `libnciplugin` 1.2.2 and the repowerd plugin. Its adapter `/nfc0`: enabled, but not powered,
+  mode 0.
+
+Verbose `nfcd` (`-vvv`, the service stopped): the HAL opens (`OPEN_CPLT`), CORE_RESET and
+CORE_INIT work, then `RF_DISCOVER_CMD` (ActivePollA, PassivePollA, PassivePollB) is answered
+with status 1 (STATUS_REJECTED), and the NCI state machine stays in ERROR. Two causes:
+- The binder plugin calls the HAL's `coreInitialized` and `prediscover` (NXP's HAL sends its
+  configuration to the controller from `coreInitialized`) only when the NCI state machine rests
+  in RFST_IDLE (current and next state IDLE). It reported the adapter powered at `OPEN_CPLT`
+  already, and `libnciplugin` then turns the start up mode request (reader mode) into
+  `nci_core_set_state(RFST_DISCOVERY)` while the state machine is still initializing, so it
+  never rests in IDLE and the HAL never got `coreInitialized`. Patched
+  (`tools/nfcd-binder-plugin/nfcd-binder-plugin-0001-Report-power-on-after-coreInitialized-and-prediscover.patch`):
+  the power-on is reported after the first prediscover. Then: `POST_INIT_CPLT`,
+  "CORE_INITIALIZED ok", "PREDISCOVER failed (that's ok)", but the discovery still rejected.
+- The rejection itself: a small NCI client on the HAL (python3-gbinder, the same start up, then
+  RF_DISCOVER variants): with `NFC_A_ACTIVE_POLL_MODE` (ActivePollA, PassivePollA, PassivePollB)
+  status 1; PassivePollA with PassivePollB, or PassivePollA alone, status 0. The SN220 rejects
+  the active poll mode (it is for NFC-DEP, peer to peer, only). `libncicore` adds the active A
+  and F poll modes to reader/writer mode as well (`NCI_TECH_A_POLL`), and its `Technologies`
+  setting cannot tell passive from active. Patched
+  (`tools/libncicore/libncicore-0001-Poll-passively-only-in-reader-writer-mode.patch`): reader/
+  writer mode uses the passive A and F poll modes; peer mode keeps the active ones.
+
+Both are built like biometryd (`tools/nfcd-binder-plugin/build.sh`, its `Dockerfile` on top of
+tools/biometryd's image; `tools/libncicore/build.sh` with that image), at the packaged versions,
+into the overlay: `usr/lib/nfcd/plugins/binder.so` (`face9cd3...`) and
+`usr/lib/aarch64-linux-gnu/libncicore.so.1.1.32` (`baa628b0...`; the package's symlinks point
+to it).
+
+Live (both bind-mounted): "RF_DISCOVER_RSP ok" (PassivePollA, PassivePollB), the state machine
+in RFST_DISCOVERY, `/nfc0` powered, mode 2 (reader/writer). The maintainer held a bank card
+(an emulated card) to the back: `nfcd` found it three times, Type 4B, Type 4B and Type 4A,
+ISO-DEP ("NDEF Tag Application not found", as expected for a bank card), each gone about a second
+later when the card moved ("CORE_INTERFACE_ERROR_NTF (Timeout)", "Target is gone").
+
+Screen off and on: `nfcd`'s repowerd plugin powers NFC with the screen (repowerd's
+`DisplayPowerStateChange`; `AlwaysOn` in `/var/lib/nfcd/settings` would keep it on), so after the
+test it was off, as intended. Waking the screen showed a bug in the first plugin patch: on a
+reopen the NCI state machine was still in RFST_IDLE from the last session, so the plugin called
+`coreInitialized` before the new session's CORE_RESET and CORE_INIT; the HAL's configuration
+traffic got into the reset ("Invalid response 00/03", answered with NXP's A015 parameter), and
+the state machine ended in ERROR (a later power-on from ERROR worked). The patch now restarts
+the state machine before marking the adapter powered. Live, three times NFC off and on through
+`org.sailfishos.nfc.Settings.SetEnabled` (what the Settings switch calls): powered and mode 2
+again each time, three "RF_DISCOVER_RSP ok", no warnings. The rebuilt plugin: `2fe8d7c1...`.
+
+Item 8 status: done. The alert slider, the IR emitter and NFC (reading tags; NFC is powered while
+the screen is on). Not tested: writing a tag, NDEF tags (`nfcd`'s handlers open their links),
+card emulation.
+
+Image with the NFC fixes: `ubuntu.img` `abf06e2f...`, `userdata-ut.img` `e44057df...` (the plugin
+`2fe8d7c1...` and the library `baa628b0...` checked in it); sent over USB, checksum matched. To
+check after its reboot: `/nfc0` powered from boot, a card read without the live mounts.
+
+After the reboot into `abf06e2f...`: the plugin and the library are the image's (no live mounts),
+no rejected discovery and no invalid response in `nfcd`'s journal; the maintainer read the same
+card again. All services active; failed units `apparmor` and `console-setup` only.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -2047,3 +2150,9 @@ checksum matched. To check after its reboot: the service sets the slider's posit
   uses 30 there and hides the setting; item 7 done.
 - 2026-11-27: item 8: the alert slider sets ring, vibrate or silent (a service reading the
   driver's position after its key); confirmed live.
+- 2026-11-27: the IR emitter already works through the vendor's AIDL HAL; `giuliac-ir` (stone's
+  tool, sending through the HAL) turned the maintainer's Samsung TV off.
+- 2026-11-27: NFC: the SN220 got no HAL configuration (the binder plugin reported power too
+  early) and rejected the active poll mode (libncicore); both patched and rebuilt; a bank card
+  read as ISO-DEP Type 4A/4B, power off and on with the screen works; item 8 done.
+- 2026-11-27: image `abf06e2f...`: NFC from boot, the card read again (the maintainer).

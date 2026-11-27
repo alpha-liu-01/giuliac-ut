@@ -1,0 +1,148 @@
+#!/usr/bin/python3 -I
+"""Send infrared remote control codes through the IR emitter (giuliac).
+
+From stone-ut's stone-ir (the same maintainer's stone port): the same commands and encoders,
+but sent through the vendor's IR HAL (AIDL android.hardware.ir.IConsumerIr/default, OnePlus's
+android.hardware.ir-service.oplus, on /dev/binder), which works here: its driver
+(oplus_ir_core, oplus_ir_spi) logs "transmit for N uS at F Hz". The kernel has no LIRC device
+on this phone. See docs/stage4-hardware.md, item 8. Any user can use it (no device permissions:
+the HAL owns /dev/oplus_consumer_ir).
+
+  giuliac-ir info                         the carrier frequencies the emitter supports
+  giuliac-ir samsung ADDR CMD [-r N]      Samsung32, e.g. "samsung 0x07 0x02" =
+                                          TV power (the well-known E0E040BF)
+  giuliac-ir samsung-tv KEY [-r N]        power vol+ vol- mute ch+ ch- source menu
+                                          ok up down left right back home
+  giuliac-ir nec ADDR CMD [-r N]          NEC (8-bit address) or NEC extended
+                                          (16-bit address), as used by many TVs
+  giuliac-ir raw FREQ D1 D2 D3 ... [-r N] raw pattern (microseconds, on first)
+
+-r N repeats the frame N times (default 1, 40 ms apart).
+"""
+import sys
+import time
+
+import gbinder
+
+IFACE = "android.hardware.ir.IConsumerIr"
+TX_GET_CARRIER_FREQS, TX_TRANSMIT = 1, 2
+
+# Samsung TV remote (address 0x07), command codes.
+SAMSUNG_TV = {
+    "power": 0x02, "source": 0x01, "vol+": 0x07, "vol-": 0x0B, "mute": 0x0F,
+    "ch+": 0x12, "ch-": 0x10, "menu": 0x1A, "ok": 0x68, "up": 0x60,
+    "down": 0x61, "left": 0x65, "right": 0x62, "back": 0x58, "home": 0x79,
+}
+
+
+def open_lirc():
+    try:
+        return os.open(DEVICE, os.O_RDWR)
+    except OSError as e:
+        raise SystemExit("%s: %s" % (DEVICE, e.strerror))
+
+
+def features(fd):
+    buf = bytearray(4)
+    fcntl.ioctl(fd, LIRC_GET_FEATURES, buf)
+    return struct.unpack("<I", buf)[0]
+
+
+def pulse_distance(leader_on, leader_off, data, nbits, one_off=1690, zero_off=560, mark=560):
+    """LSB-first pulse-distance code (NEC/Samsung family)."""
+    p = [leader_on, leader_off]
+    for i in range(nbits):
+        p += [mark, one_off if (data >> i) & 1 else zero_off]
+    p.append(mark)
+    return p
+
+
+def samsung(addr, cmd):
+    data = (addr & 0xFF) | (addr & 0xFF) << 8 | (cmd & 0xFF) << 16 | (~cmd & 0xFF) << 24
+    return pulse_distance(4500, 4500, data, 32)
+
+
+def nec(addr, cmd):
+    if addr > 0xFF:                       # extended: 16-bit address
+        a = addr & 0xFFFF
+    else:
+        a = (addr & 0xFF) | (~addr & 0xFF) << 8
+    data = a | (cmd & 0xFF) << 16 | (~cmd & 0xFF) << 24
+    return pulse_distance(9000, 4500, data, 32, one_off=1687, zero_off=562, mark=562)
+
+
+def hal():
+    sm = gbinder.ServiceManager("/dev/binder")
+    remote, status = sm.get_service_sync(IFACE + "/default")
+    if remote is None:
+        raise SystemExit("%s/default is not registered (status %s)" % (IFACE, status))
+    return gbinder.Client(remote, IFACE)
+
+
+def exception_of(reply, what):
+    if reply is None:
+        raise SystemExit("%s: no reply" % what)
+    r = reply.init_reader()
+    ex = r.read_int32()[1]
+    if ex != 0:
+        raise SystemExit("%s: exception %d" % (what, ex))
+    return r
+
+
+def carrier_freqs(client):
+    reply, _ = client.transact_sync_reply(TX_GET_CARRIER_FREQS, client.new_request())
+    r = exception_of(reply, "getCarrierFreqs")
+    ranges = []
+    for _ in range(max(r.read_int32()[1], 0)):
+        r.read_int32()                      # non-null marker
+        r.read_int32()                      # parcelable size
+        ranges.append((r.read_int32()[1], r.read_int32()[1]))
+    return ranges
+
+
+def send(freq, pattern, repeat):
+    if len(pattern) % 2 == 0:
+        raise SystemExit("a pattern must start and end with a pulse (odd count)")
+    client = hal()
+    if not any(lo <= freq <= hi for lo, hi in carrier_freqs(client)):
+        raise SystemExit("%d Hz is outside the emitter's carrier ranges" % freq)
+    for i in range(repeat):
+        if i:
+            time.sleep(0.040)
+        req = client.new_request()
+        req.append_int32(freq)
+        req.append_int32(len(pattern))
+        for d in pattern:
+            req.append_int32(d)
+        reply, _ = client.transact_sync_reply(TX_TRANSMIT, req)
+        exception_of(reply, "transmit")
+    print("sent %d frame(s): %d kHz, %d durations, %.1f ms each" % (
+        repeat, freq // 1000, len(pattern), sum(pattern) / 1000.0))
+
+
+def main(argv):
+    repeat = 1
+    if "-r" in argv:
+        i = argv.index("-r")
+        repeat = int(argv[i + 1])
+        del argv[i:i + 2]
+    if not argv:
+        raise SystemExit(__doc__)
+    what, args = argv[0], argv[1:]
+    if what == "info":
+        for lo, hi in carrier_freqs(hal()):
+            print("carrier %d to %d Hz" % (lo, hi))
+    elif what == "samsung" and len(args) == 2:
+        send(38000, samsung(int(args[0], 0), int(args[1], 0)), repeat)
+    elif what == "samsung-tv" and len(args) == 1 and args[0] in SAMSUNG_TV:
+        send(38000, samsung(0x07, SAMSUNG_TV[args[0]]), repeat)
+    elif what == "nec" and len(args) == 2:
+        send(38000, nec(int(args[0], 0), int(args[1], 0)), repeat)
+    elif what == "raw" and len(args) >= 2:
+        send(int(args[0]), [int(x) for x in args[1:]], repeat)
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

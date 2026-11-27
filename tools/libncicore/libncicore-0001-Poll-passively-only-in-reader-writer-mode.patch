@@ -1,0 +1,47 @@
+From c326f43c5561846a9feb2d492da645a5b085a4c9 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 02:14:29 -0500
+Subject: [PATCH] [ncicore] Poll passively only in reader/writer mode
+
+Reader/writer mode added NCI_TECH_A_POLL and NCI_TECH_F_POLL, which
+include the active poll modes. Those are for NFC-DEP (peer mode) only;
+tags are passive. An NXP SN220 (NCI 2.0, OnePlus Ace 5) answers an
+RF_DISCOVER_CMD holding NFC_A_ACTIVE_POLL_MODE with STATUS_REJECTED, so
+the adapter never polls; the same command without it is accepted. Use
+the passive A and F poll modes for reader/writer; peer mode still adds
+the active ones.
+---
+ src/nci_transition_idle_to_discovery.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/nci_transition_idle_to_discovery.c b/src/nci_transition_idle_to_discovery.c
+index 61484f2..4c67b44 100644
+--- a/src/nci_transition_idle_to_discovery.c
++++ b/src/nci_transition_idle_to_discovery.c
+@@ -292,15 +292,20 @@ nci_transition_idle_to_discovery_discover(
+     };
+ 
+     /*
+-     * RW Modes: Poll A/B/F/V
++     * RW Modes: Poll A/B/F/V (passive: tags are passive, the active
++     *           modes are for NFC-DEP only)
+      * Peer Modes: Poll/Listen A/F
+      * CE Modes: Listen A/B
++     *
++     * Some controllers reject a discovery with active modes: NXP SN220
++     * answers RF_DISCOVER_CMD with STATUS_REJECTED as soon as it holds
++     * NFC_A_ACTIVE_POLL_MODE, and then reads no tags at all.
+      */
+ 
+     if (sm->op_mode & NFC_OP_MODE_RW) {
+-        techs |= NCI_TECH_A_POLL |
++        techs |= NCI_TECH_A_POLL_PASSIVE |
+             NCI_TECH_B_POLL |
+-            NCI_TECH_F_POLL |
++            NCI_TECH_F_POLL_PASSIVE |
+             NCI_TECH_V_POLL;
+     }
+ 
+-- 
+2.53.0
+
