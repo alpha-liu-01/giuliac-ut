@@ -24,7 +24,8 @@ From stage 2 and the maintainer:
 | **Audio** | playback, recording, calls on earpiece and speaker; USB earphones for all of them; Bluetooth calls (live) (item 3); call uplink choppiness to watch |
 | **Cameras** | front and rear, photos, video, flash; Flashlight switch; 1080p60 and 4K60 video on the rear camera; hardware video decoding (item 7) |
 | **Charging** | charging indicator, battery percentage; time estimates fixed (UPower patch) (item 9); no offline charging mode (the phone boots on a charger, as on ColorOS) |
-| Wi-Fi | working (ssh over Wi-Fi); drops with the screen off (stage 3 or item 10) |
+| Wi-Fi | working (ssh over Wi-Fi); stays connected with the screen off (Wake-on-WLAN) (item 11) |
+| **Suspend** | the phone suspends with the screen off, Wi-Fi and Bluetooth on, and wakes for traffic (item 11) |
 | USB | networking, ssh and adb (`giuliac_dev`, development images); MTP untested |
 | Storage | userdata grown to the whole partition (stage 2) |
 | **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound and ringback, SMS, MMS (Wi-Fi on or off) work (item 1); other call audio routes, SIM 2 open |
@@ -2165,6 +2166,10 @@ reboot: the battery's udev properties, UPower's energy and rate, the lock screen
 Scope (the maintainer, 2026-11-27): deep sleep is proven to work; thermal profiles move to the
 performance stage (stage 3). What is left here is AppArmor.
 
+Correction (2026-11-27, item 11): the phone had never suspended. `suspend_stats` showed 0
+successes on every boot; the overnight drop (100 % to 96 % in 8 hours) was the CPUs' idle
+states with the system awake. Item 11 makes it suspend.
+
 ### AppArmor (2026-11-27)
 
 Goal: `apparmor.service` loads the system profiles; confined services and apps work, with D-Bus
@@ -2258,6 +2263,93 @@ Image: `ubuntu.img` `0d0b5222...`, `userdata-ut.img` `4f5e03d1...` (`/etc/system
 holds only `lxc-android-config.conf`, `/etc/default/usb-moded.d/` only `device-specific-config.conf`
 and `giuliac.conf`); sent over USB. To check after its reboot: journald without kernel messages,
 usb-moded without `-D`, adb and ssh as before.
+
+## 11. Wi-Fi with the screen off, and suspend (2026-11-27)
+
+The maintainer: Wi-Fi drops with the screen off. Suspend (here: suspend to RAM, the kernel's
+"deep sleep", with userspace frozen) turned out to be the same subject, and it had never
+succeeded: `/sys/kernel/debug/suspend_stats` showed `success: 0` on every boot, the failures
+counting up. Three things stopped it, one behind the other.
+
+How it was measured: a logger on the PC (the phone unplugged, the screen off) sent nothing for
+6 minutes, then a ping and an ssh connection every 2 s for 2 minutes. On the phone, the time
+spent suspended is `CLOCK_BOOTTIME` minus `CLOCK_MONOTONIC` (the second stops during suspend),
+and the reasons are the kernel's `Pending Wakeup Sources` lines (the kernel log back in the
+journal for the session, a `/run` drop-in). Journal timestamps cannot measure it: journald stamps
+kernel lines when it reads them, after the resume.
+
+### 1. Bluetooth's suspend preparation
+
+At every suspend attempt the Bluetooth core's PM notifier prepares the controller with HCI
+commands (scanning off, wake filters). Behind `hci_vhci` the controller is the Android HAL's
+(bluebinder), so the commands go over the chip's UART, and the UART driver's wakeup source
+(`898000.qcom,qup_uart`) was pending each time: the attempt aborted. Android sends nothing at
+suspend; its HAL puts the UART to sleep itself.
+
+Fix: `kernel/vhci/0002-Bluetooth-hci_vhci-leave-the-controller-alone-at-suspend.patch`, a module
+parameter `no_suspend_notifier` (default on) that sets the core's
+`HCI_QUIRK_NO_SUSPEND_NOTIFIER`. `tools/build-rootfs.sh` applies every `kernel/vhci/*.patch`.
+
+Live (the patched module loaded by hand, bluebinder restarted): suspends now reached the freeze,
+and failed there on the next two causes.
+
+### 2. Wi-Fi: no Wake-on-WLAN trigger
+
+With no Wake-on-WLAN (WoWLAN) trigger set, the kernel's cfg80211 disconnects Wi-Fi at every
+suspend (`reason=3`, locally generated): this is the drop with the screen off. The wpa_supplicant
+log showed it at 14:10:02 and 14:13:01 in a quiet run. The phy supports every trigger
+(`iw phy`); the vendor's `wpa_supplicant_overlay.conf` sets `wowlan_triggers=magic_pkt`, but on
+UT NetworkManager starts wpa_supplicant without a configuration file, and NetworkManager's own
+setting, `wifi.wake-on-wlan`, was at its default (`0x1`, leave it alone), so nothing set one.
+
+The disconnect also blocked suspend: removing the access point's peer frees qcacld's per-peer
+`peer_set_key` wakeup source (`components/mlme/core/src/wlan_mlme_main.c`), which sends a uevent
+while userspace freezes. The health HAL (`android.hardware.health-service.qti`) waits on the uevent
+socket with `EPOLLWAKEUP`, so the `NETLINK` wakeup source aborts the freeze.
+
+Fix: `overlay/system/usr/lib/NetworkManager/conf.d/zz-giuliac-wake-on-wlan.conf`, a global default
+`wifi.wake-on-wlan=8` (the magic packet, the vendor's trigger) for connections that leave it at
+the default. With a trigger set, cfg80211 keeps the link and the Wi-Fi chip wakes the phone for
+traffic to it (qcacld's own wake patterns, ARP and unicast).
+
+### 3. Bluetooth's background scan without a filter
+
+BlueZ keeps a passive LE scan running for paired devices that reconnect by themselves (the
+keyboard). The kernel normally lets the controller filter it to those devices (the accept list),
+but it cannot put a device that gave an IRK (an identity resolving key, for private addresses)
+there unless LL privacy is on (the controller resolving private addresses itself), and in kernel
+6.1 that is an experimental feature, off by default (`net/bluetooth/hci_sync.c`,
+`hci_le_add_accept_list_sync`). The keyboard gave one (`identity_resolving_keys` in debugfs), so
+the scan took every advertisement nearby, about 19 a second (other people's phones and laptops),
+each one over the UART: `898000.qcom,qup_uart` pending again.
+
+The controller supports LL privacy (LE feature bit 6; a 32-entry resolving list), and the kernel
+offers it to BlueZ (`15c0a148-c273-11ea-b3de-0242ac130004`, "LL privacy").
+
+Fix: `patches/bluez/0001-main.conf-LL-privacy-for-the-background-scan.patch`, BlueZ's
+`KernelExperimental` set to that UUID in `/etc/bluetooth/main.conf` (BlueZ reads no other main
+configuration), applied by `tools/build-rootfs.sh` to the root filesystem's copy, no fuzz.
+
+### Live results
+
+| Run | Setup | Suspends (success / failed) | Asleep | Reachable | Wi-Fi drops |
+| --- | --- | --- | --- | --- | --- |
+| Before | stock | 0 / counting up | about 1.5 s of the boot | yes (the phone never slept) | at each attempt |
+| Patched vhci | 1 | 0 / +16 in two runs (`NETLINK`, `qup_uart`) | none | 55 of 57 probes | yes |
+| WoWLAN, Bluetooth off | 1, 2 | 80 / +20 | 352 s in 8 minutes | 52 of 52 probes (ping and ssh) | none |
+| LL privacy, Bluetooth on | 1, 2, 3 | +52 / +6 | 442 s in 8.5 minutes | yes (ssh) | none |
+| Image `dc15fe30...`, Bluetooth on | 1, 2, 3 from boot | 121 / 15 | 291 s in 8 minutes | 54 of 54 probes (ping and ssh) | none |
+
+The failures that remain are real wake events, which a suspend attempt is meant to give way to:
+messages from the modem over QRTR (`qcom_rx_wakelock`, the most), RTC alarms, the battery gauge,
+and once each `NETLINK` and the Wi-Fi chip (`cnss_pci`, `-11` at noirq). With LL privacy, the
+accept list and the resolving list hold the keyboard, and `btmon` saw 0 advertising reports in
+60 s.
+
+Image: `ubuntu.img` `dc15fe30...`, `userdata-ut.img` `977e06ab...` (the three fixes checked inside
+it), to be sent over USB. To check after its reboot:
+`iw phy phy0 wowlan show` (magic packet), `btmgmt` showing LL privacy on, the keyboard and the
+earbuds reconnecting, then the quiet run again.
 
 After the reboot into `0d0b5222...`: journald with lxc-android-config's `ReadKMsg=no` and
 `SystemMaxUse=500M` (no other drop-ins), no kernel lines in this boot's journal; usb-moded runs
@@ -2397,3 +2489,13 @@ Failed units: `console-setup` only.
   debug log off in development images; the GNSS HAL's QHDC loop found (stage 3).
 - 2026-11-27: image `0d0b5222...`: the journal quiet (3 lines a minute, the check's own); stage 4
   done, ready for stage 3.
+- 2026-11-27: item 11 (Wi-Fi with the screen off): suspend had never succeeded (item 10's note
+  corrected); three blockers: Bluetooth's HCI commands at suspend (vhci patch 0002), no
+  Wake-on-WLAN trigger (NetworkManager default, magic packet), the unfiltered LE background
+  scan (BlueZ LL privacy); all three live: the phone suspends, Wi-Fi stays connected and
+  reachable.
+- 2026-11-27: image `dc15fe30...`: the three fixes active from boot (WoWLAN magic packet,
+  `no_suspend_notifier=Y`, the keyboard in the accept and resolving lists); the keyboard and the
+  earbuds reconnect by themselves (the maintainer).
+- 2026-11-27: the quiet run on image `dc15fe30...` (Bluetooth on): 121 suspends, 15 failed
+  attempts (wake events), 291 s asleep in 8 minutes, 54 of 54 probes answered, no Wi-Fi drop.

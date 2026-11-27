@@ -1,0 +1,48 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Subject: [PATCH] Bluetooth: hci_vhci: option to leave the controller alone at suspend
+
+At a system suspend the Bluetooth core's PM notifier prepares the controller with HCI
+commands (scanning off, event filters). On Halium the controller behind vhci is the Android
+HAL's (bluebinder), so the commands go over the chip's UART, and the UART driver's wakeup
+source aborts the suspend while it is busy. Every suspend attempt failed this way, so the
+phone never slept. Android sends nothing at suspend; its HAL puts the UART to sleep itself.
+Add a module parameter, no_suspend_notifier (default on), that sets
+HCI_QUIRK_NO_SUSPEND_NOTIFIER.
+
+--- a/drivers/bluetooth/hci_vhci.c
++++ b/drivers/bluetooth/hci_vhci.c
+@@ -40,6 +40,14 @@
+  */
+ static bool legacy_sco = true;
+ 
++/* giuliac: at a system suspend the Bluetooth core prepares the controller (scanning off, wake
++ * filters) with HCI commands. Through this device they go to bluebinder and the Android HAL,
++ * and over the chip's UART, whose wakeup source then aborts the suspend: every attempt failed
++ * this way. On Android nothing is sent at suspend; the HAL puts the UART to sleep itself.
++ * With no_suspend_notifier (default on) the core leaves the controller alone at suspend.
++ */
++static bool no_suspend_notifier = true;
++
+ struct vhci_data {
+ 	struct hci_dev *hdev;
+ 
+@@ -349,6 +357,9 @@
+ 	if (legacy_sco)
+ 		set_bit(HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN, &hdev->quirks);
+ 
++	if (no_suspend_notifier)
++		set_bit(HCI_QUIRK_NO_SUSPEND_NOTIFIER, &hdev->quirks);
++
+ 	if (hci_register_dev(hdev) < 0) {
+ 		BT_ERR("Can't register HCI device");
+ 		hci_free_dev(hdev);
+@@ -616,6 +627,9 @@
+ module_param(legacy_sco, bool, 0644);
+ MODULE_PARM_DESC(legacy_sco, "Set up SCO links with the legacy command (controller default data path)");
+ 
++module_param(no_suspend_notifier, bool, 0644);
++MODULE_PARM_DESC(no_suspend_notifier, "Leave the controller alone at system suspend (no HCI commands)");
++
+ MODULE_AUTHOR("Marcel Holtmann <marcel@holtmann.org>");
+ MODULE_DESCRIPTION("Bluetooth virtual HCI driver ver " VERSION);
+ MODULE_VERSION(VERSION);

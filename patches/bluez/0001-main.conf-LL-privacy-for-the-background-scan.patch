@@ -1,0 +1,25 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:00:00 -0500
+Subject: [PATCH] main.conf: LL privacy for the background scan
+
+Turn on the kernel's LL privacy (the controller resolves private addresses
+itself, from its resolving list). Without it, the kernel cannot put a
+device that gave an IRK (an identity resolving key, as a paired LE
+keyboard does) in the controller's accept list, so the background scan
+for the devices that reconnect by themselves takes every advertisement
+nearby. On the OnePlus Ace 5 (giuliac) that was about 19 reports a second
+over the UART to the Bluetooth chip, and each one woke the phone or kept it
+from suspending. With it, the scan reports only the paired devices.
+---
+--- a/src/main.conf
++++ b/src/main.conf
+@@ -143,6 +143,9 @@
+ # 6fbaf188-05e0-496a-9885-d6ddfdb4e03e (BlueZ Experimental ISO socket)
+ # Defaults to false.
+ #KernelExperimental = false
++# LL privacy, so that the background scan for paired LE devices that gave an
++# IRK can use the controller's accept list (giuliac, docs/stage4-hardware.md)
++KernelExperimental = 15c0a148-c273-11ea-b3de-0242ac130004
+ 
+ # The duration to avoid retrying to resolve a peer's name, if the previous
+ # try failed.

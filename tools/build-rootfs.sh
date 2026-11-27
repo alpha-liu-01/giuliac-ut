@@ -103,12 +103,22 @@ tar -xzf "$ROOTFS_TAR" -O "./$CAMVF" >"$OUT/ViewFinderOverlay.qml"
 patch --fuzz=0 -s -o "$GEN/$CAMVF" "$OUT/ViewFinderOverlay.qml" "$ROOT"/patches/camera-app/0001-*.patch
 chmod 644 "$GEN/$CAMVF"
 rm -f "$OUT/ViewFinderOverlay.qml"
+# BlueZ's main.conf with the kernel's LL privacy on, so the background scan for paired LE
+# devices uses the controller's accept list instead of waking the phone for every advertisement
+# nearby (docs/stage4-hardware.md, item 11); BlueZ reads no other main.conf
+BTCONF=etc/bluetooth/main.conf
+mkdir -p "$GEN/$(dirname "$BTCONF")"
+tar -xzf "$ROOTFS_TAR" -O --wildcards "*$BTCONF" >"$OUT/main.conf"
+patch --fuzz=0 -s -o "$GEN/$BTCONF" "$OUT/main.conf" "$ROOT"/patches/bluez/0001-*.patch
+chmod 644 "$GEN/$BTCONF"
+rm -f "$OUT/main.conf"
 # hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
 # built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
 # symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock
-# source with kernel/vhci/*.patch (legacy SCO setup for Bluetooth call audio: item 3), as an
-# external module, so the kernel tree stays clean (a changed tree would build a "-dirty" release
-# that the running kernel refuses). Debug info stripped only.
+# source with kernel/vhci/*.patch (legacy SCO setup for Bluetooth call audio: item 3; no HCI
+# commands at suspend: item 11), as an external module, so the kernel tree stays clean (a
+# changed tree would build a "-dirty" release that the running kernel refuses). Debug info
+# stripped only.
 [ -f "$ROOT/out/kernel/Module.symvers" ] || { echo "no out/kernel: run tools/build-kernel.sh" >&2; exit 1; }
 VB=$OUT/vhci-build
 rm -rf "$VB"
