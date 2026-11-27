@@ -33,7 +33,8 @@ From stage 2 and the maintainer:
 | **Fingerprint** | enrollment, lock screen unlock, also with the screen off, haptic feedback (optical under-display sensor; key agreement, illumination helper, biometryd main, Lomiri patch) (item 6) |
 | AppArmor | `apparmor.service` fails |
 | **Sensors** | rotation, proximity; light sensor readings, automatic brightness, compass, GNSS (first fix in 32 s outdoors), XTRA assistance (item 5) |
-| Alert slider, IR, NFC | untested |
+| **Alert slider** | ring, vibrate, silent (item 8) |
+| IR, NFC | untested |
 
 ## Order
 
@@ -1899,6 +1900,44 @@ range may slow it down there).
 Image with the front camera change: `ubuntu.img` `7ad82a25...`, `userdata-ut.img` `3400734a...`;
 sent over USB, checksum matched.
 
+## 8. The alert slider, IR, NFC
+
+### The alert slider (2026-11-27)
+
+What is seen: the three position alert slider does nothing.
+
+The driver (OnePlus's `oplus_tri_key`, hall sensors; source in
+`third_party/kernel/sm8650-modules/oplus/kernel/device_info/tri_state_key/`):
+- the position in `/proc/tristatekey/tri_state`, readable by everyone: 1 top, 2 middle,
+  3 bottom;
+- on every change `report_key_value()` presses and releases `KEY_F3` on the input device
+  `oplus,hall_tri_state_key` (it passes 1 to 3 as the value, which the input layer turns into
+  1: pressed); the kernel logs "tri_key: report up/mid/down key successful!";
+- the maintainer moved it bottom, middle, top, middle, bottom, twice: the kernel logged mid, up,
+  mid, down each time. (A first 60 s event logger had ended before the moves.)
+
+Ubuntu Touch has no notion of the slider. Its sound settings are AccountsService's
+`com.lomiri.touch.AccountsService.Sound`: `SilentMode`, and `IncomingCallVibrateSilentMode` /
+`IncomingMessageVibrateSilentMode` (vibrate in silent mode); System Settings and the sound
+indicator use them.
+
+Fix: `usr/libexec/giuliac/alert-slider.py` with `giuliac-alert-slider.service` (root), OnePlus's
+meaning of the positions, for every user AccountsService knows:
+- bottom, ring: `SilentMode` false, both vibrations in silent mode true (Ubuntu Touch's default,
+  so that silent mode switched on from the indicator vibrates again);
+- middle, vibrate: `SilentMode` true, both vibrations in silent mode true;
+- top, silent: `SilentMode` true, both vibrations in silent mode false.
+At start and after each `KEY_F3`, it reads the position file.
+
+Live: "position 2, vibrate", "position 1, silent", "position 3, ring" for each move (a quick
+move from top to bottom came as one change). The maintainer: the indicator shows the crossed out
+speaker in the top two positions, with vibration in the middle one and none at the top, as
+expected. (A first version left the vibrations off in the ring position after the silent one;
+now set back.)
+
+Image with it: `ubuntu.img` `baaca5e9...`, `userdata-ut.img` `1afb7850...`; sent over USB,
+checksum matched. To check after its reboot: the service sets the slider's position at boot.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -2006,3 +2045,5 @@ sent over USB, checksum matched.
 - 2026-11-27: image `4a066f23...`: the Flashlight rule and the 60 fps pieces in place from boot.
 - 2026-11-27: hardware video decoding confirmed; the front camera has no 60 fps mode, so the app
   uses 30 there and hides the setting; item 7 done.
+- 2026-11-27: item 8: the alert slider sets ring, vibrate or silent (a service reading the
+  driver's position after its key); confirmed live.

@@ -1,0 +1,13 @@
+[Unit]
+Description=Alert slider: ring, vibrate and silent
+# See /usr/libexec/giuliac/alert-slider.py. AccountsService is started on demand over D-Bus.
+After=dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/alert-slider.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
