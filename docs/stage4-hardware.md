@@ -2410,6 +2410,79 @@ After its reboot (2026-11-27): `vendor.qms` started by init with both children, 
 socket, 0.06 s of CPU in its first 40 s; Wi-Fi as before; the GNSS HAL running. To check: a GNSS
 fix outdoors, and QMS's network use over a longer run.
 
+After 22 minutes (2026-11-27): no internet socket from QMS or its children at the check (a
+point in time: a short connection between checks would not show), 0.47 s of CPU in all.
+
+## 13. Display: the crtc_event thread (2026-11-27)
+
+The display's `crtc_event:199` kernel thread (the event worker of the panel's CRTC, the
+display pipeline) used 22 to 27 % of a core with the screen on, even on a still screen, and woke
+about 1,500 times a second.
+
+Cause, from its kernel stack sampled 400 times: almost every sample in `vblank_ctrl_worker` →
+`sde_crtc_vblank` → a runtime resume or suspend of the display subsystem (MDSS):
+`msm_dss_enable_vreg` (regulators), `msm_dss_enable_clk` (clocks, PLL), bus bandwidth votes,
+`sde_rsc` (Qualcomm's display power-state controller), `sde_vbif_axi_halt_request`, each a round
+trip to the power controller over RPMh. A trace of the DRM events (2 s): the vendor composer's
+`SDM_EventThread` queues a vblank event on every frame (104 a second); with DRM's
+`vblankoffdelay` at -1 (switch off as soon as nobody waits), the vblank interrupt was switched
+off after each event and on again for the next, and with this command mode panel
+(`1264x2780x120cmd`) each switch powers the display hardware down or up.
+
+Why every frame: Mir's Android platform (`mir-android2-platform`,
+`hwc_blanking_control.cpp`) turns HWC vsync on when the display turns on and off only when it
+turns off; Mir uses the vsync timestamps to pace its clients. Android's SurfaceFlinger turns
+hardware vsync off when nothing draws.
+
+Live, the parameter set by hand for 10 s each: stock 22.4 % and 1,403 switches a second; 0 (keep
+vblank on): 0.4 % and 119 (one per frame); back to stock 24.2 %.
+
+Battery (the maintainer: unplugged, the screen on and still, automatic brightness off; a script
+on the phone, `/run/giuliac-vblank-power.py`, alternated the two values every 2 minutes, holding
+the screen on through repowerd, and put the stock value back):
+
+| Phase | Current, mean (median) | Power | `crtc_event` |
+| --- | --- | --- | --- |
+| stock | 111 mA (102) | 497 mW | 27.1 % |
+| vblank on | 104 mA (100) | 464 mW | 0.1 % |
+| stock | 109 mA (104) | 487 mW | 27.2 % |
+| vblank on | 107 mA (101) | 476 mW | 0.1 % |
+
+Brightness 899 throughout. Keeping the display hardware powered between frames costs less than
+switching it off and on 120 times a second.
+
+First fix (replaced, see below): `overlay/system/usr/lib/tmpfiles.d/giuliac-vblank.conf`,
+`vblankoffdelay` 0 at boot (`drm` is built into the kernel, so the parameter exists before
+`systemd-tmpfiles-setup`, at 2.65 s). With the screen off the CRTC is disabled and the vblank interrupt with it.
+Not done: Mir turning HWC vsync off when nothing draws, as Android does (a Mir change; it
+would save the per-frame vblank interrupt on a still screen too).
+
+Image: `ubuntu.img` `5d3faa59...`, `userdata-ut.img` `e3e401d5...` (the tmpfiles line checked
+inside it, item 12's `qms.rc` still there), sent over USB. To check after its reboot:
+`vblankoffdelay` 0, `crtc_event` near 0 % with the screen on.
+
+After its reboot (2026-11-27): `vblankoffdelay` was -1 again. `systemd-tmpfiles` had written 0
+(no error), but the vendor sets the value itself: `/vendor/bin/init.qcom.early_boot.sh`, run by
+Android init at early boot in the container, writes -1, after the tmpfiles line. So -1 is the
+vendor's value, chosen for Android, whose compositor turns vsync off when nothing draws.
+
+Decision (the maintainer, 2026-11-27): override it with 0, a deliberate exception to keeping the
+vendor's values, on the measurement above.
+
+Fix, replacing the tmpfiles line (removed):
+`overlay/system/usr/share/halium-overlay/vendor/bin/init.qcom.early_boot.sh`, the vendor's
+script with a comment and that one value changed (`echo 0`), bind-mounted over the original
+by the Halium overlay at container start, as `vndservicemanager` is.
+
+Image: `ubuntu.img` `272d69a0...`, `userdata-ut.img` `1ad19f90...` (the script checked inside it,
+identical to the repository's, mode 755; no tmpfiles line), sent over USB. To check after its
+reboot: `vblankoffdelay` 0, `crtc_event` near 0 % with the screen on.
+
+After its reboot (2026-11-27): the script bind-mounted over the vendor's, `vblankoffdelay` 0 from
+boot; `crtc_event` 0.8 % of a core and 118 wake-ups a second (one per frame) with the screen on,
+against 22 to 27 % and about 1,500 before; items 11 and 12 as before (Wake-on-WLAN, Bluetooth,
+QMS with no QHDC lookups). Item 13 done.
+
 After the reboot into `0d0b5222...`: journald with lxc-android-config's `ReadKMsg=no` and
 `SystemMaxUse=500M` (no other drop-ins), no kernel lines in this boot's journal; usb-moded runs
 `--systemd --force-syslog -f`; adb, ssh, AppArmor (162 profiles) and all services active; SIM 1
@@ -2566,3 +2639,11 @@ Failed units: `console-setup` only.
 - 2026-11-27: QMS run as on stock (the maintainer): `setcon` stub preloaded by an overlay
   `qms.rc`; live: `IQHDC` registered, the loop stopped, no internet socket from QMS.
 - 2026-11-27: image `45e33d95...`: QMS starts by itself with `IQHDC`; no QHDC lookups from boot.
+- 2026-11-27: item 13 (crtc_event): Mir keeps HWC vsync on, and DRM switched vblank off after
+  every event, powering the display hardware down and up 120 times a second (25 % of a core);
+  vblank kept on: 0.1 %, and 3 to 5 mA less with the screen on (measured with the maintainer).
+- 2026-11-27: image `5d3faa59...`: the vendor's `init.qcom.early_boot.sh` writes -1 after the
+  tmpfiles line; overriding the vendor's value with 0 (the maintainer), through an overlay copy
+  of the script.
+- 2026-11-27: image `272d69a0...`: `vblankoffdelay` 0 from boot, `crtc_event` 0.8 % with the
+  screen on; item 13 done.
