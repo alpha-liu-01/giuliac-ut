@@ -1135,6 +1135,67 @@ Image with `usb-recheck.py` and the development journal limits (2 GB, 128 MB fil
 was on NetworkManager's shared address 10.42.0.1 instead of `giuliac_dev`'s (`usb-dev-mode`
 selects it again at the next session start). Sent over Wi-Fi; checksum matched.
 
+### adb after the USB earphones, part 2: a stale rndis0 (2026-11-26, image `db482a49...`)
+
+After the reboot the maintainer repeated the sequence; adb came back and was lost again 3 s
+later. usb-moded's log: the watcher's replay worked (102 s, `giuliac_dev` selected), then
+"mode giuliac_dev: network interface rndis0 does not exist", three 1 s retries, "mode setting
+failed, try charging_only". Asking for the mode again (`usb_moded_util -s giuliac_dev`) failed
+the same way.
+- `rndis0` was still registered (`ip -d link`: ifindex 15, `parentbus gadget parentdev
+  gadget.0`), but `/sys/class/net/rndis0` was a dangling link: in host mode the controller
+  removes its gadget device and makes a new `gadget.0`, without the interface. usb-moded checks
+  the sysfs path. (`rndis_adb` worked after the first fix because NetworkManager's tethering sets
+  up its network, not usb-moded.)
+- Removing `/sys/kernel/config/usb_gadget/g1/functions/rndis.usb0` (not linked in
+  `charging_only`) removed the interface; `usb_moded_util -s giuliac_dev` then remade the
+  function with a new `rndis0`: `giuliac_dev` active, adb back.
+
+Fix, in `usb-recheck.py`: at each check (1 to 15 s after a Type-C event), if `rndis0` is
+dangling and no configuration links the function, it removes the function; if usb-moded is in
+`charging_only` with a cable present and a different saved mode (`get_config`, not
+`charging_only` or `ask`), it asks for the saved mode once. Chargers have their own mode in
+usb-moded. Live test (transient unit), the same sequence: 2113 s "rndis0 was left on a removed
+gadget device: removed the RNDIS function", 2128 s the replay, `giuliac_dev`; adb back by itself
+(the maintainer).
+
+### IMS media daemon restart loop (item 1, 2026-11-26)
+
+`vendor.ims_rtp_daemon` (Qualcomm's IMS media on the application processor: Wi-Fi calling and
+video calls; VoLTE voice runs in the modem) restarted about every 5 s all boot long. Its log
+(logcat, one run):
+- QMI service registered, AIDL `vendor.qti.ImsRtpService.IRTPService` registered;
+- `qpNetSetReadFds - DataD IPC socket not available`, `qpCheckSockEventsOnNetConnProfiles :
+  pNetConnProfileArray NULL`, `qpDplMainLoop : DPL Initialize Failed, Exit`,
+  `SingoConfig::Init()| FATAL error cannot recover: Unable to get DPLConfig`, then
+  `qvp_rtp_dpl_init_cb: Dpl initialize Failure`; exit status 2.
+- The messages are in `lib-imsdpl.so` (its IPC to the data daemon). `vendor.ims-dataservice-
+  daemon` runs and `vendor.ims.DATA_DAEMON_STATUS` is 1; `imsdaemon` (with its `ims_datad`
+  socket) accepts the RTP daemon as a client and releases its PDN reference when it exits. What
+  is missing is the DPL configuration and network connection profiles, which on Android come
+  from the framework's IMS service (not on Halium). ofono does not use Wi-Fi calling or video
+  calls here, so there is nothing to bring it up for.
+
+Fix: `usr/share/halium-overlay/vendor/etc/init/ims_rtp_daemon.rc` (bind-mounted over the
+vendor's by the Halium overlay): the same service, `disabled`, and without the vendor's
+`restart` on `vendor.ims.DATA_DAEMON_STATUS=1`. Live: `stop vendor.ims_rtp_daemon` in the
+container; no restart in the next seconds; ofono IMS `Registered` and `VoiceCapable` true.
+
+Image with this and the extended `usb-recheck.py`: `ubuntu.img` `be670c24...`,
+`userdata-ut.img` `0355dbde...` (the `.rc` mode 0644, the watcher compared equal); sent over
+Wi-Fi, checksum matched. To check after its reboot: `init.svc.vendor.ims_rtp_daemon` stopped
+and no restarts; IMS registered; a call and an SMS work; the journal keeps the whole boot.
+
+### After the reboot into `be670c24...` (2026-11-26)
+
+The maintainer: VoLTE and MMS still work. The boot log:
+- `ims_rtp_daemon`: the only line is init parsing the overlay's `.rc` (3.22 s); no start,
+  `init.svc.vendor.ims_rtp_daemon` unset, `sys.init.updatable_crashing` gone. IMS registered.
+- The journal is continuous from 0 s (entries in every 10 s from 0 to 70 s): the 2 GB limit and
+  128 MB files keep the whole boot.
+- `giuliac-usb-recheck` and `giuliac-bt-autoconnect` active; the autoconnect tried the earbuds
+  three times (`br-connection-page-timeout`: not around) and left them to connect by themselves.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -1193,3 +1254,9 @@ selects it again at the next session start). Sent over Wi-Fi; checksum matched.
   the 500 MB limit); development journal 2 GB with 128 MB files.
 - 2026-11-26: usb-moded misses a cable whose `online` is set after its event: usb-recheck.py
   replays it on Type-C events; adb back by itself after the earphones (live).
+- 2026-11-26: after host mode rndis0 is left on the removed gadget device (usb-moded's network
+  modes fail); the watcher recreates the RNDIS function; confirmed live.
+- 2026-11-26: `ims_rtp_daemon` restart loop (no DPL config without Android's IMS framework):
+  disabled through the Halium overlay; IMS still registered.
+- 2026-11-26: image `be670c24...`: VoLTE and MMS confirmed; the IMS media daemon no longer
+  starts; the journal keeps the whole boot.
