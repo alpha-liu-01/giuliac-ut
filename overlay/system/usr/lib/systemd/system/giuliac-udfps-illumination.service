@@ -1,0 +1,15 @@
+[Unit]
+Description=Light the under-display fingerprint sensor while a finger is on it
+# See /usr/libexec/giuliac/udfps-illumination.py: the panel's local high brightness spot and the
+# fingerprint driver's "UI ready" message, which Android's SystemUI and display stack provide.
+After=lxc-android-config.service
+Wants=lxc-android-config.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/udfps-illumination.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

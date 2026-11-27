@@ -30,7 +30,7 @@ From stage 2 and the maintainer:
 | **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound and ringback, SMS, MMS (Wi-Fi on or off) work (item 1); other call audio routes, SIM 2 open |
 | **Bluetooth** | adapter, toggle, flight mode, earbuds (media) and keyboard work (item 2); call audio over Bluetooth: item 3 |
 | **Haptics** | vibration and keyboard feedback through the vendor's HAL (item 4) |
-| Fingerprint | `biometryd.service` fails |
+| **Fingerprint** | enrollment and lock screen unlock (optical under-display sensor; key agreement, illumination helper, biometryd main) (item 6); screen off unlock open |
 | AppArmor | `apparmor.service` fails |
 | **Sensors** | rotation, proximity; light sensor readings, automatic brightness, compass, GNSS (first fix in 32 s outdoors), XTRA assistance (item 5) |
 | Alert slider, IR, NFC | untested |
@@ -1500,6 +1500,212 @@ registered before xtra-daemon's first download, and that download answered with 
 Item 5 status: rotation, proximity, light sensor and automatic brightness, compass, gyroscope
 readings and GNSS work; XTRA assistance (time and orbit data) works through the two services.
 
+## 6. Fingerprint
+
+Goal: enrolling a fingerprint in System Settings and unlocking with it in Lomiri. The sensor is
+under the display (optical), so this is the hard case: an optical sensor lights the finger with
+the screen. On Android, SystemUI draws a bright spot over the sensor, switches the panel to high
+brightness mode (HBM) while the finger is down, and tells the HAL when the light is on.
+
+What is seen (stage 2): `biometryd.service` fails at every boot.
+
+On the phone (2026-11-26):
+- biometryd 0.4.0 (packaged): "dlopen failed: library "libbiometry_fp_api.so" not found", then
+  a crash (SIGSEGV), five times, then systemd gives up. 0.4.0 reaches the HAL through that
+  Halium bridge library, and this Halium system image has none.
+- The vendor side: OnePlus's `fps_hal` (`/odm/bin/hw/vendor.oplus.hardware.biometrics.fingerprint@2.1-service_uff`,
+  `class late_start`, user `system`) runs and declares AIDL
+  `android.hardware.biometrics.fingerprint.IFingerprint/default` version 3 (the interface with
+  the under-display calls). A Goodix optical sensor: `persist.vendor.fingerprint.fp_id`
+  `G_OPTICAL_JV0301`, `persist.vendor.fingerprint.brightness.strategy` `hbm`; its kernel
+  driver is `oplus_bsp_uff_fp_driver`. Its init script gives the HAL
+  `/sys/kernel/oplus_display/hbm` and `nit_brightness`.
+- `getSensorProps` (python3-gbinder as phablet): sensor type 3 (`UNDER_DISPLAY_OPTICAL`),
+  strong, at most 5 per user; one location: x 632, y 2520, radius 97 px, round;
+  `halHandlesDisplayTouches` true (the HAL learns of the finger from the touch firmware itself,
+  nobody has to send `onPointerDown`); `halControlsIllumination` false (the UI has to light the
+  spot).
+- The kernel has OnePlus's display and touch hooks for it: `/sys/kernel/oplus_display/`
+  (`hbm`, `dimlayer_hbm`, `fp_state`, `notify_fppress`, ...) and `/proc/touchpanel/`
+  (`fingerprint_trigger`, `fingerprint_active`, ...).
+
+What Ubuntu Touch has for under-display sensors (24.04-2.x, and the same in Lomiri main):
+- biometryd main (0.4.1, not packaged yet): a libgbinder backend for HIDL and AIDL, which
+  reports the sensor type and has `onPointerDown`/`onPointerUp` (D-Bus `SendFingerDown`);
+  `onUiReady` is only defined, never sent.
+- repowerd: `setHighBrightnessModeEnabled` on D-Bus, writing the sysfs file the device info
+  names (`HBMSysfsPath`; unset here: "HBM support disabled").
+- Lomiri (Volla's `UDFPSDimmer.qml`): while repowerd's HBM is on, the screen is covered 90 %
+  black with a white circle at `udfpLocationX`, `udfpLocationY`, `udfpSensorRadius` (device
+  info).
+- Nothing switches HBM or reports the finger: neither Lomiri nor anything else in the image
+  calls `setHighBrightnessModeEnabled` or `SendFingerDown`. Here the HAL notices the finger
+  itself, so what is missing is a bridge from the HAL's finger events to HBM (and Lomiri's
+  spot) and back.
+
+biometryd main: `tools/biometryd/build.sh` (stone's Docker cross-build at the same commit
+`1005154b`, without stone's AppArmor label patch: this kernel gives D-Bus the callers' labels,
+`GetConnectionCredentials` has `LinuxSecurityLabel`). Output in
+`overlay/system/usr/lib/giuliac/biometryd/`: `biometryd` `55975e1c...` (the same as stone's),
+`libbiometry.so.2` `deaafb59...`. Live through a drop-in in `/run`: it runs, `list-devices`
+reports the libgbinder android device, and the HAL logged "createSession success".
+
+Note: AppArmor profiles do not load at all yet (item 10), so every app is unconfined, and
+biometryd's rule (only unconfined callers are trusted) protects nothing until that is fixed.
+
+### Enrollment: the auth token (2026-11-26)
+
+First try in System Settings: "Sorry, the reader doesn't seem to be working". The HAL logged
+`generateChallenge`, then nothing. `biometryd enroll --device=android` (run as root with the
+daemon stopped; with `--user` it crashes on a map lookup) showed "AIDL transaction returned
+exception -8" (`EX_SERVICE_SPECIFIC`), and the gatekeeper logged `IKMHal_sendCmd failed with
+rsp_header->status: -10020`.
+- python3-gbinder on `android.hardware.gatekeeper.IGatekeeper/default`: `enroll` works (status
+  0, a secure user id and a 58 byte handle); `verify` throws service specific error -1.
+- `verify` signs the hardware auth token that enrollment needs, with a key the secure apps
+  agree on at boot: Android's keystore2 runs that HMAC key agreement over every
+  `android.hardware.security.sharedsecret.ISharedSecret` instance. This Halium system image has
+  no keystore2 (no binary, no init service), so the key was never agreed.
+- By hand: `getSharedSecretParameters` (transaction 1) from `ISharedSecret/default` (KeyMint: 32
+  byte seed and nonce) and `/strongbox` (throws: StrongBox is on the secure element, through
+  OMAPI, an Android service: "Failed to connect to OMAPI"), then `computeSharedSecret`
+  (transaction 2) on KeyMint with its own parameters only, as keystore2 leaves out a failing
+  instance. Afterwards `verify` returns an auth token, and the enrollment reached the sensor's
+  trusted app: "check token OK", "fp_enroll_start"; the HAL put the touch panel into fingerprint
+  mode.
+- (python3-gbinder notes: `append_int32` takes unsigned values; this interface's `byte[]` are not
+  nullable, `UNEXPECTED_NULL` for -1; `read_byte_array` fails on an empty array.)
+
+### Enrollment: the light (2026-11-26)
+
+With the token, every touch went the same way: the touch controller reported the finger to the
+HAL (`handleTouchDownEvent`, `FP_EVENT_TP_TOUCHDOWN`), the HAL waited for "UI ready" (the spot
+is lit) up to 500 ms ("waitUiready take time 502 ms"), the capture failed (errno 15001, or
+"finger up too fast"), and after a few the HAL ended with `onError(2)` (unable to process), which
+Settings shows as the red cross.
+
+How the light works on this phone (OnePlus's display driver, source in
+`third_party/kernel/sm8650-modules/qcom/opensource/display-drivers/oplus/oplus_onscreenfingerprint.c`):
+- `fp_type` 144 (0x90): bit 4, local HBM (the panel controller lights the spot itself, at high
+  brightness), and bit 7; not bit 10 (local HBM unlocking acceleration).
+- The driver switches local HBM on, and sends UI ready to the fingerprint driver, only for a
+  frame whose connector property `HBM_ENABLE` carries the dim layer or finger press layer flag.
+  On Android SurfaceFlinger sets it through the display HAL when the fingerprint layer is
+  shown; Mir never sets it. Writing `notify_fppress` alone changes nothing (tried: the driver
+  logs `oplus_ofp_fp_press:1`, no light).
+- Writing 1 to `/sys/kernel/oplus_display/hbm` on this panel sends the panel's "local HBM
+  pressed icon on" command directly (`oplus_ofp_set_hbm_attr`), with no layer, but sends no UI
+  ready. (With the screen off it refuses: "panel is not initialized".)
+- The HAL's AIDL `ISession.onUiReady()` is an empty stub (it logs "[onUiReady] enter" at verbose
+  level and returns OK; read from the disassembly of the stripped HAL binary). So a biometryd
+  patch that sent `onUiReady` (tried, `HAL handles display touches: yes, HAL controls
+  illumination: no` read from SensorProps) changed nothing, and was dropped.
+- The HAL takes UI ready only from the fingerprint driver (`oplus_bsp_uff_fp_driver`), over
+  netlink protocol 25 (`NETLINKROUTE`); the HAL's socket has port 1473 (its pid in the
+  container). The message is `struct fingerprint_message_t { int module; int event; int
+  in_size; char in_buf[128]; int out_size; char out_buf[128]; }` with module `E_FP_LCD` (1) and
+  event `E_FP_EVENT_UI_READY` (6) or `E_FP_EVENT_UI_DISAPPEAR` (7)
+  (`secure/biometrics/fingerprints/bsp/uff/driver/fp_netlink.c`). Root may send to another
+  socket's port.
+- The touches: during enrollment and authentication the touch driver reports a finger on the
+  sensor to the display driver, which logs "[OFP]...tp touchdown" / "tp touchup"
+  (`oplus_ofp_touchpanel_event_notifier_call`). `/proc/touchpanel/fingerprint_active` stays 0,
+  and some `/proc/touchpanel` files block when read.
+
+The helper, `usr/libexec/giuliac/udfps-illumination.py` (live as root for now): it follows
+`/dev/kmsg` for those touch lines; on touchdown it writes 1 to `notify_fppress` and `hbm`, waits
+20 ms, and sends the UI ready message to the HAL's netlink port; on touchup 0 to both and UI
+disappear; and the same after 2 s without a touchup (when the HAL ends an operation no touchup
+comes, and the first version left the spot lit until the screen was locked).
+
+Live: the maintainer saw the glow; with the netlink message "waitUiready take time 10 ms" (13 ms
+at most), every capture `onAcquired(acquired=1)` (good), and the maintainer: "A finger is
+successfully added." Unlocking did not work yet: AccountsService
+`EnableFingerprintIdentification` is false, so Lomiri never asked biometryd to identify (the HAL
+logged no authentication).
+
+### Unlock: Lomiri's Biometryd module (2026-11-26)
+
+With fingerprint unlock turned on in Settings (`EnableFingerprintIdentification` true), the lock
+screen still did not glow and did not unlock; the HAL only saw template listings and a cancel,
+never `authenticate`, and Lomiri logged nothing about fingerprints.
+- Lomiri starts identifying only while `Biometryd.available` is true (`Greeter.qml`, `idEnabled`).
+- Lomiri's Biometryd QML module (packaged libbiometry 0.4.0, `plugin.cpp`) looks for biometryd on
+  D-Bus once, when the singleton is first created; if that fails it falls back to a dummy service
+  with `available` false, for good.
+- At this boot Lomiri started at 13.2 s, while the packaged biometryd was crash looping; the
+  working daemon only came later, by hand. System Settings, started after it, works.
+
+So the fix is the image, with biometryd main from boot and the session started after it:
+- `usr/lib/systemd/system/biometryd.service.d/zz-giuliac-biometryd.conf`: `ExecStart` the daemon
+  from `usr/lib/giuliac/biometryd/` (stock main: the `onUiReady` patch was dropped), line
+  buffered (`stdbuf -oL -eL`; under systemd its messages had stayed in the stdio buffer), after
+  the key agreement, `TimeoutStartSec=30`. biometryd main takes its D-Bus name even before the
+  HAL is up and attaches it when it registers (upstream `c625d2b`).
+- `lightdm.service.d/zz-giuliac-biometryd.conf`: `After=biometryd.service`.
+- `giuliac-keymint-shared-secret.service` (`usr/libexec/giuliac/keymint-shared-secret.py`):
+  the key agreement, once at boot, before biometryd (tested live: "shared secret agreed by
+  default", then a gatekeeper `verify` returns a token).
+- `giuliac-udfps-illumination.service` (root, `Restart=always`): the helper.
+
+Not covered yet: the screen off. The panel refuses the local HBM command while it is off
+("panel is not initialized"), and whether the touch panel reports a finger on the sensor with
+the screen off has not been looked at.
+
+Image with all of it: `ubuntu.img` `a9585da6...`, `userdata-ut.img` `513648c0...`; sent over USB,
+checksum matched. To check after its reboot: the key agreement, biometryd main with the HAL,
+lightdm after biometryd, the helper running; the enrolled finger still listed (the templates are
+in the HAL's `/data/vendor_de/0/fpdata/`); the lock screen glows and unlocks.
+
+### After the reboot into `a9585da6...` (2026-11-26)
+
+- `giuliac-keymint-shared-secret` 5.5 s ("shared secret agreed by default"), biometryd waited for
+  the HAL and had it at 8.3 s, lightdm after it. Failed units: `apparmor` and `console-setup`
+  only (biometryd no longer fails).
+- The maintainer: it glows, but always fails; sometimes the glow stays after the finger lifts.
+- The HAL: captures are good, and the trusted app matches the finger (`matched(1 ...)`,
+  compare scores 0.62 to 0.74, `is_accepted1`); about 10 ms later a cancel comes in
+  (`onError(5)`). Lomiri: "Failed to identify user by fingerprint: fingerprint reader is
+  locked". That is Lomiri refusing a successful match outside a lock screen: right after a boot
+  the first unlock is a login (`isLockscreen` false), and Lomiri only takes a fingerprint when
+  locking a running session (`secureFingerprint`), as Android asks for the PIN after a restart.
+  Then it restarts identification, which is the cancel.
+- The helper's first start failed ("Protocol not supported", 7.7 s): netlink protocol 25 only
+  exists once the HAL has started the driver's netlink; systemd restarted it. Now the socket is
+  opened when first needed.
+- The glow that stayed: the kernel logs "tp touchup" only while the touch panel is in
+  fingerprint mode, and the HAL switches it out as soon as a capture is done, so the lift was
+  often not logged and the spot stayed lit until the 2 s timeout. The helper now also reads the
+  touchscreen and switches off once no contact is near the sensor (2.5 radii). Live by a bind
+  mount over the image's file.
+
+Live, after unlocking with the passcode once: the maintainer: the correct finger unlocks, a wrong
+one does not, and the glow no longer stays. Lomiri: "Identified user by fingerprint: 32011"
+(23:47:19, 23:47:25), `FINGER_NOT_RECOGNIZED` for the wrong finger (23:47:23, 23:47:24); the
+helper: every lift "finger left the sensor: off".
+
+Item 6 status: enrollment in System Settings and unlocking on the lock screen work (after the
+first unlock with the passcode after a boot, by Lomiri's design). Open: unlocking with the screen
+off; the fingerprint for app authentication prompts (not tested).
+
+Image with the helper's fix: `ubuntu.img` `240862cd...`, `userdata-ut.img` `7a94da52...`; sent
+over USB, checksum matched. To check after its reboot: the helper starts once (no "Protocol not
+supported"), unlock and the glow as above.
+
+### After the reboot into `240862cd...` (2026-11-27)
+
+- The key agreement at 5.5 s, the helper started once (5.5 s, no "Protocol not supported"),
+  biometryd with the HAL at 8.0 s, lightdm at 8.15 s after it. GNSS, sensors, repowerd,
+  hfd-service and bluebinder active; failed units `apparmor` and `console-setup` only.
+- A bug in the helper: "UI disappear sent to 2903", the helper's own pid. Once the helper has
+  opened its netlink socket (bound with port 0, so the kernel gives it the process id), that
+  socket is listed on protocol 25 too, and the lookup could take it instead of the HAL's (1565
+  this boot), so UI ready could go to the helper itself. Now the socket is opened first and its
+  own port left out. Checked live: "own 7351 HAL 1565"; live by a bind mount.
+
+Image with the fix: `ubuntu.img` `76ed545f...`, `userdata-ut.img` `381185f4...`; sent over USB,
+checksum matched.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -1580,3 +1786,15 @@ readings and GNSS work; XTRA assistance (time and orbit data) works through the 
   replaced (`gnss-netstate.py`, `gnss-cacert.py`), tested live.
 - 2026-11-26: image `37110c5e...`: both services from boot; xtra-daemon's network time fetch
   took the certificate service's answer; item 5 done.
+- 2026-11-26: test files removed from the phone. Item 6 (fingerprint) begun: an optical
+  under-display sensor on an AIDL HAL that handles the touches itself; biometryd main built
+  and running live; the illumination (HBM and the spot) is what is missing.
+- 2026-11-26: enrollment works (the key agreement keystore2 would run, the panel's local HBM
+  spot and the fingerprint driver's UI ready message, by hand and by the helper); the lock screen
+  did not use it (Lomiri's Biometryd module had found no service at its start); image
+  `a9585da6...` with all of it.
+- 2026-11-26: after the reboot: the matches were refused only because the first unlock after a
+  boot is a login; the glow stayed because lifts after a capture go unlogged (the helper now
+  reads the touchscreen too). The maintainer: the correct finger unlocks, a wrong one does not.
+- 2026-11-27: image `240862cd...`: clean boot; the helper could send to its own netlink socket
+  (port lookup), fixed; image `76ed545f...`.
