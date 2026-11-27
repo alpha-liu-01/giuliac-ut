@@ -111,6 +111,16 @@ mkdir -p "$GEN/usr/lib/modules/giuliac"
 "$T/toolchain/clang-r563880c/bin/llvm-strip" --strip-debug -o "$GEN/usr/lib/modules/giuliac/hci_vhci.ko" "$VHCI"
 chmod 644 "$GEN/usr/lib/modules/giuliac/hci_vhci.ko"
 
+# libgiuliac-hfd-feedback.so for hfd-service (LD_PRELOAD, zz-giuliac-haptics.conf): short
+# vibrations as the vibrator HAL's click effect (tools/hfd-feedback/hfd-feedback.c). For glibc,
+# without a sysroot: the source declares the few functions it uses.
+mkdir -p "$GEN/usr/lib/giuliac"
+"$T/toolchain/clang-r563880c/bin/clang" --target=aarch64-linux-gnu -shared -fPIC -O2 -nostdlib \
+	-fuse-ld=lld -Wall -Wextra -Werror -Wl,-soname,libgiuliac-hfd-feedback.so -Wl,--hash-style=both \
+	-Wl,-z,noexecstack -o "$GEN/usr/lib/giuliac/libgiuliac-hfd-feedback.so" \
+	"$ROOT/tools/hfd-feedback/hfd-feedback.c"
+chmod 644 "$GEN/usr/lib/giuliac/libgiuliac-hfd-feedback.so"
+
 # /usr/lib/clock-epoch, stamped with the build time: systemd (PID 1) moves the clock forward to
 # its mtime at boot. Until the network time at about 35 s the clock is the raw RTC (Oct 15 2026),
 # so the start of every boot was logged six weeks in the past, and journald, at its size limit,

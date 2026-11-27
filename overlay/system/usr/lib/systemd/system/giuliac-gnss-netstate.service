@@ -1,0 +1,17 @@
+[Unit]
+Description=Network state for Qualcomm's GNSS stack (XTRA downloads)
+# See /usr/libexec/giuliac/gnss-netstate.py. As stone's stone-gnss-netstate.service, for the
+# AIDL GNSS HAL.
+After=lxc-android-config.service NetworkManager.service dbus.service
+Wants=lxc-android-config.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/gnss-netstate.py
+User=radio
+Group=radio
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

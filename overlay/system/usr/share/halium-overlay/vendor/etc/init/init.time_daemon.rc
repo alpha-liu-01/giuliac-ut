@@ -1,0 +1,16 @@
+# giuliac-ut: replaces the vendor's init.time_daemon.rc through the Halium overlay, without
+# "capabilities SYS_TIME" (docs/stage4-hardware.md, item 4).
+# Qualcomm's time_daemon sets the system clock at start to the RTC plus its saved offset; on
+# Android the framework keeps that offset current, here it is 0, and the PMIC's RTC reads
+# 1970. So about 2 s after timekeeper had restored the right time, the clock went back to
+# 1970-01-01 until the network time at about 35 s: the units started then carry 1970 times, and
+# the journal deleted those entries first as the oldest. On Ubuntu Touch timekeeper (RTC offset)
+# and systemd-timesyncd keep the clock; time_daemon still runs for its other users (the modem's
+# time services), only without the right to set the clock. Same trigger and service otherwise.
+on post-fs-data && property:ro.crypto.state=encrypted && property:ro.crypto.type=file
+    start time_daemon
+
+service time_daemon /vendor/bin/time_daemon
+    class main
+    user system
+    group system

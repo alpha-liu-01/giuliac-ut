@@ -29,10 +29,11 @@ From stage 2 and the maintainer:
 | Storage | userdata grown to the whole partition (stage 2) |
 | **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound and ringback, SMS, MMS (Wi-Fi on or off) work (item 1); other call audio routes, SIM 2 open |
 | **Bluetooth** | adapter, toggle, flight mode, earbuds (media) and keyboard work (item 2); call audio over Bluetooth: item 3 |
-| Haptics | not working |
+| **Haptics** | vibration and keyboard feedback through the vendor's HAL (item 4) |
 | Fingerprint | `biometryd.service` fails |
 | AppArmor | `apparmor.service` fails |
-| Sensors, rotation, GNSS, alert slider, IR, NFC | untested |
+| **Sensors** | rotation, proximity; light sensor readings, automatic brightness, compass, GNSS (first fix in 32 s outdoors), XTRA assistance (item 5) |
+| Alert slider, IR, NFC | untested |
 
 ## Order
 
@@ -1196,6 +1197,309 @@ The maintainer: VoLTE and MMS still work. The boot log:
 - `giuliac-usb-recheck` and `giuliac-bt-autoconnect` active; the autoconnect tried the earbuds
   three times (`br-connection-page-timeout`: not around) and left them to connect by themselves.
 
+## 4. Haptics
+
+Goal: vibration for notifications, calls and alarms, and touch feedback (keyboard) about as
+strong as on Android.
+
+What is seen (stage 2, 2026-11-26): no vibration at all.
+
+How it works: `hfd-service` (UBports, 0.2.3) gives vibration to the session over D-Bus
+(`com.lomiri.hfd.Vibrator`). Its backends, by `HFD_VIBRATOR_IMPL`: `binder` (`binder-aidl`,
+`binder-hidl`), `hybris`, `leds`, `legacy`, `sysfs`, and force feedback on an input device.
+
+On the phone:
+- The motor is a linear resonant actuator (LRA) on the PMIC's haptics block: `qcom-hv-haptics`
+  on pm8550b (`qcom,vibrator-type = 809`, predefined effects with patterns and brake). Loaded too,
+  without hardware of theirs here: `oplus_haptic`, `si_haptic`, the Awinic `aw_haptic` driver
+  (`/dev/awinic_haptic`).
+- The only force feedback input device is `qcom-hv-haptics` (event4). hfd-service logged
+  "rumbling with magnitude: 24576 for 10ms" for every touch, but nothing moved: an `FF_RUMBLE`
+  upload to event4 returns `EINVAL` (tested), and an `FF_CONSTANT` effect plays. hfd-service had
+  chosen force feedback at boot.
+- The vendor's vibrator HAL runs (`vendor.qti.hardware.vibrator.service`,
+  `android.hardware.vibrator.IVibrator/default`: capabilities `0x2f`, effects CLICK, DOUBLE_CLICK,
+  TICK, THUD, POP, HEAVY_CLICK).
+
+Step 1: `HFD_VIBRATOR_IMPL=binder-aidl` (drop-in in `/run`, hfd restarted): "Using binder AIDL
+vibrator"; the maintainer: the keyboard vibrates now, but weaker than Android's. hfd-service's
+AIDL backend (`vibrator-binder-aidl.cpp`) only calls `on(durationMs)` and `off()` (no amplitude,
+no effects), so a key is a 10 ms `on()`, which the motor barely starts in. Android's keyboard
+plays the HAL's predefined effects (`perform`).
+
+Comparison through the HAL directly (python3-gbinder; a null callback object crashes the Python
+binding, so a real one, VINTF stability): `on(10)`, `perform(TICK, MEDIUM)`, `perform(CLICK,
+MEDIUM)`, `perform(CLICK, STRONG)` (each 9 ms). The maintainer: `on(10)` the weakest, TICK medium
+the closest; with the keyboard, TICK medium still a bit weak, CLICK strong close to Android.
+
+Fix:
+- `tools/hfd-feedback/hfd-feedback.c`, built by `tools/build-rootfs.sh` into
+  `/usr/lib/giuliac/libgiuliac-hfd-feedback.so` (clang for aarch64 glibc, no sysroot: it
+  declares the few functions it uses). Loaded into hfd-service with `LD_PRELOAD`, it wraps
+  `gbinder_local_request_append_int32` (remembers the last value) and
+  `gbinder_client_transact_sync_reply`: an `on` (transaction 3) to
+  `android.hardware.vibrator.IVibrator` of at most 20 ms becomes `perform(CLICK, STRONG, null)`
+  (transaction 4). `GIULIAC_HFD_SHORT_MAX_MS`, `_EFFECT` and `_STRENGTH` change that. Longer
+  vibrations are unchanged.
+- `usr/lib/systemd/system/hfd-service.service.d/zz-giuliac-haptics.conf`:
+  `HFD_VIBRATOR_IMPL=binder-aidl`, the `LD_PRELOAD`, and an `ExecStartPre` that waits up to 30 s
+  for `init.svc.vendor.qti.vibrator` to be `running` (after `lxc-android-config`).
+
+Live: the HAL logged "Vibrator perform effect 2" for each key with TICK, and the driver played
+"custom data 0 ... magnitude=0x7fff" with CLICK strong; notifications still vibrate (the
+maintainer). The keyboard with CLICK strong feels close to Android (the maintainer).
+
+Image with both: `ubuntu.img` `723f6ebf...`, `userdata-ut.img` `a1f86ad6...` (library and
+drop-in in the image); sent over Wi-Fi, checksum matched. To check after its reboot: hfd-service
+"Using binder AIDL vibrator" with the library loaded; keyboard and notifications vibrate.
+
+### After the reboot into `723f6ebf...` (2026-11-26)
+
+The maintainer: haptics still work. hfd-service runs with the library loaded (it is in its
+memory map). But the journal had no hfd-service lines, and lost 10 to 30 s of the boot again;
+hfd-service's start time read 1970-01-01 17:36:50 (EST) although it started at 7.66 s.
+
+The clock this boot:
+- 0.75 s, kernel: `rtc-pm8xxx ... setting system clock to 1970-01-01T22:36:44 UTC`: the PMIC's
+  RTC does not hold the time (Qualcomm keeps it as an offset elsewhere).
+- 2.7 s: the clock-epoch, 2026-11-26 20:58:37.
+- 5.44 s: `timekeeper restore` (`/data/time/timekeep`, written at the last shutdown): the right
+  time, 21:02:57.
+- About 7 s: back to 1970. Qualcomm's `time_daemon` (Android init, `init.time_daemon.rc`,
+  `capabilities SYS_TIME`): logcat "starting service 'time_daemon'" at 02:02:58 UTC, its next
+  lines dated `01-01 22:36:50`. It sets the system clock to the RTC plus its saved offset; its
+  files (`/data/vendor/time/ats_*`) are dated 1970: on Android the framework keeps them current.
+  At 22:36:54 it took the modem's network time (`genoff_opr: ... val = 1795744983000`) for its
+  own offsets only. The clock stayed in 1970 until systemd-timesyncd at about 35 s.
+- So the entries of 7 to 35 s were dated 1970, and journald deleted them first as the oldest
+  (the same as the Oct 15 dates before the clock-epoch). Earlier boots: the same, with an older
+  offset (Oct 15) in place of 0.
+
+Fix: `usr/share/halium-overlay/vendor/etc/init/init.time_daemon.rc`: the same trigger and
+service without `capabilities SYS_TIME`, so time_daemon runs for its other users (the modem's
+time services) but cannot set the clock; timekeeper and systemd-timesyncd keep it, as on other
+Ubuntu Touch ports. Not tested live (it acts only at its start, and a restart would set the
+clock to 1970 again); to check at the next boot.
+
+Image with it: `ubuntu.img` `fffc823b...`, `userdata-ut.img` `70db9180...` (the `.rc` in the
+image has no `capabilities` line); sent over Wi-Fi, checksum matched. To check after its reboot:
+no unit start time in 1970, the journal without a gap, `time_daemon` running.
+
+### After the reboot into `fffc823b...` (2026-11-26)
+
+- Unit start times all on 2026-11-26: `lxc-android-config` 21:06:15 (the clock-epoch time),
+  `timekeeper` 21:06:17, then the restored time: `systemd-timesyncd` 21:11:26, `hfd-service`
+  21:11:27, `bluebinder` 21:11:35. The network time at 36.3 s (21:11:57) moved the clock only a
+  little. No 1970 times.
+- The journal is continuous (entries in every 10 s from 0 to 60 s), and hfd-service's start is in
+  it: "Starting vibrator impl", "Using binder AIDL vibrator", "Using sysfs leds".
+- `time_daemon` runs (pid 3903), without `SYS_TIME`.
+
+Item 4 status: vibration and keyboard feedback work through the vendor's HAL, at boot by
+themselves.
+
+## 5. Sensors
+
+Goal: rotation, proximity in calls, automatic brightness, and readings from the other sensors
+(compass, gyroscope); GNSS (satellite positioning) after them.
+
+What is seen (stage 2, 2026-11-26): rotation and proximity work (the maintainer). The light
+sensor and automatic brightness do not; the others untested.
+
+How it works: `sensorfwd` (the sensor framework daemon) reads the vendor's sensors HAL through
+its hidl adaptor and serves the sensors on D-Bus; Lomiri (rotation) and `repowerd` (screen power:
+proximity, brightness) are its clients. repowerd reads
+`/usr/share/repowerd/device-configs/config-default.xml`, then `config-<deviceinfo Name>.xml`
+(`giuliac`). The default has `config_automatic_brightness_available` false and no lux to
+brightness curve.
+
+On the phone:
+- sensorfwd lists, from the HAL: accelerometer and gyroscope (`icm456xx`), magnetometer
+  (`mmc56x3x`), light and proximity (`tcs3720 Oplus`), plus fused sensors.
+- Readings through QtSensors (stone's `sensors-monitor.qml`), phone standing: orientation `1`,
+  accelerometer `0.01, 8.54, 4.76` m/s², light 174 to 400 lux, proximity `near=false`, gyroscope
+  about 0, magnetometer `21, -50, -32` µT (about 63 µT in total, the size of the Earth's field).
+  So the light sensor works; only repowerd's config was missing, as on stone.
+- repowerd started at 5.9 s and sensorfwd was ready at 10.1 s; repowerd got the sensors only
+  because it happened to wait for sensorfw on D-Bus (on stone the same race left it with null
+  sensors).
+- The vendor's curve is in `/odm/overlay/OPlusFrameworksResTarget.apk`, the only one of the
+  framework overlays that sets it: `config_automatic_brightness_available` true, 35
+  `config_autoBrightnessLevels` (1 to 40000 lux), 36 `config_autoBrightnessDisplayValuesNits`
+  (6 to 800 nits), `config_screenBrightnessNits [2, 800]` to
+  `config_screenBrightnessBacklight [1, 255]`, `config_screenBrightnessDim` 16. The panel is
+  `/sys/class/backlight/panel0-backlight` (`max_brightness` 4094); repowerd scales value/255
+  onto it.
+
+Fix:
+- `tools/repowerd-config-from-overlay.py` (stone's generator; names and comments changed) makes
+  `usr/share/repowerd/device-configs/config-giuliac.xml` from that overlay: automatic brightness
+  available, the 35 levels, the nits converted to 2..255 through the vendor's linear nits to
+  backlight mapping, dim 16.
+- `usr/lib/systemd/system/repowerd.service.d/zz-giuliac-sensorfw.conf`: repowerd after
+  sensorfwd (stone's drop-in), and `sensorfwd.service.d/zz-giuliac-timeout.conf`: sensorfwd's
+  start timeout 30 s, so the wait cannot hold the screen for 90 s.
+
+Live (the config directory bind-mounted from a copy in `/run`, repowerd restarted):
+`getBrightnessParams` returns `(16, 10, 255, 102, true)` (dim, minimum, maximum, default,
+automatic brightness supported). After "Adjust automatically" was switched on, the panel went
+from 161 to 1474 of 4094 (about 92 of 255, the curve's value at the room's 175 lux) within half a
+second. The maintainer turned the room's lights off and on again: automatic brightness follows
+the light.
+
+Image with it: `ubuntu.img` `8224f862...`, `userdata-ut.img` `59a88fec...` (the config and both
+drop-ins in the image); sent over USB, checksum matched. To check after its reboot: repowerd
+starts after sensorfwd, `getBrightnessParams` ends in `true`, automatic brightness and proximity
+in calls work without the live copy.
+
+### After the reboot into `8224f862...` (2026-11-26)
+
+- sensorfwd ready at 9.76 s, repowerd started at 9.77 s (after it, through the drop-in);
+  `getBrightnessParams` `(16, 10, 255, 102, true)`; automatic brightness on from boot.
+- The sensorfwd debug drop-in is gone (log level `warning`).
+- The clock and the journal as at the boot before; haptics, Bluetooth, usb-moded, adb and Wi-Fi
+  up. Failed units: `apparmor`, `biometryd` (items 10 and 6) and `console-setup` (fails on every
+  boot: it writes its cache into the read-only `/etc`; it only sets the text console's font).
+- The maintainer: the compass points north correctly.
+
+### GNSS (2026-11-26)
+
+What is seen: outdoors, Pure Maps (slim) found no position (the maintainer).
+
+The stack: `lomiri-location-service` (`gps::Provider`) through Halium's
+`libubuntu_application_api.so`, which here takes its AIDL backend
+(`ubuntu_application_gps_aidl`: "AIDL GNSS backend initialized successfully", capabilities
+`0x6763`) to the vendor's `android.hardware.gnss-aidl-service-qti`. On stone the same library
+used its HIDL backend. `loc_launcher` and `xtra-daemon` (Qualcomm's assistance agent: network
+time and XTRA orbit data) run without `persist.sys.xtra-daemon.enabled` set.
+
+Checked:
+- During the walk the engine ran about 2 min 20 s (from Pure Maps' start to its stop). Pure
+  Maps had its permission (trust store, granted at 21:44).
+- Indoors, a 75 s session through QtPositioning: about 1000 satellite sentences, 74 satellite
+  reports, no position (none expected indoors). The engine tracks GPS, GLONASS, Galileo and
+  BeiDou at up to 29 dB-Hz, and the satellites have elevation and azimuth (for example GPS 06 at
+  69°, 034°): the engine already has orbit data and time. Stone's engine had neither (all
+  satellites at 00/000), which was its fault.
+- Only the satellite sentences reach the service; the position comes through `gnssLocationCb`,
+  which the bridge has. The bridge also handles the AIDL `IGnssPsds` (XTRA), `IAGnss` and
+  `IAGnssRil`. lomiri-location-service was never asked for time or XTRA data.
+- No XTRA download is recorded (`xtra.sqlite` only holds the modem's boot time), and
+  xtra-daemon logs almost nothing at this vendor's log level. Names resolve inside the
+  container (without `dnsproxyd`), and the XTRA and time servers answer.
+- The network state, as on stone: the AIDL `IGnss.getExtensionAGnssRil` (transaction 11) and
+  `IAGnssRil.updateNetworkState(NetworkAttributes)` (transaction 4; the parcelable: size,
+  `networkHandle`, `isConnected`, `capabilities` 3 = not metered, not roaming, `apn`) as phablet
+  through python3-gbinder: accepted (exception 0). No XTRA connection followed in the next
+  session.
+- Restarting lomiri-location-service loses its trust agent: the user's
+  `lomiri-location-service-trust-stored.service` registers with the service once, and after a
+  service restart every client gets "Client lacks permissions" until that user unit is restarted
+  too.
+
+Next: a longer outdoor run without the computer. `tools/phone-debug/gnss-capture.sh` (run with
+`systemd-run --user`, so it survives the cable being pulled) holds a session through
+`tools/phone-debug/gnss-monitor.qml` (stone's, changed to never print coordinates) and saves
+the monitor's lines, the satellite sentences, the HAL's and xtra-daemon's logcat lines and
+xtra-daemon's connections. The service runs with `GLOG_v=200` through a drop-in in `/run` (gone
+at the next reboot).
+
+Outdoor run (22:05, 15 min capture; the maintainer walked in the backyard, in the rain):
+- First fix 32 s after the session started, accuracy 4 to 10 m, about 2 updates a second.
+  The maintainer: Pure Maps finds the position, and the speed is right.
+- So GNSS works without assistance data; the first walk (about 2 min 20 s) most likely ended
+  too soon, or the sky was too blocked.
+
+XTRA (orbit data from the network, a first fix in seconds instead of half a minute):
+- After the `updateNetworkState` call above, xtra-daemon asked for data with `isCon:1`, but
+  "DNS resolution on path1.xtracloud.net failed with ret code 11": the test had given the network
+  a made-up `networkHandle` (100), and Qualcomm's network layer (`libpal_net_if.so`) resolves on
+  that network. Reported again as disconnected, then connected with `networkHandle` 0 (the default
+  network): xtra-daemon connected to the XTRA server at once (TCP 443).
+- But the download stops after the TLS handshake (5052 bytes received, 288 sent, then nothing).
+  `libpal_net_if.so` checks the server's certificate chain against a root certificate it asks
+  for from `vendor.qti.hardware.cacert@1.0::IService/default` (HIDL, declared in the vendor
+  manifest), and waits for the answer. That service is `/vendor/app/CACertService/CACertService.apk`,
+  a Java app; there is no Android framework under Halium, so it never runs. There is no
+  certificate directory fallback (the vendor's `XTRA_CA_PATH=/usr/lib/ssl-1.1/certs` does not
+  exist in the container either).
+- The interface: `IService.getCertificates(vec<uint8> query, IServiceCallback callback)` and
+  `IServiceCallback.onCertificatesReceived(vec<Certificate>)`. A small replacement service
+  could answer from Ubuntu's own CA certificates.
+
+The rest of the outdoor capture (`gnss-capture.sh`, 900 s): a valid position in 867 of the
+900 s. Outdoors (22:05 to 22:08) the engine saw up to 14 GPS, 8 GLONASS, 9 Galileo and 10
+BeiDou satellites, about 30 of them at 30 dB-Hz or more; after the maintainer came back in, it
+kept the fix on a few.
+
+### XTRA: the two services (2026-11-26)
+
+The maintainer asked for both.
+
+The certificate service, `usr/libexec/giuliac/gnss-cacert.py` with
+`giuliac-gnss-cacert.service` (`User=radio`):
+- What CACertService.apk does, read from its bytecode with the SDK's `dexdump`:
+  `getCertificates` (transaction 1, oneway) receives the DER encoding of a root certificate's
+  subject name and a callback; `CACertServiceImpl.getCertificatesFromDn` returns every
+  certificate in Android's store (`AndroidCAStore`) with exactly that subject, through
+  `onCertificatesReceived` (transaction 1, oneway).
+- `struct Certificate { vec<uint8> encodedCert; string alias; }`: the certificate (DER) at
+  offset 0, the alias at 16, their buffers in that order (from
+  `Certificate.readEmbeddedFromParcel`; `dexdump` lists the fields by name, which first gave
+  the wrong order).
+- The stand-in answers from Ubuntu's `/etc/ssl/certs/ca-certificates.crt` (120 certificates),
+  with Android's alias form `system:<old OpenSSL subject hash>.0` (checked against `openssl
+  x509 -subject_hash_old`). python3-gbinder cannot write a vector of structs holding a string
+  and a vector, so it uses libgbinder through ctypes.
+
+Live:
+- xtra-daemon had been waiting for the service since its first download attempt (HIDL waits
+  for a declared service: "Waited one second for vendor.qti.hardware.cacert@1.0::IService/default").
+  Seconds after the stand-in registered, it asked twice for the same root (136 bytes; COMODO
+  RSA Certification Authority, `system:d4c339cb.0`), and the engine logged `injectXtraData`;
+  `xtra.sqlite` now records the download (`xtradownloadtime`).
+- But that first version had the struct's fields in the wrong order: `hw-Parcel: Buffer length
+  18 does not match expected size 17` (the alias read as the certificate vector), the client
+  gave up waiting after 3 s ("Query cert txn id: 1, cb txn id: 0", "Store ctx or trust store
+  null"), and the download went through anyway: Qualcomm's code carries on when it gets no
+  certificate.
+- With the order fixed, a test client through libgbinder (`getCertificates` for that subject)
+  reads back one element: certificate 1500 bytes, the same as in the bundle and with the
+  subject asked for, alias 17 characters plus its NUL.
+- Killing xtra-daemon does not bring it back (loc_launcher does not restart it); restarting
+  `loc_launcher` through Android's init does.
+
+The network state, `usr/libexec/giuliac/gnss-netstate.py` with `giuliac-gnss-netstate.service`
+(`User=radio`): stone's `gnss-netstate.py` for the AIDL HAL (`getExtensionAGnssRil` 11,
+`updateNetworkState` 4), `networkHandle` always 0, not metered for Wi-Fi and Ethernet, as not
+roaming. As `radio`: "start: 802-11-wireless/70 -> updateNetworkState(connected=True,
+capabilities=3)", then again on the HAL's registration notice.
+
+Image with both: `ubuntu.img` `37110c5e...`, `userdata-ut.img` `399f2a02...` (both scripts,
+both units, enabled for `multi-user.target`); sent over USB, checksum matched. To check after
+its reboot: both services active, the network state sent at start, the certificate service
+registered before xtra-daemon's first download, and that download answered with a certificate
+(no `hw-Parcel` error, no "trust store null").
+
+### After the reboot into `37110c5e...` (2026-11-26)
+
+- `giuliac-gnss-cacert` registered at 5.6 s; `giuliac-gnss-netstate` sent the state at 8.0 s
+  (not connected), again on the HAL's registration, and connected over Wi-Fi at 17.6 s.
+- At 132.9 s xtra-daemon fetched the network time ("NTP download req ... connSrc conn-hal",
+  "Sntp time ... uncertainty:59") and injected it into the engine (`LocSvc_IzatApiV02`: time,
+  uncertainty 59 ms, `timeSrc: 3`). For that it asked the certificate service for the same root
+  (`system:d4c339cb.0`), and this time took the answer: no `hw-Parcel` error, no wait timeout,
+  no "trust store null". So the corrected reply works with the vendor's own client, and nothing
+  had to be cleared to test it.
+- The XTRA file itself was not due again (last downloaded at 22:16:25, with the first version);
+  the next download goes through the same path.
+- sensorfwd, repowerd (automatic brightness), lomiri-location-service, hfd-service and
+  bluebinder active; the failed units as before (`apparmor`, `biometryd`, `console-setup`).
+  The `GLOG_v` test drop-in is gone with the reboot.
+
+Item 5 status: rotation, proximity, light sensor and automatic brightness, compass, gyroscope
+readings and GNSS work; XTRA assistance (time and orbit data) works through the two services.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -1260,3 +1564,19 @@ The maintainer: VoLTE and MMS still work. The boot log:
   disabled through the Halium overlay; IMS still registered.
 - 2026-11-26: image `be670c24...`: VoLTE and MMS confirmed; the IMS media daemon no longer
   starts; the journal keeps the whole boot.
+- 2026-11-26: item 4 (haptics): hfd-service on the vendor's AIDL vibrator HAL, short vibrations as
+  its CLICK effect (preload library); confirmed live.
+- 2026-11-26: Qualcomm's time_daemon set the clock back to 1970 at boot (the journal's 7 to
+  35 s lost); run without SYS_TIME through the Halium overlay.
+- 2026-11-26: image `fffc823b...`: the clock no longer goes back to 1970; the journal keeps the
+  whole boot; item 4 done.
+- 2026-11-26: item 5 (sensors): all sensors read; automatic brightness needed repowerd's device
+  config (the vendor's curve, stone's generator) and repowerd ordered after sensorfwd; confirmed
+  live.
+- 2026-11-26: image `8224f862...`: automatic brightness from boot; compass confirmed; no GNSS
+  fix outdoors in about 2 min, though the engine has orbit data; capture tool for a longer run.
+- 2026-11-26: outdoors, a first fix in 32 s and Pure Maps finds the position (the maintainer).
+  XTRA blocked on the network state and on the vendor's Java certificate service; both
+  replaced (`gnss-netstate.py`, `gnss-cacert.py`), tested live.
+- 2026-11-26: image `37110c5e...`: both services from boot; xtra-daemon's network time fetch
+  took the certificate service's answer; item 5 done.
