@@ -31,7 +31,7 @@ From stage 2 and the maintainer:
 | **Bluetooth** | adapter, toggle, flight mode, earbuds (media) and keyboard work (item 2); call audio over Bluetooth: item 3 |
 | **Haptics** | vibration and keyboard feedback through the vendor's HAL (item 4) |
 | **Fingerprint** | enrollment, lock screen unlock, also with the screen off, haptic feedback (optical under-display sensor; key agreement, illumination helper, biometryd main, Lomiri patch) (item 6) |
-| AppArmor | `apparmor.service` fails |
+| **AppArmor** | the system profiles load (cache-wipe helper's failure ignored); D-Bus and socket mediation in the kernel (item 10) |
 | **Sensors** | rotation, proximity; light sensor readings, automatic brightness, compass, GNSS (first fix in 32 s outdoors), XTRA assistance (item 5) |
 | **Alert slider** | ring, vibrate, silent (item 8) |
 | **IR emitter** | works through the vendor's HAL; `giuliac-ir` to send codes (item 8) |
@@ -2160,6 +2160,111 @@ Image with the UPower fix: `ubuntu.img` `4362d9b4...`, `userdata-ut.img` `143091
 `20c2e8c9...` and the rule checked in it); sent over USB, checksum matched. To check after its
 reboot: the battery's udev properties, UPower's energy and rate, the lock screen's estimate.
 
+## 10. Power and AppArmor
+
+Scope (the maintainer, 2026-11-27): deep sleep is proven to work; thermal profiles move to the
+performance stage (stage 3). What is left here is AppArmor.
+
+### AppArmor (2026-11-27)
+
+Goal: `apparmor.service` loads the system profiles; confined services and apps work, with D-Bus
+mediation as on UBports' supported devices (the feature matrix's `apparmorPatches`).
+
+What is seen:
+- The kernel (6.1 Halium) has AppArmor with Ubuntu's mediation: LSMs `capability,safesetid,
+  apparmor`; `features/dbus` (mask `acquire send receive`, which tells dbus-daemon to mediate),
+  `network/af_unix`, `domain/stack`; `SO_PEERSEC` on both bus sockets gives a label
+  (`unconfined`, dbus-daemon's). So nothing is needed in the kernel (stone needed four backported
+  patches for this).
+- `apparmor.service` fails at every boot. lxc-android-config's drop-in runs
+  `wipe-aa-cache-on-channel-switch.py` as `ExecStartPre`; on a rootfs not installed by
+  system-image (no channel in `/etc/system-image/config.d`) it logs "Current system is not
+  system-image based. Skip all processing" and returns 1, so the profiles never load. Stone had
+  the same failure (`stone-no-system-image.conf`).
+- Loaded anyway: 24 profiles, the click apps' (the app launcher loads them) and `snap-confine`.
+  Not loaded: the 125 files in `/etc/apparmor.d`, among them telepathy (Mission Control,
+  telepathy-ofono), media-hub, mediascanner, Messaging, Morph and the download manager's
+  extractor. Those services ran unconfined.
+- The Android container stays unconfined: `/var/lib/lxc/android/config` sets
+  `lxc.apparmor.profile = unconfined` (checked before loading `lxc-start`'s profile).
+
+Fix: **`usr/lib/systemd/system/apparmor.service.d/zz-giuliac-no-system-image.conf`**, read after
+lxc-android-config's drop-in: `ExecStartPre=` cleared and set again with `-`, so the script's
+failure is ignored.
+
+Live (the same drop-in in `/run/systemd/system/apparmor.service.d/`, `daemon-reload`, restart):
+"Reloading AppArmor profiles", the service active after about 1 s, 162 profiles loaded. Restarted
+under their profiles: media-hub (`/usr/bin/media-hub-server (enforce)`), mediascanner, Mission
+Control (user services), and telepathy-ofono (stopped; Mission Control started it again,
+`(enforce)`, SIM 1 registered on Fizz again). Denials since the load: media-hub's two
+`Introspect` calls (`com.lomiri.Repowerd`, `com.canonical.Unity.Screen`) and its reads of
+`trace_marker` and its own `environ`; the same as stone's, harmless.
+
+The maintainer's test with those services confined (2026-11-27): Music, a ringtone preview,
+video in Gallery, a call, an SMS, Morph with a link; everything works. 49 denials in all, the
+classes stone recorded:
+- file opens by confined apps (Music, Gallery, Messaging, Morph): `trace_marker`, CPU sysfs
+  (`present`, `cpu_capacity`, `cpuinfo_max_freq`), the GPU's `gpu_model`, the Qt shader cache,
+  `/etc/ubuntu-touch-session.d/android.conf`, `/usr/local/lib/python3.12/dist-packages/`,
+  `/proc/<pid>/environ`, `loginuid`;
+- D-Bus: apps calling `com.lomiri.libertine.Service.Operations.list`, which no app policy allows
+  (by design), and media-hub's two `Introspect` calls;
+- new compared with stone: media-hub opening `/dev/binderfs/features/extended_error` (libgbinder's
+  probe of an optional binder feature); playback works.
+
+Item 10 status: done. AppArmor loads the system profiles, with D-Bus and socket mediation; deep
+sleep works; thermal profiles in stage 3.
+
+Image with the AppArmor drop-in: `ubuntu.img` `da78314c...`, `userdata-ut.img` `8da163e2...` (the
+drop-in and `upowerd` `20c2e8c9...` checked in it); sent over USB. To check after its reboot:
+`apparmor.service` active, about 162 profiles, the confined services labelled from boot.
+
+## Before stage 3: debugging turned down (2026-11-27)
+
+The maintainer: before the performance stage, turn off or turn down the debugging features, so
+that the measurements are more accurate. Inventory (phone idle, screen on, 3 minutes after boot):
+
+| Item | Where it comes from | Cost | Done |
+| --- | --- | --- | --- |
+| Kernel messages in the journal (`ReadKMsg=yes`; `SystemMaxUse=2G`, `SystemMaxFileSize=128M`) | `overlay-devel/.../journald.conf.d/zz-giuliac-bringup.conf` (item 3's boot log loss) | about 400 journal lines a minute, nearly all from the kernel log: vendor drivers (OPLUS charger dumps every 5 s, the display's status check, Wi-Fi wake events) and the Android container's init and servicemanager, which log through it | file removed: UT's defaults (`ReadKMsg=no`, 500 MB, lxc-android-config) |
+| usb-moded's debug log (`-D`) | `overlay-devel/.../usb-moded.d/zz-giuliac-devel.conf` | quiet at idle, chatty at USB events | file removed |
+| The QHDC loop: the GNSS HAL (`android.hardware.gnss-aidl-service-qti`, through `libizat_core.so`) asks for `vendor.qti.qhcp.IQHDC/default` about once a second; no such service exists in the container, so servicemanager asks init to start it, which fails | the vendor's location stack (QHDC is Qualcomm's consent based data collection); no switch in `izat.conf` or `gps.conf` | three wake-ups a second (init, servicemanager, the HAL) and 180 kernel log lines a minute, all day | not a debug feature: stage 3 (wake-ups) |
+| Kernel debug options (`KASAN`, `UBSAN`, `SLUB_DEBUG`, `PAGE_OWNER`, `FTRACE`, `SCHED_DEBUG`, `INIT_ON_ALLOC_DEFAULT_ON`) | GKI and the vendor's fragments; `kernel/halium-giuliac.config` adds none; the costly ones are off from the vendor's command line (`kasan=off`, `slub_debug=-`, no `page_owner`); tracing off | small | unchanged (the vendor's kernel configuration) |
+| crDroid `userdebug` (`ro.debuggable=1`), Perfetto's `traced` idle, logd | crDroid | small | unchanged |
+| adb without authorization, ssh over USB, the USB development mode, sudo | `overlay-devel` | nothing at idle | kept: the measurements need them |
+
+No debug feature showed up as CPU load (`top` over 10 s: 94.7 % idle; journald 0.2 %). The one
+large consumer is the display's `crtc_event` kernel thread (22.6 % of a core with the screen on),
+a stage 3 subject.
+
+Live (a `/run/systemd/journald.conf.d/zzz-giuliac-test.conf` with `ReadKMsg=no` and
+`SystemMaxUse=500M`, journald restarted): 4 journal lines in 60 s, 2 of them the check's own
+`sudo`.
+
+What this gives up: the kernel log and the Android container's log of earlier boots (the PMIC
+power-on log, the command line) are no longer kept; the current boot's are in `dmesg` (256 KiB,
+about 10 minutes at the vendor drivers' rate). For a debugging session, kernel messages go back
+into the journal until the next reboot with:
+
+```
+sudo mkdir -p /run/systemd/journald.conf.d
+printf '[Journal]\nReadKMsg=yes\n' | sudo tee /run/systemd/journald.conf.d/zzz-giuliac-kmsg.conf
+sudo systemctl restart systemd-journald
+```
+
+The NOTICE row of the Pixel 6a port's files no longer lists `zz-giuliac-bringup.conf`.
+
+Image: `ubuntu.img` `0d0b5222...`, `userdata-ut.img` `4f5e03d1...` (`/etc/systemd/journald.conf.d/`
+holds only `lxc-android-config.conf`, `/etc/default/usb-moded.d/` only `device-specific-config.conf`
+and `giuliac.conf`); sent over USB. To check after its reboot: journald without kernel messages,
+usb-moded without `-D`, adb and ssh as before.
+
+After the reboot into `0d0b5222...`: journald with lxc-android-config's `ReadKMsg=no` and
+`SystemMaxUse=500M` (no other drop-ins), no kernel lines in this boot's journal; usb-moded runs
+`--systemd --force-syslog -f`; adb, ssh, AppArmor (162 profiles) and all services active; SIM 1
+registered. At 3 minutes of uptime the journal took 3 lines in 60 s, all from the check itself.
+Failed units: `console-setup` only.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -2282,3 +2387,13 @@ reboot: the battery's udev properties, UPower's energy and rate, the lock screen
 - 2026-11-27: offline charging: three tests (power off with the cable in, twice; plugged in
   while off): a real power-off each time, the PMIC powers on for the charger, the bootloader boots
   normally; the same on ColorOS and OxygenOS (the maintainer); skipped; item 9 done.
+- 2026-11-27: item 10: deep sleep works (the maintainer), thermal profiles moved to stage 3;
+  AppArmor: `apparmor.service` failed on lxc-android-config's cache-wipe helper (not a
+  system-image install); the helper's failure ignored; 162 profiles, confined services live.
+- 2026-11-27: confined services tested by the maintainer (music, ringtone, video, call, SMS,
+  Morph), only known harmless denials; item 10 done; image `da78314c...`.
+- 2026-11-27: image `da78314c...`: AppArmor active from boot, 162 profiles, the services confined.
+- 2026-11-27: before stage 3: kernel messages out of the journal (UT's defaults) and usb-moded's
+  debug log off in development images; the GNSS HAL's QHDC loop found (stage 3).
+- 2026-11-27: image `0d0b5222...`: the journal quiet (3 lines a minute, the check's own); stage 4
+  done, ready for stage 3.
