@@ -2351,6 +2351,65 @@ it), to be sent over USB. To check after its reboot:
 `iw phy phy0 wowlan show` (magic packet), `btmgmt` showing LL privacy on, the keyboard and the
 earbuds reconnecting, then the quiet run again.
 
+Result (2026-11-27): all three active from boot; the quiet run in the table above; the
+keyboard, asleep after it, reconnected at a keypress (the maintainer). Item 11 done.
+
+## 12. GNSS: the QHDC wait (2026-11-27)
+
+The loop (found before stage 3, see the inventory above): about once a second the GNSS HAL asks
+servicemanager for `vendor.qti.qhcp.IQHDC/default`, servicemanager asks init to start it, init
+cannot. Three wake-ups a second and three log lines, all day while the phone is awake.
+
+Who waits: `izat_manager::Lcs` in `libizat_core.so` (log tag `IzatSvc_lcs`, Qualcomm's location
+crowdsourcing), created by `IzatApiV02`'s timer callback after a feature status query whose
+answer is not looked at, so on every boot. Its `qhdc_open` calls `AServiceManager_waitForService`,
+which never gives up: libbinder retries once a second and logs "Waited one second for ...".
+
+Who should answer: `/vendor/bin/qms` (`vendor.qms`, Qualcomm's QMS, `qms.rc`), which registers
+`IQHDC`, `ITxPwrService` and `IQEPI` (all `vendor_hal_qms_service` in the vendor's service
+contexts). Here it registers none. `debuggerd -b` (thread stacks, the process left running):
+`Qms::start()` waits for an acknowledgement from its two child processes, `qsap_qms_1` and
+`qsap_qms_2`; both are stuck in `exit()`. A child switches to its own SELinux domain
+(`setcon("u:r:vendor_qms_1:s0")`, `..._2`) before it executes `qms` again in child mode; on
+UT the kernel runs AppArmor and no SELinux (`/sys/kernel/security/lsm`: capability, safesetid,
+apparmor; `getenforce`: Disabled), so `setcon` fails, the child calls `exit(-1)`, and `exit`
+hangs in QMS's logger's destructor, joining a thread that exists only in the parent. The
+parent waits for ever, so `IQHDC` never appears. QMS logs to its own files, not logcat
+(`/data/vendor/qms_logs`, empty).
+
+What QMS does besides `IQHDC` (from its strings): data collection campaigns with consent levels
+and HTTP uploads (QDDP), transmit power control (SmartTx, `ITxPwrService`), Wi-Fi and Bluetooth
+coexistence (it talks to wpa_supplicant and hostapd).
+
+Decision (the maintainer, 2026-11-27): run QMS as on stock, so that it registers `IQHDC`, rather
+than a stand-in service or leaving the loop.
+
+Fix: `tools/stubs/nosetcon.c`, a `setcon()` that reports success (no SELinux domain exists to
+switch to; the container runs unconfined under AppArmor), built by `tools/build-rootfs.sh` into
+`/odm/lib64/libgiuliac-nosetcon.so` through the Halium overlay (the vendor linker namespace
+takes libraries only from `/odm` and `/vendor`), and
+`overlay/system/usr/share/halium-overlay/vendor/etc/init/qms.rc`, the vendor's with one line
+added, `setenv LD_PRELOAD /odm/lib64/libgiuliac-nosetcon.so`. The children get no environment
+(QMS executes them with an empty one), and need none: the parent calls `setcon` between fork
+and exec.
+
+Live (the library through a temporary overlay over `/odm/lib64`, `vendor.qms` stopped, `qms`
+started by hand as radio with the preload): both children start (`qsap_qms_1`, `qsap_qms_2`),
+`IQHDC` and `ITxPwrService` registered (`IQEPI` not), the last lookup 2 s before QMS came up and
+none after, the GNSS HAL running on. QMS opened no internet socket (only unix and netlink ones),
+used 0.2 s of CPU in its first minute, and wrote small encoded state files in
+`/data/vendor/qms/qhcp`; Wi-Fi unchanged (5765 MHz, 1200 Mbit/s). To watch: QMS's network use
+over a longer run.
+
+Image: `ubuntu.img` `45e33d95...`, `userdata-ut.img` `fae6220e...` (the library and `qms.rc` checked
+inside it), sent over USB. To check after its reboot: `vendor.qms` running with both children,
+`IQHDC` registered, no lookups, QMS's sockets.
+
+After its reboot (2026-11-27): `vendor.qms` started by init with both children, `IQHDC` and
+`ITxPwrService` registered, no lookup in the kernel log since boot; QMS without an internet
+socket, 0.06 s of CPU in its first 40 s; Wi-Fi as before; the GNSS HAL running. To check: a GNSS
+fix outdoors, and QMS's network use over a longer run.
+
 After the reboot into `0d0b5222...`: journald with lxc-android-config's `ReadKMsg=no` and
 `SystemMaxUse=500M` (no other drop-ins), no kernel lines in this boot's journal; usb-moded runs
 `--systemd --force-syslog -f`; adb, ssh, AppArmor (162 profiles) and all services active; SIM 1
@@ -2499,3 +2558,11 @@ Failed units: `console-setup` only.
   earbuds reconnect by themselves (the maintainer).
 - 2026-11-27: the quiet run on image `dc15fe30...` (Bluetooth on): 121 suspends, 15 failed
   attempts (wake events), 291 s asleep in 8 minutes, 54 of 54 probes answered, no Wi-Fi drop.
+- 2026-11-27: the keyboard, asleep after the run, reconnected at a keypress (the maintainer;
+  the filtered background scan); item 11 done.
+- 2026-11-27: item 12 (GNSS QHDC wait): the HAL's crowdsourcing part waits for ever for QMS's
+  `IQHDC`; QMS is stuck at start: its child processes cannot switch SELinux domain (no SELinux
+  on UT) and hang in `exit()`.
+- 2026-11-27: QMS run as on stock (the maintainer): `setcon` stub preloaded by an overlay
+  `qms.rc`; live: `IQHDC` registered, the loop stopped, no internet socket from QMS.
+- 2026-11-27: image `45e33d95...`: QMS starts by itself with `IQHDC`; no QHDC lookups from boot.

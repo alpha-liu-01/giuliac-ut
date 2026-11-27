@@ -69,6 +69,13 @@ mkdir -p "$(dirname "$STUBLIB")"
 	-Wl,--version-script="$ROOT/tools/stubs/connectivity_native.map" -Wl,--hash-style=both \
 	-Wl,-z,noexecstack -o "$STUBLIB" "$ROOT/tools/stubs/connectivity_native.c"
 chmod 644 "$STUBLIB"
+# Both variants: setcon() for Qualcomm's QMS, preloaded by the Halium overlay's qms.rc
+# (tools/stubs/nosetcon.c; docs/stage4-hardware.md, item 12), in /odm/lib64 as above
+NOSETCON=$GEN/usr/share/halium-overlay/odm/lib64/libgiuliac-nosetcon.so
+"$T/toolchain/clang-r563880c/bin/clang" --target=aarch64-linux-android34 -shared -fPIC -O2 \
+	-nostdlib -fuse-ld=lld -Wall -Wextra -Werror -Wl,-soname,libgiuliac-nosetcon.so \
+	-Wl,--hash-style=both -Wl,-z,noexecstack -o "$NOSETCON" "$ROOT/tools/stubs/nosetcon.c"
+chmod 644 "$NOSETCON"
 # The APN database with Fizz's entries as the plain ones for 302/500 (ofono's apndb cannot
 # match MVNOs: ofono.service.d/zz-giuliac-apndb.conf), from the root filesystem's own copy
 mkdir -p "$GEN/usr/share/giuliac"
