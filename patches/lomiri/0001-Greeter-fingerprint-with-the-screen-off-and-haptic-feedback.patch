@@ -1,0 +1,87 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 00:30:00 -0500
+Subject: [PATCH] Greeter: fingerprint with the screen off, and haptic feedback
+
+An under-display fingerprint sensor can unlock from a dark screen: the
+touch controller still reports a finger on the sensor, and the screen is
+woken for it (on the OnePlus Ace 5, giuliac-ut's udfps-illumination
+helper). Keep identifying while the screen is off. A failure while it is
+off (a finger or cloth on the sensor in a pocket, where the screen is not
+woken) neither counts towards the fingerprint lockout nor vibrates.
+
+Give haptic feedback, as other platforms do: a click when the finger is
+recognised (Haptics.play()), a longer buzz when it is not. The buzz is its
+own HapticsEffect: Haptics.play(customEffect) changes the shared effect
+and only restores it when the effect reports Stopped, which did not
+happen here, so every later Haptics.play() in the shell buzzed long.
+---
+--- a/qml/Greeter/Greeter.qml
++++ b/qml/Greeter/Greeter.qml
+@@ -22,6 +22,7 @@
+ import GSettings 1.0
+ import Powerd 0.1
+ import Lomiri.Components 1.3
++import QtFeedback 5.0
+ import Lomiri.Launcher 0.1
+ import Lomiri.Session 0.1
+ 
+@@ -596,14 +597,29 @@
+         interval: failedFingerprintReaderRetryDelay
+     }
+ 
++    // A failed fingerprint: longer than the 10 ms click of Haptics.play(). Its own effect:
++    // Haptics.play(customEffect) changes the shared effect, which only gets its own values back
++    // when it reports Stopped, and here it did not, so every later Haptics.play() in the shell
++    // played the long buzz.
++    HapticsEffect {
++        id: fingerprintFailedHaptic
++        attackIntensity: 0.0
++        attackTime: 50
++        intensity: 1.0
++        duration: 80
++        fadeTime: 50
++        fadeIntensity: 0.0
++    }
++
+     Observer {
+         id: biometryd
+         objectName: "biometryd"
+ 
+         property var operation: null
++        // Also while the screen is off: an under-display sensor can unlock from there (the
++        // touch controller still reports a finger on the sensor, and the screen is woken for it).
+         readonly property bool idEnabled: root.active &&
+                                           root.allowFingerprint &&
+-                                          Powerd.status === Powerd.On &&
+                                           Biometryd.available &&
+                                           AccountsService.enableFingerprintIdentification
+ 
+@@ -633,6 +649,8 @@
+ 
+         function failOperation(reason) {
+             console.log("Failed to identify user by fingerprint:", reason);
++            if (Powerd.status === Powerd.On && reason !== "fingerprint reader is locked")
++                fingerprintFailedHaptic.start();
+             restartOperation();
+             var msg = d.secureFingerprint ? i18n.tr("Try again") :
+                       d.alphanumeric ? i18n.tr("Enter passphrase to unlock") :
+@@ -655,6 +673,7 @@
+                 return;
+             }
+             console.log("Identified user by fingerprint:", result);
++            Haptics.play();
+             if (loader.item) {
+                 loader.item.showFakePassword();
+             }
+@@ -665,7 +684,10 @@
+             if (!d.secureFingerprint) {
+                 failOperation("fingerprint reader is locked");
+             } else if (reason !== "ERROR_CANCELED") {
+-                AccountsService.failedFingerprintLogins++;
++                // With the screen off (a finger or cloth on the sensor in a pocket, where the
++                // screen is not woken) a failure neither counts nor vibrates.
++                if (Powerd.status === Powerd.On)
++                    AccountsService.failedFingerprintLogins++;
+                 failOperation(reason);
+             }
+         }

@@ -27,14 +27,25 @@ ISession.onUiReady() (an empty stub). So this does the display side:
   touchscreen itself (input device "touchpanel", 16 units per pixel) is watched as well: the spot
   goes off once no contact is on the sensor circle (x 632, y 2520, radius 97 px, from the HAL's
   getSensorProps), and in any case after MAX_LIT_S.
+  The touchscreen only turns the spot off once it has seen the finger on the sensor since the
+  spot was lit: after a wake from screen off, its first reports can come without it.
 - The netlink socket is opened when it is first needed: the protocol only exists once the HAL
   has started the fingerprint driver's netlink ("Protocol not supported" before).
+- Screen off: with Lomiri identifying while the screen is off (patches/lomiri/), the touch
+  controller still reports a finger on the sensor, but the panel cannot light it while it is off
+  ("panel is not initialized"). So on such a touchdown the screen is woken first, through
+  repowerd (com.canonical.Unity.Screen.setScreenPowerMode("on", 4), the reason a notification
+  uses: repowerd does not turn the screen on for it while the proximity sensor is covered, in a
+  pocket), and the spot is lit once the panel is on (oplus_display power_status 2, measured at
+  about 245 ms) and the backlight is up, within WAKE_WAIT_S; the HAL waits 500 ms.
 """
 import os
 import select
 import socket
 import struct
 import time
+
+import dbus
 
 KMSG = "/dev/kmsg"
 TOUCH = "oplus_ofp_touchpanel_event_notifier_call"
@@ -50,6 +61,11 @@ TOUCH_NAME = "touchpanel"
 SENSOR_X, SENSOR_Y, SENSOR_R = 632, 2520, 97        # pixels
 UNITS_PER_PIXEL = 16
 TOLERANCE = 2.5                     # generous: a finger near the circle still counts as on it
+POWER_STATUS = "/sys/kernel/oplus_display/power_status"   # "kernel power :N ..."
+POWER_ON = 2                        # OPLUS_DISPLAY_POWER_ON
+BACKLIGHT = "/sys/class/backlight/panel0-backlight/brightness"
+WAKE_WAIT_S = 0.45
+WAKE_REASON_NOTIFICATION = 4
 EVENT = struct.Struct("llHHi")
 EV_SYN, EV_ABS = 0, 3
 ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
@@ -100,6 +116,39 @@ class Hal:
                 self.sock.close()
             self.sock = None
             return str(e)
+
+
+def read_int(path, after=None):
+    try:
+        with open(path) as f:
+            text = f.read()
+        if after:
+            text = text.split(after, 1)[1]
+        return int(text.split()[0])
+    except (OSError, ValueError, IndexError):
+        return -1
+
+
+def panel_on():
+    return read_int(POWER_STATUS, ":") == POWER_ON and read_int(BACKLIGHT) > 0
+
+
+def wake_screen():
+    """Ask repowerd for the screen, then wait for the panel; returns what happened."""
+    try:
+        obj = dbus.SystemBus().get_object("com.canonical.Unity.Screen", "/com/canonical/Unity/Screen")
+        granted = dbus.Interface(obj, "com.canonical.Unity.Screen").setScreenPowerMode(
+            "on", WAKE_REASON_NOTIFICATION, timeout=1)
+    except dbus.exceptions.DBusException as e:
+        return "wake failed: %s" % (e.get_dbus_name() or e)
+    if not granted:
+        return "wake refused"
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < WAKE_WAIT_S:
+        if panel_on():
+            return "woken in %.0f ms" % ((time.monotonic() - t0) * 1000)
+        time.sleep(0.005)
+    return "panel not on after %.0f ms" % (WAKE_WAIT_S * 1000)
 
 
 class Touchscreen:
@@ -158,6 +207,7 @@ def main():
     os.lseek(kmsg, 0, os.SEEK_END)              # only what is logged from now on
     fds = [kmsg] + ([touch.fd] if touch.fd is not None else [])
     lit_since = None
+    seen_on_sensor = False
 
     def off(why):
         nonlocal lit_since
@@ -173,8 +223,11 @@ def main():
         if not ready:                           # lit for too long: the operation has ended
             off("no touch up after %.0f s" % MAX_LIT_S)
             continue
-        if touch.fd in ready and touch.read() and lit_since is not None and not touch.on_sensor():
-            off("finger left the sensor")
+        if touch.fd in ready and touch.read() and lit_since is not None:
+            if touch.on_sensor():
+                seen_on_sensor = True
+            elif seen_on_sensor:
+                off("finger left the sensor")
         if kmsg not in ready:
             continue
         try:
@@ -185,12 +238,19 @@ def main():
             continue
         if record.endswith("tp touchdown") and lit_since is None:
             t0 = time.monotonic()
+            woke = ""
+            if not panel_on():
+                woke = wake_screen() + ", "
+                if not panel_on():
+                    log("finger down with the screen off: %snot lit" % woke)
+                    continue
             write(FPPRESS, "1")
             write(HBM, "1")
             time.sleep(SETTLE_S)
             res = hal.tell(E_FP_EVENT_UI_READY)
             lit_since = time.monotonic()
-            log("finger down: lit, UI ready %s (%.0f ms)" % (res, (lit_since - t0) * 1000))
+            seen_on_sensor = False
+            log("finger down: %slit, UI ready %s (%.0f ms)" % (woke, res, (lit_since - t0) * 1000))
         elif record.endswith("tp touchup") and lit_since is not None:
             off("finger up")
 

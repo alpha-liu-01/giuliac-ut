@@ -14,6 +14,10 @@ Files in this repository that come from, or are based on, other projects:
 | `overlay/system/usr/libexec/giuliac/qcrilam-bridge.py` | follows the design of audiosystem-passthrough's `impl-qti.c` and `dbus-comms.c` (Jolla, github.com/ubports/audiosystem-passthrough `7035f45`), for the AIDL interface; no code copied | BSD-3-Clause (the original) |
 | `overlay/system/usr/libexec/giuliac/netd-stub.py`, `overlay/system/usr/lib/systemd/system/giuliac-netd-stub.service` | based on stone-ut's `netd-stub.py` and `stone-netd-stub.service` (HIDL), for the AIDL interface | GPL-3.0 |
 | `overlay/system/usr/lib/giuliac/biometryd/biometryd`, `libbiometry.so.2` (built by `tools/biometryd/build.sh`, unchanged) | UBports biometryd, gitlab.com/ubports/development/core/biometryd (`1005154b`) | LGPL-3.0 |
+| `patches/lomiri/0001-Greeter-fingerprint-with-the-screen-off-and-haptic-feedback.patch` (ours), applied by `tools/build-rootfs.sh` to Lomiri's `qml/Greeter/Greeter.qml` | UBports Lomiri (`0.5.0`, 24.04-2.x) | GPL-3.0 |
+| `overlay/system/usr/lib/aarch64-linux-gnu/qt5/plugins/mediaservice/libaalcamera.so` (built by `tools/qtubuntu-camera/build.sh` with `tools/qtubuntu-camera/qtubuntu-camera-0001-Offer-60-fps-for-video-recording.patch`, ours) | UBports qtubuntu-camera (`cameraplugin-aal`), gitlab.com/ubports/development/core/qtubuntu-camera (`a1674289`) | LGPL-3.0 |
+| `patches/camera-app/0001-Video-frame-rate-option-30-or-60-fps.patch` (ours), applied by `tools/build-rootfs.sh` to the camera app's `qml/Viewfinder/ViewFinderOverlay.qml` | UBports camera app (`camera.ubports` 4.2.1) | GPL-3.0 |
+| `overlay/system/usr/share/halium-overlay/vendor/etc/media_profiles_pineapple.xml` | the vendor's (OnePlus, Qualcomm) `/vendor/etc/media_profiles_pineapple.xml`, with two values changed (`maxFrameRate` 60 for h264 and hevc) | the vendor's |
 
 Not in this repository, fetched by `tools/fetch-inputs.sh` and put into the images: the Pixel 9
 port's `vndservicemanager` (UBports `google-zumapro`, Apache-2.0), UBports' `halium-gki` overlays,

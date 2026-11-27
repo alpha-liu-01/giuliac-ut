@@ -86,6 +86,23 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTI_SO" >"$OUT/qti.so"
 python3 -I "$ROOT/tools/patch-qti-ringback.py" "$OUT/qti.so" "$GEN/$QTI_SO"
 chmod 644 "$GEN/$QTI_SO"
 rm -f "$OUT/qti.so"
+# Lomiri's lock screen: fingerprint identification with the screen off, and haptic feedback
+# (docs/stage4-hardware.md, item 6), from the root filesystem's own Greeter.qml; no fuzz, so a
+# changed Lomiri stops the build instead of getting a misplaced change
+GREETER=usr/share/lomiri/Greeter/Greeter.qml
+mkdir -p "$GEN/$(dirname "$GREETER")"
+tar -xzf "$ROOTFS_TAR" -O --wildcards "*$GREETER" >"$OUT/Greeter.qml"
+patch --fuzz=0 -s -o "$GEN/$GREETER" "$OUT/Greeter.qml" "$ROOT"/patches/lomiri/0001-*.patch
+chmod 644 "$GEN/$GREETER"
+rm -f "$OUT/Greeter.qml"
+# The camera app: a 30/60 fps video setting (docs/stage4-hardware.md, item 7; the camera plugin
+# from tools/qtubuntu-camera offers 60), the same way
+CAMVF=usr/share/click/preinstalled/camera.ubports/4.2.1/qml/Viewfinder/ViewFinderOverlay.qml
+mkdir -p "$GEN/$(dirname "$CAMVF")"
+tar -xzf "$ROOTFS_TAR" -O "./$CAMVF" >"$OUT/ViewFinderOverlay.qml"
+patch --fuzz=0 -s -o "$GEN/$CAMVF" "$OUT/ViewFinderOverlay.qml" "$ROOT"/patches/camera-app/0001-*.patch
+chmod 644 "$GEN/$CAMVF"
+rm -f "$OUT/ViewFinderOverlay.qml"
 # hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
 # built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
 # symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock

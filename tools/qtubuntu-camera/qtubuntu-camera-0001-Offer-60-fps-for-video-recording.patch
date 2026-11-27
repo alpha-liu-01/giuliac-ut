@@ -1,0 +1,38 @@
+From 3166f45f7c45417c9b489ee7cb3f15e2d4f8ce35 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 00:51:31 -0500
+Subject: [PATCH] Offer 60 fps for video recording
+
+supportedFrameRates() returned a fixed 15 and 30, so a 60 fps request
+from the camera app was dropped. Android's camera stack can record at 60
+on current phones (OnePlus Ace 5, SM8650: Camera API 1 lists
+preview-frame-rate-values up to 60 and a (60000,60000) fps range, at up
+to 3840x2160); MediaRecorder sets the camera's preview frame rate to the
+recording frame rate itself. Offer 60 as well. The list should come from
+the camera's preview-frame-rate-values, which the compatibility layer
+cannot read yet.
+---
+ src/aalvideoencodersettingscontrol.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/aalvideoencodersettingscontrol.cpp b/src/aalvideoencodersettingscontrol.cpp
+index 38956c4..e525688 100644
+--- a/src/aalvideoencodersettingscontrol.cpp
++++ b/src/aalvideoencodersettingscontrol.cpp
+@@ -69,9 +69,11 @@ QList<qreal> AalVideoEncoderSettingsControl::supportedFrameRates(const QVideoEnc
+ {
+     Q_UNUSED(settings);
+     Q_UNUSED(continuous);
+-    // FIXME get data from android
++    // FIXME get data from android: the compatibility layer has no call for the camera's
++    // preview-frame-rate-values. 60 is offered as well; Android's MediaRecorder sets the camera's
++    // preview frame rate (and so its fps range) to the recording frame rate.
+     QList<qreal> fps;
+-    fps << 15 << 30;
++    fps << 15 << 30 << 60;
+     return fps;
+ }
+ 
+-- 
+2.53.0
+

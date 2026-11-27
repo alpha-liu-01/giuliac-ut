@@ -1,0 +1,8 @@
+# The Flashlight switch in the battery indicator (docs/stage4-hardware.md, item 7).
+# ayatana-indicator-power finds the PM8550 flash's Qualcomm torch, led:torch_0, and turns it on by
+# writing 255 to led:torch_0/brightness and 1 to led:switch_0/brightness (the switch is what
+# fires the LED). It runs as phablet, and both files are root's, 0644, so its writes failed and
+# the switch did nothing. Writable for the phablet group, as the indicator needs; the rest of
+# the LED class (the flash LEDs, the notification LED) stays as it is.
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="led:torch_[0-9]|led:switch_[0-9]", \
+	RUN+="/bin/chgrp phablet /sys%p/brightness", RUN+="/bin/chmod 0664 /sys%p/brightness"

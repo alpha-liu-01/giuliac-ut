@@ -22,7 +22,7 @@ From stage 2 and the maintainer:
 | Display, touch, GPU, 120 Hz | working (60/120 Hz switch: stage 3) |
 | Keys (power, volume) | working |
 | **Audio** | playback, recording, calls on earpiece and speaker; USB earphones for all of them; Bluetooth calls (live) (item 3); call uplink choppiness to watch |
-| Cameras (front, rear) | working; flash, video recording, hardware video decoding untested |
+| **Cameras** | front and rear, photos, video, flash; Flashlight switch; 1080p60 and 4K60 video on the rear camera; hardware video decoding (item 7) |
 | Charging | working (charging indicator); battery percentage, offline charging untested |
 | Wi-Fi | working (ssh over Wi-Fi); drops with the screen off (stage 3 or item 10) |
 | USB | networking, ssh and adb (`giuliac_dev`, development images); MTP untested |
@@ -30,7 +30,7 @@ From stage 2 and the maintainer:
 | **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound and ringback, SMS, MMS (Wi-Fi on or off) work (item 1); other call audio routes, SIM 2 open |
 | **Bluetooth** | adapter, toggle, flight mode, earbuds (media) and keyboard work (item 2); call audio over Bluetooth: item 3 |
 | **Haptics** | vibration and keyboard feedback through the vendor's HAL (item 4) |
-| **Fingerprint** | enrollment and lock screen unlock (optical under-display sensor; key agreement, illumination helper, biometryd main) (item 6); screen off unlock open |
+| **Fingerprint** | enrollment, lock screen unlock, also with the screen off, haptic feedback (optical under-display sensor; key agreement, illumination helper, biometryd main, Lomiri patch) (item 6) |
 | AppArmor | `apparmor.service` fails |
 | **Sensors** | rotation, proximity; light sensor readings, automatic brightness, compass, GNSS (first fix in 32 s outdoors), XTRA assistance (item 5) |
 | Alert slider, IR, NFC | untested |
@@ -1686,7 +1686,8 @@ helper: every lift "finger left the sensor: off".
 
 Item 6 status: enrollment in System Settings and unlocking on the lock screen work (after the
 first unlock with the passcode after a boot, by Lomiri's design). Open: unlocking with the screen
-off; the fingerprint for app authentication prompts (not tested).
+off (done since: see "Screen off, and haptic feedback"); the fingerprint for app
+authentication prompts (not tested).
 
 Image with the helper's fix: `ubuntu.img` `240862cd...`, `userdata-ut.img` `7a94da52...`; sent
 over USB, checksum matched. To check after its reboot: the helper starts once (no "Protocol not
@@ -1705,6 +1706,198 @@ supported"), unlock and the glow as above.
 
 Image with the fix: `ubuntu.img` `76ed545f...`, `userdata-ut.img` `381185f4...`; sent over USB,
 checksum matched.
+
+### Screen off, and haptic feedback (2026-11-27)
+
+The maintainer: neither unlocking with the screen off nor haptic feedback on unlock works.
+
+Why:
+- Lomiri identifies only while `Powerd.status === Powerd.On` (`Greeter.qml`, `idEnabled`): when
+  the screen goes off it cancels the operation, so the HAL is not listening and the touch panel
+  leaves fingerprint mode.
+- Lomiri's fingerprint code plays no haptics (the PIN pad, notification buttons and launcher
+  use `Haptics.play()`).
+- The touch driver can report a finger on the sensor with the screen off
+  (`hbp_device.c`, `hbp_fingerprint_report` with source 0, "screen off fingerprint down", while
+  the HAL has fingerprint mode on), but the panel cannot light the spot while it is off.
+
+Waking the screen from the helper: repowerd's
+`com.canonical.Unity.Screen.setScreenPowerMode("on", 4)` (the notification reason) works from
+root (reason 0 does not). Measured from the call: the panel on (`power_status` "kernel power :2",
+`OPLUS_DISPLAY_POWER_ON`) at 244 ms, the backlight from 262 ms. With 20 ms to settle, UI ready
+can come at about 290 ms, inside the HAL's 500 ms.
+
+Changes:
+- `patches/lomiri/0001-Greeter-fingerprint-with-the-screen-off-and-haptic-feedback.patch`,
+  applied by `tools/build-rootfs.sh` to the root filesystem's `Greeter.qml` (no fuzz: a changed
+  Lomiri stops the build), into the image as a generated file:
+  - identification also while the screen is off;
+  - a failure while the screen is off neither counts towards the five failure lockout nor
+    vibrates (a finger or cloth on the sensor in a pocket: there repowerd does not wake the
+    screen for a notification while the proximity sensor is covered);
+  - `Haptics.play()` on success (10 ms, which hfd-feedback plays as the vendor's CLICK, as the
+    keyboard), `Haptics.play({ duration: 80 })` on a failure with the screen on.
+- The helper: on a touchdown with the panel off it wakes the screen and waits (at most 450 ms)
+  for the panel and the backlight before lighting; the touchscreen check only turns the spot off
+  once it has seen the finger on the sensor since it was lit (after a wake, the first reports can
+  come without it). Live by the bind mount.
+
+Image with both: `ubuntu.img` `cf9a4519...`, `userdata-ut.img` `05e9d608...` (the patched
+`Greeter.qml` checked in it); sent over USB, checksum matched. Lomiri reads it at its start, so
+the test needs the reboot.
+
+### After the reboot into `cf9a4519...` (2026-11-27)
+
+- Boot as before (the fingerprint services active; failed units `apparmor`, `console-setup`).
+- The maintainer: both work. The helper: "finger down: woken in 257 ms, lit, UI ready ...
+  (311 ms)" (241 to 257 ms over three wakes), then Lomiri "Identified user by fingerprint: 32011"
+  about 110 ms later; with the screen on 24 to 28 ms; `FINGER_NOT_RECOGNIZED` for the wrong
+  finger.
+- But after a wrong finger, most of the shell's haptics (not the keyboard, a separate process)
+  became the long buzz. Lomiri's `Haptics.play(customEffect)` (Lomiri.Components 1.1
+  `Haptics.qml`) writes the custom values into the one shared `HapticsEffect` and puts the old
+  ones back only when it reports `Stopped`; here that did not come, so the 80 ms stayed for
+  every later `Haptics.play()`. The patch now gives the failure buzz its own `HapticsEffect`
+  (QtFeedback 5.0, the same values as Lomiri's except the duration); success keeps
+  `Haptics.play()`.
+
+Image with it: `ubuntu.img` `90416413...`, `userdata-ut.img` `7831023b...`; sent over USB,
+checksum matched.
+
+### After the reboot into `90416413...` (2026-11-27)
+
+- The key agreement at 5.3 s, biometryd with the HAL at 8.0 s; GNSS, sensors, repowerd,
+  hfd-service and bluebinder active; failed units `apparmor` and `console-setup` only.
+- The maintainer enrolled a second finger, and: "everything about the fingerprint sensor works
+  nicely" (the haptics too). The HAL holds two templates (`/data/vendor_de/0/fpdata/`). Lomiri:
+  "Identified user by fingerprint: 32011" for the enrolled fingers, `FINGER_NOT_RECOGNIZED` for
+  others; no QML errors from the new `HapticsEffect`.
+
+Item 6 status: done. Enrollment in System Settings, lock screen unlock with the screen on or off,
+haptic feedback. The pieces: `giuliac-keymint-shared-secret.service` (the key agreement
+keystore2 would run), biometryd main (`tools/biometryd/`, `biometryd.service.d`, lightdm after
+it), `giuliac-udfps-illumination.service` (the panel's local HBM spot, the screen woken, and the
+fingerprint driver's UI ready message to the HAL) and the Lomiri patch (`patches/lomiri/`).
+Not tested: the fingerprint for app authentication prompts. For upstream: the Lomiri patch;
+biometryd's `onUiReady` being a no-op on OnePlus's HAL is worth a note there.
+
+## 7. Cameras
+
+What is seen (the maintainer, 2026-11-27): both cameras work, with photos and video recording, and
+the flash works. Two things do not: the Flashlight switch in the battery indicator does nothing,
+and there is no 60 fps video (the phone records 1080p60 and 4K60 on Android).
+
+### The Flashlight switch (2026-11-27)
+
+- `ayatana-indicator-power` 24.5.2 (`src/flashlight.c`) finds a Qualcomm torch:
+  `/sys/class/leds/led:torch_0/brightness` with the switch `led:switch_0/brightness`, and turns it
+  on by writing 255 to the torch and 1 to the switch (on Qualcomm's flash LEDs the switch is what
+  fires them). All of them belong to the PM8550 flash driver
+  (`c42d000.qcom,spmi:qcom,pm8550@1:qcom,flash_led@ee00`): `led:torch_0` to `_3`,
+  `led:switch_0` to `_2`, `led:flash_0` to `_3`.
+- The files are root's, 0644, and the indicator runs as phablet, so its writes failed (stone's
+  flash had no LED class device at all and needed a bridge to the camera HAL; not here).
+- The same writes as root are accepted (`led:torch_0` reads back 127). With the torch and switch
+  files writable for the phablet group, the maintainer: the switch turns the torch on and off.
+- Fix: `usr/lib/udev/rules.d/70-giuliac-torch.rules`: `led:torch_N` and `led:switch_N`
+  `brightness` group phablet, 0664 (the `led:flash_N` files stay root's). Tested live with the
+  rule in `/run/udev/rules.d` and replayed add events.
+
+### 60 fps video (2026-11-27)
+
+The stack: the camera app (`camera.ubports` 4.2.1, preinstalled click) uses QtMultimedia with
+`cameraplugin-aal` (`libaalcamera.so`, source `qtubuntu-camera`), which uses Halium's
+`libcamera_compat_layer.so` and Android's MediaRecorder: Camera API 1 in the container.
+
+Each layer:
+- The HAL (`dumpsys media.camera`): both cameras list the target fps ranges (10,10) (15,15)
+  (10,24) (24,24) (10,30) (30,30) (10,60) (60,60); the rear's minimum frame duration is 16.67 ms
+  (60 fps) at 1280x720, 1920x1080 and 3840x2160, the front's at 1280x720 and 1920x1080.
+- Camera API 1 (through the compatibility layer, `tools`-less test with ctypes on `libcamera.so.1`,
+  with the hybris TLS tunable): `preview-fps-range-values` up to (60000,60000),
+  `preview-frame-rate-values` 10,15,24,30,60, video sizes up to 4096x3072 with 3840x2160.
+  `android_camera_set_preview_fps(60)` is taken: the camera's own parameters then read
+  `preview-frame-rate=60`, `preview-fps-range=10000,60000`.
+- The plugin: `AalVideoEncoderSettingsControl::supportedFrameRates()` returns a fixed 15 and 30
+  ("FIXME get data from android"), so a 60 fps request is dropped; the default is 30.
+- The app: no frame rate setting at all (resolution and quality only; the bitrate goes by
+  resolution, at most 35 Mbps, 48 Mbps for high quality, for 2160p).
+- Android's MediaRecorder clips the frame rate to the camcorder profile
+  (`ro.media.xml_variant.profiles` `_pineapple`: `/vendor/etc/media_profiles_pineapple.xml`):
+  `VideoEncoderCap` h264 and hevc both `maxFrameRate="30"` (h264 up to 7680x4320, 105 Mbps;
+  high frame rate mode, slow motion, up to 120 fps at 1080p). The encoders themselves
+  (`media_codecs_pineapple.xml`, `c2.qti.avc.encoder`, `c2.qti.hevc.encoder`) list frame rates
+  up to 480 and performance points of 3840x2160 at 120 and 1920x1080 at 240 to 480. So the 30 is
+  the camcorder profile's limit, not the encoder's (OnePlus's own camera records through its own
+  pipeline, not MediaRecorder).
+
+The maintainer's choice: raise the camcorder profile's limit in a copy (a deliberate change to one
+vendor software limit; the encoder and sensor limits are unchanged).
+
+Changes:
+- `usr/share/halium-overlay/vendor/etc/media_profiles_pineapple.xml`: the vendor's file with
+  `maxFrameRate` 60 instead of 30 in the h264 and hevc `VideoEncoderCap`, nothing else changed.
+- `tools/qtubuntu-camera/` (`build.sh`, `Dockerfile` on top of tools/biometryd's image,
+  `qtubuntu-camera-0001-Offer-60-fps-for-video-recording.patch`): qtubuntu-camera at `a1674289`
+  (the packaged `cameraplugin-aal` 0.5.1's commit), cross-built with Debian's
+  `aarch64-linux-gnu-qmake`, `supportedFrameRates()` 15, 30 and 60. Output
+  `usr/lib/aarch64-linux-gnu/qt5/plugins/mediaservice/libaalcamera.so` (`94b4d0ae...`), over the
+  packaged one. (There is no arm64 emulation on the build computer, hence the cross build.)
+- `patches/camera-app/0001-Video-frame-rate-option-30-or-60-fps.patch`, applied by
+  `tools/build-rootfs.sh` to the camera app's `ViewFinderOverlay.qml` (no fuzz): a video
+  setting, 60 fps or 30 fps (default), shown as "60 fps"/"30 fps", bound to the recorder's
+  `frameRate`; the bitrate one and a half times the app's for 30 fps.
+
+Live (the plugin and the app file bind-mounted on the Ubuntu side; the profile bind-mounted in
+the container from `/data/local/tmp`):
+- First try: still 30. The plugin and the app passed 60 ("Intended video encoding frame rate
+  (60 fps) is too large and will be set to (30 fps)"), the camera HAL "SetMaxFPS() MaxFPS: 30".
+  The recorder runs in Halium's `camera_service` (not Android's mediaserver, restarted in vain),
+  which had read the profile at its start, before the mount. Restarted it (in the image the
+  overlay is mounted before Android starts).
+- Second try: the camera HAL "MaxFPS: 60", no clipping. The files (read on the phone from their
+  MP4 headers, `stts`): 3840x2160 H.264, 534 frames in 8.91 s, 59.96 fps (16.67 ms frames),
+  65.3 Mbit/s; 1920x1080, 706 frames in 11.77 s, 59.97 fps, 13.5 Mbit/s. Before: 29.88 and
+  29.93 fps. The maintainer: much smoother.
+- Not tried yet: the front camera at 60 fps; a 60 fps recording in poor light (the camera picks
+  the (10,60) range, so it may slow down in the dark).
+
+Image with the Flashlight rule and 60 fps: `ubuntu.img` `4a066f23...`, `userdata-ut.img`
+`b4aa66c4...` (the app file, the udev rule, the profile and the plugin `94b4d0ae...` checked in
+it); sent over USB, checksum matched. To check after its reboot: the Flashlight switch without
+the live permissions, 60 fps without the live mounts and the `camera_service` restart.
+
+### After the reboot into `4a066f23...` (2026-11-27)
+
+- `led:torch_N` and `led:switch_N` `brightness` root:phablet 0664 from boot (`led:flash_N` root's,
+  0644).
+- The profile copy mounted by the Halium overlay (`/android/vendor/etc/media_profiles_pineapple.xml`
+  from `/usr/share/halium-overlay/...`), the container sees the two `maxFrameRate="60"`;
+  `camera_service` running (started after the overlay, so it reads the copy).
+- The plugin (`94b4d0ae...`) and the app's `ViewFinderOverlay.qml` are the image's files.
+- Fingerprint, GNSS, sensors, repowerd, hfd-service and bluebinder active; failed units
+  `apparmor` and `console-setup` only.
+
+### The front camera, and hardware video decoding (2026-11-27)
+
+- Hardware video decoding: playing the recordings used Qualcomm's H.264 decoder
+  (`c2.qti.avc.decoder`, logcat "Created component [c2.qti.avc.decoder]"), not Android's software
+  one.
+- The front camera with 60 fps set: 1920x1080, 141 frames in 4.24 s, 33.26 fps (frames about
+  30 ms apart), while the rear's at the same time were 59.81 and 60.01 fps. The maintainer: the
+  front sensor has no 60 fps mode (on Android it records at 30 only), though the HAL lists 60
+  fps frame durations for it. So the camera app patch now uses 30 fps on the front camera
+  whatever the setting (`camera.position === Camera.FrontFace`), hides the setting there, and
+  applies the 60 fps bitrate only when 60 is in use.
+- Live (the app file bind-mounted): the setting hides on the front camera and comes back on the
+  rear; rear 1920x1080 59.97 fps 14.4 Mbit/s, front 1920x1080 29.69 fps 10.5 Mbit/s.
+
+Item 7 status: done. Both cameras, photos, video, flash, the Flashlight switch, 1080p60 and 4K60
+on the rear camera, hardware video decoding. Not checked: 60 fps in poor light (the (10,60)
+range may slow it down there).
+
+Image with the front camera change: `ubuntu.img` `7ad82a25...`, `userdata-ut.img` `3400734a...`;
+sent over USB, checksum matched.
 
 ## Events
 
@@ -1798,3 +1991,18 @@ checksum matched.
   reads the touchscreen too). The maintainer: the correct finger unlocks, a wrong one does not.
 - 2026-11-27: image `240862cd...`: clean boot; the helper could send to its own netlink socket
   (port lookup), fixed; image `76ed545f...`.
+- 2026-11-27: screen off unlock and haptic feedback: Lomiri patch (identify with the screen off,
+  haptics) and the helper wakes the screen; image `cf9a4519...`.
+- 2026-11-27: both work; the failure buzz had changed Lomiri's shared haptic effect, so it now
+  has its own; image `90416413...`.
+- 2026-11-27: image `90416413...`: a second finger enrolled, everything about the fingerprint
+  works (the maintainer); item 6 done.
+- 2026-11-27: item 7 (cameras) begun: the Flashlight switch fixed (torch LED permissions, udev
+  rule, confirmed live); 60 fps blocked in three places (the camera app, the camera plugin's
+  fixed 15/30, the vendor's camcorder profile at 30).
+- 2026-11-27: 60 fps: the camcorder profile's limit raised in a copy (the maintainer's choice),
+  the camera plugin rebuilt with 60, a 30/60 fps setting in the camera app; 1080p60 and 4K60
+  measured at 59.96 to 59.97 fps (live).
+- 2026-11-27: image `4a066f23...`: the Flashlight rule and the 60 fps pieces in place from boot.
+- 2026-11-27: hardware video decoding confirmed; the front camera has no 60 fps mode, so the app
+  uses 30 there and hides the setting; item 7 done.
