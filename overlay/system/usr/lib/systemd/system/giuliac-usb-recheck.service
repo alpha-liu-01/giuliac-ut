@@ -1,0 +1,13 @@
+[Unit]
+# Replays the "usb" power supply's event when the Type-C side reports a cable that usb-moded
+# missed, so adb and USB networking come back (usb-recheck.py; docs/stage4-hardware.md, item 3)
+Description=Make usb-moded notice a USB cable reported late
+After=usb-moded.service
+
+[Service]
+ExecStart=/usr/libexec/giuliac/usb-recheck.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

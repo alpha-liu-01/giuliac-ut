@@ -86,17 +86,39 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTI_SO" >"$OUT/qti.so"
 python3 -I "$ROOT/tools/patch-qti-ringback.py" "$OUT/qti.so" "$GEN/$QTI_SO"
 chmod 644 "$GEN/$QTI_SO"
 rm -f "$OUT/qti.so"
-# hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it comes
-# from the same kernel build as boot.img (tools/build-kernel.sh); its symbol checksums match
-# the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). Debug info stripped only.
-VHCI=$ROOT/out/kernel/drivers/bluetooth/hci_vhci.ko
-[ -f "$VHCI" ] || { echo "no $VHCI: run tools/build-kernel.sh" >&2; exit 1; }
+# hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
+# built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
+# symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock
+# source with kernel/vhci/*.patch (legacy SCO setup for Bluetooth call audio: item 3), as an
+# external module, so the kernel tree stays clean (a changed tree would build a "-dirty" release
+# that the running kernel refuses). Debug info stripped only.
+[ -f "$ROOT/out/kernel/Module.symvers" ] || { echo "no out/kernel: run tools/build-kernel.sh" >&2; exit 1; }
+VB=$OUT/vhci-build
+rm -rf "$VB"
+mkdir -p "$VB/drivers/bluetooth"
+cp "$T/kernel/sm8650/drivers/bluetooth/hci_vhci.c" "$VB/drivers/bluetooth/"
+for p in "$ROOT"/kernel/vhci/*.patch; do patch -s -p1 -d "$VB" <"$p"; done
+mv "$VB/drivers/bluetooth/hci_vhci.c" "$VB/"
+echo 'obj-m := hci_vhci.o' >"$VB/Kbuild"
+PATH="$T/toolchain/clang-r563880c/bin:$PATH" make -s -C "$T/kernel/sm8650" O="$ROOT/out/kernel" \
+	ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$VB" modules >"$VB/build.log" 2>&1 ||
+	{ cat "$VB/build.log" >&2; exit 1; }
+VHCI=$VB/hci_vhci.ko
 KREL=$(cat "$ROOT/out/kernel/include/config/kernel.release")
 strings "$VHCI" | grep -q "^vermagic=$KREL " ||
 	{ echo "hci_vhci.ko is not from kernel $KREL" >&2; exit 1; }
 mkdir -p "$GEN/usr/lib/modules/giuliac"
 "$T/toolchain/clang-r563880c/bin/llvm-strip" --strip-debug -o "$GEN/usr/lib/modules/giuliac/hci_vhci.ko" "$VHCI"
 chmod 644 "$GEN/usr/lib/modules/giuliac/hci_vhci.ko"
+
+# /usr/lib/clock-epoch, stamped with the build time: systemd (PID 1) moves the clock forward to
+# its mtime at boot. Until the network time at about 35 s the clock is the raw RTC (Oct 15 2026),
+# so the start of every boot was logged six weeks in the past, and journald, at its size limit,
+# deleted those files first as the oldest: the journal lost the first 35 s of each boot
+# (docs/stage4-hardware.md, item 3).
+mkdir -p "$GEN/usr/lib"
+: >"$GEN/usr/lib/clock-epoch"
+chmod 644 "$GEN/usr/lib/clock-epoch"
 
 # umask 022: directories that tar creates for overlay files get 0755 (with this computer's
 # umask 002 they were group-writable, and sshd's StrictModes then refused the key in

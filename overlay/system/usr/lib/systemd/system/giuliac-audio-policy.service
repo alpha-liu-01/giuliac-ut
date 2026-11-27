@@ -1,0 +1,15 @@
+[Unit]
+# A 16-bit copy of the vendor audio policy for PulseAudio's droid module (audio-policy;
+# docs/stage4-hardware.md, item 3). Based on the Pixel 6a port's bluejay-audio-policy.service.
+Description=16-bit audio policy inputs for PulseAudio
+After=mount-android-partitions.service
+Before=lxc-android-config.service
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/giuliac/audio-policy
+
+[Install]
+WantedBy=multi-user.target

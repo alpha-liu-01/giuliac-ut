@@ -1,0 +1,15 @@
+[Unit]
+# Tells the audio HAL about connected Bluetooth hands-free headsets (SCO devices connected,
+# A2DP offload suspended, narrowband), so calls can be routed to them (bt-sco-hal.py;
+# docs/stage4-hardware.md, item 3)
+Description=Bluetooth hands-free headsets for the audio HAL (call audio)
+After=pulseaudio.service
+PartOf=pulseaudio.service
+
+[Service]
+ExecStart=/usr/libexec/giuliac/bt-sco-hal.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=pulseaudio.service

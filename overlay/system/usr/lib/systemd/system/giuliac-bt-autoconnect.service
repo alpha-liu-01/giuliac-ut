@@ -1,0 +1,14 @@
+[Unit]
+# Reconnects the last Bluetooth audio devices when Bluetooth comes on and at boot
+# (bt-autoconnect.py, from stone-ut; docs/stage4-hardware.md, item 3)
+Description=Reconnect Bluetooth audio devices when Bluetooth is turned on
+After=bluetooth.service
+PartOf=bluetooth.service
+
+[Service]
+ExecStart=/usr/libexec/giuliac/bt-autoconnect.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=bluetooth.service

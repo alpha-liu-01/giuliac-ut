@@ -21,7 +21,7 @@ From stage 2 and the maintainer:
 | --- | --- |
 | Display, touch, GPU, 120 Hz | working (60/120 Hz switch: stage 3) |
 | Keys (power, volume) | working |
-| Speaker | working; earpiece, microphones, headsets untested |
+| **Audio** | playback, recording, calls on earpiece and speaker; USB earphones for all of them; Bluetooth calls (live) (item 3); call uplink choppiness to watch |
 | Cameras (front, rear) | working; flash, video recording, hardware video decoding untested |
 | Charging | working (charging indicator); battery percentage, offline charging untested |
 | Wi-Fi | working (ssh over Wi-Fi); drops with the screen off (stage 3 or item 10) |
@@ -724,6 +724,417 @@ Bluetooth address over days (stone's item 13: watch); upstream bluebinder (regis
 device after the HAL is up, or recreate it after a failed first power-on); why the btpower
 driver powers the chip itself at boot (4.78 s) and holds its reset GPIO.
 
+## 3. Audio
+
+Goal: playback, recording and calls work on every route: speaker, earpiece, the phone's
+microphones, USB earphones (a USB DAC), Bluetooth earphones (A2DP for media, HFP for calls);
+the far end hears the uplink clearly.
+
+What is seen (the maintainer, 2026-11-26, image `3d95f8a9...`):
+
+| Route | Playback | Recording (outside calls) | Calls |
+| --- | --- | --- | --- |
+| Nothing plugged in | works | does not work | downlink works (earpiece and hands-free); uplink works but choppy, like stone before its fix |
+| USB earphones (USB DAC) | works, a bit choppy, skips | works (earphone mic) | do not work at all (as with nothing plugged in) |
+| Bluetooth earphones | works | does not work | no audio; the uplink is the phone's mic, choppy as above |
+
+How audio works here (unlike stone, whose HAL could not be used): PulseAudio's droid modules
+(`module-droid-card`, `module-droid-hidl`) load the vendor audio HAL (Qualcomm's AGM and PAL
+layers, `libagm_pcm_plugin.so`) inside PulseAudio. The card is `droid_card.primary`, with
+`sink.primary_output`. Calls: qcril's call audio requests reach the HAL through
+`qcrilam-bridge.py` (item 1), and `lomiri-telephony-service-handler` switches the card to its
+`voicecall` profile and picks the ports. USB DACs are separate ALSA cards (`module-udev-detect`).
+
+### Recording: no microphone source (2026-11-26)
+
+- `pactl list sources`: only `source.fake.sco` (a null source, the placeholder for Bluetooth
+  SCO), which is the default source, and the sink's monitor. No droid source.
+- PulseAudio at start: `Couldn't find compatible configuration for mix port "primary input"`,
+  `Failed to open input stream.`
+- `/vendor/etc/audio_policy_configuration.xml`: `primary input` and `fast input` offer only
+  `AUDIO_FORMAT_PCM_8_24_BIT` (24 bits in 32-bit samples); every other mix port it could use is
+  16-bit. The droid module cannot use that format. The Pixel 6a port had the same with its
+  `AUDIO_FORMAT_PCM_FLOAT` outputs (no sink at all) and bind-mounts a 16-bit copy of the policy.
+  Only PulseAudio reads this file here (`audioserver` does not run).
+- Live test: the vendor file with `8_24` replaced by `16_BIT`, bind-mounted from `/run`,
+  PulseAudio restarted. `source.primary_input` appeared (port `input-builtin_mic`) and became
+  the default source. A 4 s `parecord` at 48 kHz: noise floor about -55 dBFS, sounds up to
+  -14 dBFS, no window of exact silence. The call bridge reconnected both slots.
+
+Fix: `usr/libexec/giuliac/audio-policy` with `giuliac-audio-policy.service` (after
+`mount-android-partitions`, before `lxc-android-config`): writes the 16-bit copy of the
+phone's own policy to `/run/giuliac/` at every boot and bind-mounts it over
+`/android/vendor/etc/audio_policy_configuration.xml`. Based on the Pixel 6a port's.
+
+### Call uplink choppy (2026-11-26)
+
+What is seen (the maintainer): the far end hears the phone's microphone choppy in calls, the
+same with nothing plugged in and with Bluetooth earphones; on Android the phone is used daily
+and sounds normal.
+
+Not stone's cause. Stone could not use the HAL and drove the DSP itself without ACDB (the
+vendor's calibration database), so the uplink had no gain; here the HAL runs, with ACDB.
+- A call's log (logcat of the HAL inside PulseAudio, captured live; the main buffer rotates in
+  minutes): mode `IN_CALL`, the voice stream on `handset` and `handset-mic` (2 channels, 48 kHz,
+  16 bit), echo cancellation on. `lomiri-telephony-service-handler`: profile `voicecall`, port
+  `output-earpiece`, source not muted.
+- Recorded 10 s of the call through the card's `voicecall-record` profile (HAL input source 4,
+  `VOICE_CALL`: uplink and downlink mixed, 8 kHz): speech about -25 dBFS, peak -7 dBFS, and 167
+  of 990 10 ms windows exactly zero, between words (the noise suppressor's silence). The
+  maintainer listened: the recording is smooth. So the processed uplink on the phone was fine
+  during a call the far end heard as choppy.
+- ACDB, at every voice graph: "Unable to open file: /odm/etc/acdbdata/0x0", "Unable to read file
+  size for offloaded parameter ... The data section will be zeroed out". In AudioReach's open
+  source ACDB (`acdb_data_proc.c`, `GetOffloadedParameterData`), the path is the database's own
+  relative file name added to the database directory: the vendor database itself names `0x0`.
+  The same happens on Android. Two `.pmd` models it names are missing from the vendor partition,
+  both for older NPU generations. Not the cause.
+- `oplus_agm_common`: "can not open: /proc/audio_config/path" (ACDB sub path none). The vendor's
+  `oplus_audio_extend` creates it only when the device tree has `oplus,config-path`, which the
+  stock device tree does not. Same on Android.
+- Then the next call (16:53, earpiece, speaker, earpiece again) was smooth, by the maintainer's
+  test. Nothing on the call path was changed between the two calls. In between, PulseAudio was
+  restarted once (to capture the HAL's start), as it had been before the choppy call too. IMS was
+  registered over LTE (radiotech 16) the whole boot, so both calls used the modem's media path.
+  Cause not known; possibly the network. To watch: if it comes back, note the time, Wi-Fi on or
+  off, and where; `tools/phone-debug/call-capture.sh` (logcat of the HAL, and optionally a
+  recording) can run again.
+
+Found on the way: `vendor.ims_rtp_daemon` (Qualcomm's IMS media on the application processor,
+used for video calls and media not handled by the modem) restarts about 12 times a minute all
+boot long: "qvp_rtp_dpl_init_cb: Dpl initialize Failure", exit status 2. Not used by these LTE
+voice calls. Open (item 1).
+
+### USB earphones (2026-11-26)
+
+The earphones (a USB DAC, "NICEHCK HiFi Audio") are ALSA card 1. PulseAudio's generic ALSA
+module (`module-udev-detect`, `module-alsa-card`) drives them directly: playback and recording
+work, and they become the default sink and source. Calls run in the DSP through the HAL, which
+was never told that a USB headset is there: the droid card's `output-usb_headset` and
+`input-usb_headset` ports stay "not available". `lomiri-telephony-service-handler` knows those
+port names.
+- The kernel has the vendor's USB audio offload (`snd_usb_audio_qmi`: the DSP drives the USB
+  device itself); it registered the earphones (`uaudio_connect ... card_number:1`).
+- Live (16:59): `connect=67108864;card=1;device=0` and `connect=2181038080;card=1;device=0`
+  (Android's `AUDIO_DEVICE_OUT_USB_HEADSET` and `AUDIO_DEVICE_IN_USB_HEADSET`) sent to the HAL
+  through PulseAudio's private D-Bus (`set_parameters`, as `qcrilam-bridge.py`), then port
+  `output-usb_headset` and a 3 s tone at -30 dBFS: PAL opened `PAL_DEVICE_OUT_USB_HEADSET`
+  (`usb-headphones`, 48 kHz, 16 bit) and started it, status 0.
+- `pulseaudio-modules-droid` does this itself (`droid-extusbdev.c`: on a USB sound card it sends
+  `connect=...;card=..;device=..` and makes the ports available), behind the option
+  `usb_devices`, off by default. UBports' `module-droid-discover` adds the environment
+  variable `PULSE_MODULES_DROID_EXTRA_CARD_ARGS` to the card's arguments.
+- **The phone froze.** With `PULSE_MODULES_DROID_EXTRA_CARD_ARGS=usb_devices=true` (drop-in in
+  `/run`) and PulseAudio restarted at 17:03:03: the DSP started a USB offload stream at
+  17:03:03.90 (`handle_uaudio_stream_req: card#:1 dev#:0 ... en:1`, ret 0); the journal ends at
+  17:03:04.45, no panic, no error. Black screen, no response to the power key; the maintainer
+  held the power key to restart it. The likely cause: at start PulseAudio's ALSA module also
+  opens the same USB card to probe it, so the host's USB audio driver and the DSP's offload used
+  the device at the same time. The 16:59 test did the same offload with the ALSA sink idle and
+  did not freeze. On Android nothing on the host opens a USB card the DSP uses.
+- The test files on the phone were removed; the drop-in was in `/run` and is gone.
+
+Fix (2026-11-26): USB audio through the HAL's USB offload, as on Android.
+`usr/lib/systemd/user/pulseaudio.service.d/zz-giuliac-usb-audio.conf`:
+- `PULSE_MODULES_DROID_EXTRA_CARD_ARGS=usb_devices=true`: the droid card's own USB detection;
+- `PULSE_SCRIPT=%t/giuliac-touch.pa`, made by `ExecStartPre` from UBports' `touch.pa` with the
+  `load-module module-udev-detect` line removed (at every start, so it follows the installed
+  file). On this phone `module-udev-detect` handles only USB sound cards: the phone's own card is
+  not an ALSA card in PulseAudio. Without it nothing on the host opens a USB card the DSP uses.
+
+Why it also fixes playback: through the host's ALSA module, the maintainer heard a skip every
+few seconds and a pop in either ear every few seconds with the screen on, none with the screen
+off. PulseAudio's debug log (60 s of music): 393 "Found underrun" on the USB sink, in bursts
+when the screen was touched (with Qt UI sound streams on the same sink, at media-hub's 90 ms
+latency), and nothing at all between them, where the pops were: so the pops happen below
+PulseAudio, in the host USB driver's transfers (`snd_usb_audio` is built in, `lowlatency=Y`).
+With the screen on the display driver also checks the panel every 5.1 s
+(`dsi_display_check_status`). The DSP times its own USB stream, as it does the speaker and
+earpiece.
+
+Live test (drop-in and the 16-bit policy from `/run`; PulseAudio restarted, earphones in): no
+freeze; only `droid_card.primary`; `output-usb_headset` and `input-usb_headset` available and
+active; default sink and source on them. The maintainer: (1) music without pops or skips, screen
+on or off, keyboard clicks mixed in; (2) a voice recording uses the earphone mic; (3) a call is
+clear both ways in the earphones, switching to hands-free and back works; (4) unplugged, it
+switches to the speaker by itself, and plugged back in works. The final drop-in, tested the same
+way: the generated script differs from `touch.pa` only in that line.
+
+Image with `giuliac-audio-policy` and `zz-giuliac-usb-audio.conf`: `ubuntu.img` `d41f0821...`,
+`userdata-ut.img` `d7a50eb9...`; sent over Wi-Fi, checksum matched. To check after its reboot:
+`source.primary_input` exists (the policy's bind mount is in place), no `module-udev-detect`,
+the earphones show up as `output-usb_headset` when plugged in.
+- After the reboot (2026-11-26): `giuliac-audio-policy` active, the policy bind-mounted (no
+  `8_24` left), `source.primary_input` present; PulseAudio on `%t/giuliac-touch.pa` (only the
+  `module-udev-detect` line differs), `usb_devices=true`, only `droid_card.primary`. The
+  maintainer plugged the earphones in, out and in again (`uaudio_connect` at 17:39:46,
+  `uaudio_disconnect` at 17:40:01, `uaudio_connect` at 17:40:35): both ports available and
+  active, default sink and source on them; no freeze.
+
+### Bluetooth calls (2026-11-26)
+
+What is seen: with Bluetooth earbuds, calls have no audio, and the uplink is the phone's own
+mic. `lomiri-telephony-service-handler` switches the earbuds to `handsfree_head_unit` and the
+droid sink to port `output-bluetooth_sco`; PulseAudio: `Failed to create output audio patch
+"primary output"->"BT SCO" (22)`.
+
+Reproduced without a call (earbuds to `handsfree_head_unit`, then the sink's port), with the
+HAL's log. The droid module sends `BT_SCO=on` before the route (`stream_update_bt_sco`), and:
+- PAL: "SCO output and input devices are all unavailable": nothing told the HAL a SCO device
+  is connected (on Android the audio policy sends `connect=` for it);
+- AHAL: "Cannot route stream to SCO if A2dp is not suspended" (Android's Bluetooth stack sends
+  `A2dpSuspended=true` before a SCO link).
+
+With `connect=16` (`AUDIO_DEVICE_OUT_BLUETOOTH_SCO`), `connect=2147483656`
+(`AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET`) and `A2dpSuspended=true` (through PulseAudio's
+private D-Bus) the route was made: `PAL_DEVICE_OUT_BLUETOOTH_SCO` (`bt-sco`, back end
+`SLIM-DEV1-RX-7`) started, and the kernel's SLIMbus driver opened the channel to the chip
+(`btfm_slim_enable_ch: port: 16`). But a tone played to it was not heard, at 16 kHz or at
+8 kHz (`bt_wbs=off`).
+
+Why: the SCO link's data path. Linux 6.1 (`hci_setup_sync()`) uses Enhanced Setup
+Synchronous Connection whenever the controller has it (`commands[29] & 0x08`) and the driver
+does not set `HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN`. Enhanced Setup names the data path,
+and a SCO socket's is HCI (`sco.c`: `codec.data_path = 0x00`) unless userspace sets `BT_CODEC`,
+which ofono does not. So the call audio was carried over HCI to the host, where nobody reads it
+(UBports' PulseAudio runs Bluetooth calls as "SCO over PCM"), and the DSP's audio arrived at a
+chip interface the link did not use. Stone's 5.4 kernel always used the legacy command, which
+leaves the link on the controller's default path (stone `roadmap-hardware-2.md`, "Wideband
+Bluetooth calls").
+
+Fix, part 1: `kernel/vhci/0001-Bluetooth-hci_vhci-legacy-SCO-setup-option.patch`: a module
+parameter of `hci_vhci`, `legacy_sco` (default on), that sets that quirk on the vhci device.
+The stock `bluetooth.ko` is unchanged. `tools/build-rootfs.sh` builds `hci_vhci.ko` from the
+stock source with the patch, as an external module against `out/kernel` (an edited kernel tree
+would build a `-dirty` release, and the running kernel would refuse the module). Vermagic
+unchanged; the 54 imported symbol checksums match. Narrowband only: the legacy command cannot
+carry mSBC from the DSP's linear PCM, and UBports' `touch.pa` already has `enable_msbc=false`.
+
+Live test (module swapped by `rmmod`/`insmod`, Bluetooth restarted): the earbuds did not
+reconnect by themselves after the restart (`bluetoothctl connect` did; stone needed an
+auto-reconnect service). `btmon`: "Setup Synchronous Connection" (legacy), "Synchronous Connect
+Complete", air mode CVSD, no SCO data over HCI. A 3 s tone at 8 kHz: heard, clean.
+
+Fix, part 2: `usr/libexec/giuliac/bt-sco-hal.py` with the user unit `giuliac-bt-sco-hal.service`
+(`PartOf` and wanted by `pulseaudio.service`): it follows PulseAudio's cards (`pactl
+subscribe`). While a bluez card offers a hands-free profile, the HAL has `bt_wbs=off`,
+`connect` for the SCO output and input, and `A2dpSuspended=true`; when none does, the reverse.
+A2DP suspension only stops the HAL's own A2DP offload, which is not used (media goes through
+BlueZ and PulseAudio), so it is set as long as a headset is connected, ahead of any call.
+
+Live test: the maintainer's calls with the earbuds: clear both ways (earbud mic); the volume
+keys change the call volume (the HAL got `SetVoiceVolume`; the on-screen display says
+"Speakers", as on stone).
+
+Image with both parts: `ubuntu.img` `505de4fc...`, `userdata-ut.img` `45f5e931...` (the
+module in the image has the running kernel's vermagic and `legacy_sco`); sent over Wi-Fi,
+checksum matched. To check after its reboot: `legacy_sco` is `Y`, `giuliac-bt-sco-hal` runs and
+logs the earbuds when they connect, a call with the earbuds has audio both ways.
+
+### adb lost after the USB earphones (2026-11-26, image `d41f0821...`)
+
+The maintainer: adb gone after using the USB earphones. Not the audio fixes: the open USB
+cable detection issue of item 1, hit a new way.
+- 17:39:42 the earphones went in: usb-moded left device mode, adbd stopped (correct).
+- The cable came back later; the gadget was `configured` (the computer enumerated it) and the
+  `usb` supply read `online=1`, but the only event usb-moded evaluated was `online=0` (18:13:43)
+  from OnePlus's `mms_wired` "usb" supply; mode stayed `undefined`, adbd stopped.
+- Recovered with `udevadm trigger --action=change /sys/class/power_supply/usb`: usb-moded
+  evaluated it again, `charging_only -> rndis_adb`, adbd active, adb back.
+- With USB audio in use this will recur; the fix (item 1) is still to give usb-moded a source
+  of cable events it can rely on.
+
+### After the reboot into `505de4fc...` (2026-11-26)
+
+- `legacy_sco` is `Y`; `giuliac-bt-sco-hal` connected the SCO devices when the earbuds came
+  (18:20:23).
+- The maintainer's first call with the earbuds after the reboot (18:21:37): every sound in it
+  (both voices, the ringtone, the hang-up tone) "like talking with a hand over the mouth".
+  Routing was as before (`output-bluetooth_sco`, `input-bluetooth_sco_headset`). The HAL's log
+  of that call had already rotated out of logcat (main buffer: about two minutes).
+- Then a test without a call reset the HAL's SCO state in the helper's order (disconnect,
+  `bt_wbs=off`, connect, `A2dpSuspended=true`) and started a near-silent stream: the SCO device
+  at 8000 Hz (`SLIM-DEV1-RX-7 rate ... 8000`), so `connect` does not reset the rate. The next
+  calls were normal. What made the first one muffled is not known; to catch it, the HAL's log
+  should be captured from boot through the first call after a reboot.
+- Also seen: music, an incoming call (normal), the far end hangs up, then the music plays in
+  the right earbud only; the next call is in both; some time later the music is stereo again.
+  PulseAudio's side is symmetric: `bluez_sink...a2dp_sink` 2 channels front-left/front-right,
+  100% both, balance 0; media-hub's stream equal on both channels; codec `sbc_xq_552` (SBC with
+  the channels coded separately). Probably the earbuds: one bud receives A2DP and relays it to
+  the other, which rejoins late after the link goes from HFP back to A2DP. To check: the same on
+  Android, and with plain SBC.
+
+### Calls with only the ringback tone: the call handler crashed (2026-11-26)
+
+What is seen (the maintainer): Bluetooth calls with only the ringback tone, then no audio.
+- HCI trace of such a call (`btmon`): no Setup Synchronous Connection at all, so no SCO link.
+- `lomiri-telephony-service-handler` (0.6.2) logged nothing for the call ("Setting up
+  pulseaudio for voice call" missing). It had crashed at the end of the call before, at
+  18:27:27, while restoring the earbuds to A2DP: "Restoring PulseAudio default source to ...",
+  then `Assertion '*_head == _item' failed at ../src/pulse/mainloop.c:530, function
+  cleanup_time_events(). Aborting.` (`status=6/ABRT`). D-Bus started a new one 0.7 s later.
+- The new handler was registered with Telepathy and saw the calls (it logged the ringback),
+  but its `HandledChannels` held `Call1Channel9`, the call that had just ended, whose object no
+  longer existed ("No such object path" at start). Its call audio starts when the number of calls
+  goes from 0 to 1, which this dead entry prevented. (Item 1: "a restarted handler doesn't set
+  the PulseAudio voicecall profile": the same effect.)
+- `systemctl --user restart lomiri-telephony-service-handler` with no call active:
+  `HandledChannels` empty (`ao 0`).
+- The crash: `handler/qpulseaudioengine.cpp` (UBports `lomiri-telephony-service`, main) runs a
+  `pa_threaded_mainloop`; the restore (`restoreVoiceCall()`) sets the card profile, default sink
+  and default source, each waited for in `handleOperation()`, which on a cancelled operation
+  tears the context down (`releasePulseContext()`) in the middle of that sequence. No obvious
+  double free in the file; no core dump (`coredumpctl` and `gdb` are not installed, core files
+  are not kept). Once in three days of logs. For upstream, with a backtrace if it comes again.
+- The clean restart did not bring calls back either: the next call reached the approver, the
+  indicator, the dialer and the shell (`CallEntry::onCallStateChanged`), not the handler, which
+  logged only ofono's ringback. Mission Control, which hands call channels to the handler, no
+  longer dispatched to it. `systemctl --user restart telepathy-mission-control-5`, then the
+  handler: both accounts reconnected (new connection names), the handler started without the
+  "No such object path" warnings, and the maintainer's call had audio both ways (the ringback
+  tone also at its normal volume again; it had been very loud).
+
+Fix: `usr/lib/systemd/user/lomiri-telephony-service-handler.service.d/zz-giuliac-recover.conf`:
+`After=telepathy-mission-control-5.service`, and an `ExecStopPost` that restarts Mission
+Control (`--no-block`) when the handler's `SERVICE_RESULT` is not `success`; a normal stop or
+restart does nothing more. Live test (drop-in in `/run`): `kill -ABRT` of the handler at
+18:49:37.17; "handler ended with signal (killed ABRT): restarting Mission Control"; Mission
+Control back at 18:49:37.33, and it activated a new handler itself (18:49:37.51). The
+maintainer: a Bluetooth call after that has audio both ways, and a call interrupting music works.
+
+Image with the drop-in (and everything above): `ubuntu.img` `998c19b1...`, `userdata-ut.img`
+`9e9affc5...`; sent over Wi-Fi, checksum matched.
+
+### First Bluetooth connection after boot, earbuds at boot, Wi-Fi (2026-11-26, image `998c19b1...`)
+
+The maintainer, after installing and rebooting: the first connection of the earbuds after a
+boot always gives muffled call audio ("extremely unclear and somehow louder"), a disconnect and
+reconnect makes it normal; the earbuds do not connect by themselves at boot (connected in
+Settings); and Wi-Fi was lost.
+
+The journal of this boot starts at 36 s (the first 36 s were not kept; earlier boots had
+entries from about 2.6 s). Not looked into yet.
+
+**Muffled first connection.** ofono's negotiation was the same on both connections
+(`+BRSF: 2017`, `AT+BAC=1,2`, `+BCS: 1` for CVSD). Reproduced on a fresh HAL (PulseAudio
+restarted, which also disconnects the earbuds, then the earbuds connected in Settings), with the
+HAL's log:
+- `bt-sco-hal.py` sent `bt_wbs=off` before `connect`; a fresh HAL drops it (no SCO device yet),
+  and `connect` set the device to `BT SCO device samplerate 16000`: 16 kHz over an 8 kHz CVSD
+  link. Earlier tests had worked because the HAL had already been set to 8 kHz while connected.
+- At PulseAudio start the helper sent `disconnect` with nothing connected, and the HAL's counts
+  went to `scoOutConnectCount=-1, scoInConnectCount=-1`; the real connect then only brought
+  them to 0, so the devices stayed unavailable.
+
+Fix in `bt-sco-hal.py`: `connect` first, then `bt_wbs=off` and `A2dpSuspended=true`; a
+`disconnect` only after a connect it sent (it starts as "not connected"). Live (fresh HAL, the
+earbuds connected): counts 1 and 1, the device at 8000 Hz; the maintainer's call clear both
+ways.
+
+**Earbuds at boot.** BlueZ does not connect anything when the adapter powers on (stone
+`roadmap-release.md` item 13). `usr/libexec/giuliac/bt-autoconnect.py` with
+`giuliac-bt-autoconnect.service` (wanted by `bluetooth.service`): stone's service, with its state
+in `/var/lib/bluetooth/giuliac-bt-autoconnect.json` (a persistent writable path; bluetoothd
+only reads the adapter-address directories there). On power on, or when the adapter appears
+powered (boot, bluebinder restarts), it connects the paired, trusted audio devices that were
+connected, or else the last one used; 3 attempts, 10 s apart; not the ones the user
+disconnected. Live: Bluetooth off and on through BlueZ, the earbuds reconnected 2 s later
+("powered on; reconnecting: Moondrop Nekocake", "connected").
+
+**Wi-Fi.** The interface was `wlp1s0` this boot, `wlan0` before. NetworkManager's connection
+("Not 6GHz") is bound to `wlan0`, so it did not apply; the maintainer's reconnect in Settings
+made a second one ("Not 6GHz 1"), bound to `wlp1s0`. `udevadm`: `ID_NET_LINK_FILE` is
+systemd's `99-default.link` (`NamePolicy` ending in `path`), `name_assign_type` 4 (renamed). A
+renamed interface must be down: when the Android side brings `wlan0` up before udev gets to it,
+the rename fails and it stays `wlan0` (most boots); this boot udev was first.
+Fix: `usr/lib/systemd/network/10-giuliac-wlan0.link`: match `Path=platform-1c00000.qcom,pcie-
+pci-0000:01:00.0`, `Type=wlan`, `OriginalName=wlan*`; `NamePolicy=` (empty), `Name=wlan0`,
+`MACAddressPolicy=none` (as before). `udevadm test-builtin net_setup_link` with the file: it
+applies, "using specified Name=wlan0" (tested without `OriginalName`, which cannot match an
+already renamed interface). After the reboot, "Not 6GHz" applies again; "Not 6GHz 1" is unused.
+
+Image with the three fixes: `ubuntu.img` `03d4abf0...`, `userdata-ut.img` `ed92060f...`
+(the link file, `bt-autoconnect.py` with its unit, and the changed `bt-sco-hal.py` checked in the
+image); sent over USB, checksum matched. To check after its reboot: the interface is `wlan0` and
+"Not 6GHz" active; the earbuds connect by themselves; the first call after the boot is clear.
+
+### After the reboot into `03d4abf0...` (2026-11-26)
+
+The maintainer: all three fixed (Wi-Fi on "Not 6GHz", the earbuds connect by themselves, the
+first call after the boot is clear). The boot log:
+- `wlan0` connected, "Not 6GHz". A second interface `wlp1s0`, down, MAC with the locally
+  administered bit: the driver's Wi-Fi Aware interface, `cnss_pci 0000:01:00.0 wlp1s0: renamed
+  from wifi-aware0` (99-default.link). The link file now matches the device (`Path`,
+  `Type=wlan`) with an empty `NamePolicy` and no `Name`, so udev renames none of its interfaces:
+  `udevadm test-builtin net_setup_link` on both: "not renaming".
+- The journal again starts at 35.7 s, so the autoconnect and SCO helper logs of the boot are
+  missing. Cause: until the network time (about 35 s) the clock is the raw RTC, 2026-10-15
+  11:58, so the start of every boot is logged six weeks in the past. The journal is at its limit
+  (498 MB of `SystemMaxUse=500M`; development images also take kernel messages), and journald
+  deletes the files it sees as oldest first: those of the early boot. Archived files dated
+  10-15 11:58 are still among the November ones. Earlier boots kept their start because the
+  journal was not yet full.
+- Fix: `tools/build-rootfs.sh` puts an empty `/usr/lib/clock-epoch` in the image, stamped with
+  the build time; systemd 255 (PID 1) moves the clock forward to its mtime at boot when the clock
+  is earlier, so the early boot is logged close to the real time.
+
+Image with both: `ubuntu.img` `b6b48960...`, `userdata-ut.img` `e12765c1...` (`clock-epoch`
+in the image with mtime 2026-11-26 19:17:56, the link file compared equal); sent over USB,
+checksum matched. To check after its reboot: the journal starts at the beginning of the boot,
+dated at or after the build time; `wifi-aware0` keeps its name.
+
+### After the reboot into `b6b48960...` (2026-11-26)
+
+- `wlan0` (connected, "Not 6GHz") and `wifi-aware0` (down) keep their kernel names.
+- The journal now starts at 2.69 s ("Journal started"), dated 19:17:56 (the clock-epoch); the
+  network time came at 35.6 s (19:22:36). But 5.3 to 35 s was still missing, and with it
+  bluebinder, the retry helper, the autoconnect and SCO helper logs (all of them active and
+  working).
+  - journald at the flush (2.79 s): "System Journal ... is 497.1M, max 500.0M, 2.8M free",
+    "Realtime clock jumped backwards relative to last journal entry", "Rotating system
+    journal" (the epoch time is earlier than the end of the previous boot, about 19:22).
+  - The first archive of this boot holds 2.69 to 5.32 s: the boot (kernel and Android messages,
+    `ReadKMsg=yes` on development images) filled an 8 MB file in 2.6 s. The file with 5.3 to
+    35 s was rotated as well and is gone: at the size limit every rotation deletes archived
+    files, and it went among them. (`/run/log/journal` is empty; the Oct 15 file that remained
+    after the last boot was deleted at this one.)
+- Fix (development images): `overlay-devel/.../journald.conf.d/zz-giuliac-bringup.conf` also
+  sets `SystemMaxUse=2G` and `SystemMaxFileSize=128M`, so a whole boot fits in one file and the
+  journal is far from its limit. Applied live (a copy as `/run/.../zzz-giuliac-test.conf`, since
+  the same name in `/etc` takes precedence): "max 2.0G, 1.5G free". To check at the next boot.
+
+### adb after the USB earphones: usb-moded and a late "online" (2026-11-26)
+
+Sequence (the maintainer): cable out, earphones in, earphones out, cable in: adb did not come
+back, and developer mode was gone from Settings (enabling it did not help). A `udevadm
+monitor` recording caught the unplug only (it ended there): role switch change, PD supply
+(`ucsi-source`) change, Type-C partner removed, `usb` supply `online=0`.
+- usb-moded's log at the plug-in (19:32:24): a change event from the `usb` supply (`oplus_mms/
+  wired/usb`), "evaluate online=0", then the PD supply's event, which usb-moded does not
+  evaluate. Afterwards the `usb` supply read `online=1`, the Type-C partner was back and the
+  gadget `configured`, but usb-moded stayed "undefined". OnePlus's driver sends the event before
+  it sets `online=1`, and none after. `udevadm trigger --action=change` on the supply makes
+  usb-moded read it again (`charging_only -> rndis_adb`).
+- This is the same failure as item 1's "USB mode lost" at full charge.
+
+Fix: `usr/libexec/giuliac/usb-recheck.py` with `giuliac-usb-recheck.service` (multi-user, after
+usb-moded): it follows `udevadm monitor` for the Type-C, USB role and PD supply events (not the
+`usb` supply, so its own trigger cannot set it off), and after each one checks at 1, 3, 6 and
+10 s: if the `usb` supply reads online and `usb_moded_util -q` says "undefined", it replays the
+supply's change event.
+
+Live test (transient unit), the same sequence: the plug-in at 19:37:26 gave usb-moded only
+"evaluate online=0"; at 19:37:30.99 "cable present (usb online=1) but usb-moded is in
+undefined: replaying the supply's change event"; usb-moded "evaluate online=1 type=USB",
+`disconnected -> pc_connected`, `rndis_adb`; adb back by itself (the maintainer).
+
+Image with `usb-recheck.py` and the development journal limits (2 GB, 128 MB files):
+`ubuntu.img` `db482a49...`, `userdata-ut.img` `35f2d5de...`. The copy over USB networking failed
+(10.15.19.82 timed out): toggling developer mode in Settings had saved `rndis_adb`, so the phone
+was on NetworkManager's shared address 10.42.0.1 instead of `giuliac_dev`'s (`usb-dev-mode`
+selects it again at the next session start). Sent over Wi-Fi; checksum matched.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -753,3 +1164,32 @@ driver powers the chip itself at boot (4.78 s) and holds its reset GPIO.
   failed (checked too early); it now waits up to 4 s for ready, tested live.
 - 2026-11-26: boot with `3d95f8a9...`: Bluetooth at 18 s with one justified restart; item 2 done
   apart from call audio (item 3).
+- 2026-11-26: item 3 (audio) begun; no microphone source (24-bit input in the audio policy); a
+  16-bit copy of the policy, tested live: recording works.
+- 2026-11-26: call uplink: the phone's processed uplink recorded during a choppy call sounds
+  smooth; the next call was smooth with nothing changed; cause unknown, watch. `ims_rtp_daemon`
+  restart loop found.
+- 2026-11-26: USB earphones: the HAL's USB offload plays to them (live test); enabling the droid
+  module's own USB detection froze the phone (host ALSA and DSP offload on the same device).
+- 2026-11-26: USB earphones through the DSP's USB offload (droid `usb_devices`, no
+  `module-udev-detect`): playback without pops, recording, calls, hotplug; confirmed live.
+- 2026-11-26: image `d41f0821...` installed: recording and USB earphones work after the reboot.
+- 2026-11-26: Bluetooth calls: legacy SCO setup in our hci_vhci (data path), and the HAL told
+  about the headset (`bt-sco-hal.py`); calls clear both ways, live.
+- 2026-11-26: adb lost after the USB earphones: usb-moded missed the cable coming back (item 1);
+  recovered by replaying the supply's udev event.
+- 2026-11-26: image `505de4fc...`: the first Bluetooth call after the reboot was muffled, the
+  next ones normal (cause unknown); music in one earbud after a call (likely the earbuds).
+- 2026-11-26: Bluetooth calls with only the ringback tone: telephony-service-handler crashed in
+  libpulse at the end of a call, and its D-Bus restart kept the dead call; a clean restart fixed it.
+- 2026-11-26: after a handler crash, Mission Control is restarted too (drop-in); simulated crash
+  recovered by itself, calls confirmed.
+- 2026-11-26: the first Bluetooth connection after boot was muffled (the helper's order and its
+  extra disconnect), earbuds did not reconnect at boot (stone's autoconnect), Wi-Fi renamed to
+  wlp1s0 (link file pinning wlan0); all fixed live except the rename (at boot).
+- 2026-11-26: image `03d4abf0...`: Wi-Fi, earbuds at boot, first call confirmed; Wi-Fi Aware
+  interface no longer renamed; the journal's lost first 35 s (RTC date, vacuum): clock-epoch.
+- 2026-11-26: clock-epoch kept the start of the boot; 5 to 35 s still lost (8 MB files rotating at
+  the 500 MB limit); development journal 2 GB with 128 MB files.
+- 2026-11-26: usb-moded misses a cable whose `online` is set after its event: usb-recheck.py
+  replays it on Type-C events; adb back by itself after the earphones (live).

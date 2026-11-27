@@ -1,0 +1,48 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Subject: [PATCH] Bluetooth: hci_vhci: option to set up SCO links with the legacy command
+
+Halium ports hand the Android Bluetooth HAL's controller to the kernel through vhci
+(bluebinder). Call audio there runs between the controller and the DSP over the chip's
+audio interface. With Enhanced Setup Synchronous Connection the kernel names the HCI data
+path unless userspace sets BT_CODEC, so the audio never reaches the DSP. Add a module
+parameter, legacy_sco (default on), that sets HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN,
+so links use the legacy Setup Synchronous Connection and the controller's default path.
+
+--- a/drivers/bluetooth/hci_vhci.c
++++ b/drivers/bluetooth/hci_vhci.c
+@@ -31,6 +31,15 @@
+ 
+ static bool amp;
+ 
++/* giuliac: on Halium, bluebinder gives the Android Bluetooth HAL's controller to the kernel
++ * through this device, and call audio runs between the controller and the DSP over the chip's
++ * audio interface, not over HCI. Enhanced Setup Synchronous Connection names the data path, and
++ * the kernel names HCI (0x00) unless userspace asks for another one with BT_CODEC, which ofono
++ * does not; the audio then never reaches the DSP. The legacy Setup Synchronous Connection
++ * leaves the link on the controller's default path.
++ */
++static bool legacy_sco = true;
++
+ struct vhci_data {
+ 	struct hci_dev *hdev;
+ 
+@@ -337,6 +346,9 @@
+ 
+ 	set_bit(HCI_QUIRK_VALID_LE_STATES, &hdev->quirks);
+ 
++	if (legacy_sco)
++		set_bit(HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN, &hdev->quirks);
++
+ 	if (hci_register_dev(hdev) < 0) {
+ 		BT_ERR("Can't register HCI device");
+ 		hci_free_dev(hdev);
+@@ -601,6 +613,9 @@
+ module_param(amp, bool, 0644);
+ MODULE_PARM_DESC(amp, "Create AMP controller device");
+ 
++module_param(legacy_sco, bool, 0644);
++MODULE_PARM_DESC(legacy_sco, "Set up SCO links with the legacy command (controller default data path)");
++
+ MODULE_AUTHOR("Marcel Holtmann <marcel@holtmann.org>");
+ MODULE_DESCRIPTION("Bluetooth virtual HCI driver ver " VERSION);
+ MODULE_VERSION(VERSION);

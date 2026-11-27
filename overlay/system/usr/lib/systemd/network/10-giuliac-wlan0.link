@@ -1,0 +1,13 @@
+# The Wi-Fi device's interfaces keep their kernel names: wlan0, and wifi-aware0 (Wi-Fi Aware)
+# (docs/stage4-hardware.md, item 3). With systemd's 99-default.link they are renamed to their
+# PCI path name, wlp1s0, whichever udev gets to first while it is still down: wlan0 stayed wlan0
+# on most boots (the Android side brings it up first) and became wlp1s0 on some, and then
+# NetworkManager's connection, bound to wlan0, did not apply (Wi-Fi "lost" after a boot).
+# Android also expects these names. No NamePolicy and no Name: udev does not rename them.
+[Match]
+Path=platform-1c00000.qcom,pcie-pci-0000:01:00.0
+Type=wlan
+
+[Link]
+NamePolicy=
+MACAddressPolicy=none

@@ -1,0 +1,18 @@
+#!/bin/sh -e
+# PulseAudio's droid module cannot use the AUDIO_FORMAT_PCM_8_24_BIT input mix ports of the
+# stock audio policy ("Couldn't find compatible configuration for mix port primary input",
+# "Failed to open input stream"), and then has no microphone source at all: recording records
+# silence from source.fake.sco. The audio HAL opens the same inputs in 16-bit PCM, so a 16-bit
+# copy of the phone's own policy is bind-mounted over the vendor file. Generated at boot, so it
+# follows the vendor. Only PulseAudio reads this file (Android's audioserver does not run).
+# Based on the Pixel 6a port's audio-policy (NOTICE.md); docs/stage4-hardware.md, item 3.
+src=/android/vendor/etc/audio_policy_configuration.xml
+dst=/run/giuliac/audio_policy_configuration.xml
+
+[ -e "$src" ] || exit 0
+mountpoint -q "$src" && exit 0
+
+mkdir -p /run/giuliac
+sed 's/AUDIO_FORMAT_PCM_8_24_BIT/AUDIO_FORMAT_PCM_16_BIT/g' "$src" > "$dst"
+chmod 0644 "$dst"
+mount --bind "$dst" "$src"
