@@ -152,6 +152,42 @@ strings "$VHCI" | grep -q "^vermagic=$KREL " ||
 mkdir -p "$GEN/usr/lib/modules/giuliac"
 "$T/toolchain/clang-r563880c/bin/llvm-strip" --strip-debug -o "$GEN/usr/lib/modules/giuliac/hci_vhci.ko" "$VHCI"
 chmod 644 "$GEN/usr/lib/modules/giuliac/hci_vhci.ko"
+# bluetooth.ko with kernel/bluetooth/*.patch (bonded game controllers no longer drop 5 s after
+# they reconnect: docs/stage4-hardware.md, item 16), in place of the stock system_dlkm one
+# through the Halium overlay (a file bind on /android/system_dlkm, which the container's
+# /system_dlkm shares, before the vendor's system_dlkm_modprobe.sh loads it). The stock source
+# with the patch, as an external module as above. Its exported interface must stay the stock
+# one, as the stock hidp, rfcomm, hci_uart, btqca and others are bound to it by symbol
+# checksums: the build stops if any checksum differs from the kernel build's own bluetooth.ko.
+BB=$OUT/bluetooth-build
+rm -rf "$BB"
+mkdir -p "$BB/net/bluetooth"
+cp "$T/kernel/sm8650/net/bluetooth/"*.c "$T/kernel/sm8650/net/bluetooth/"*.h "$BB/net/bluetooth/"
+for p in "$ROOT"/kernel/bluetooth/*.patch; do patch -s -p1 -d "$BB" <"$p"; done
+mv "$BB/net/bluetooth/"* "$BB/"
+rmdir "$BB/net/bluetooth" "$BB/net"
+# net/bluetooth/Makefile's bluetooth-y, with this kernel's options (BT_BREDR, BT_LE, BT_DEBUGFS)
+cat >"$BB/Kbuild" <<'EOF'
+obj-m := bluetooth.o
+bluetooth-y := af_bluetooth.o hci_core.o hci_conn.o hci_event.o mgmt.o \
+	hci_sock.o hci_sysfs.o l2cap_core.o l2cap_sock.o smp.o lib.o \
+	ecdh_helper.o hci_request.o mgmt_util.o mgmt_config.o hci_codec.o \
+	eir.o hci_sync.o sco.o iso.o hci_debugfs.o
+EOF
+PATH="$T/toolchain/clang-r563880c/bin:$PATH" make -s -C "$T/kernel/sm8650" O="$ROOT/out/kernel" \
+	ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$BB" modules >"$BB/build.log" 2>&1 ||
+	{ cat "$BB/build.log" >&2; exit 1; }
+strings "$BB/bluetooth.ko" | grep -q "^vermagic=$KREL " ||
+	{ echo "bluetooth.ko is not from kernel $KREL" >&2; exit 1; }
+awk -F'\t' '$3 == "net/bluetooth/bluetooth" {print $2, $1}' "$ROOT/out/kernel/Module.symvers" |
+	LC_ALL=C sort >"$BB/crc-kernel.txt"
+awk -F'\t' '{print $2, $1}' "$BB/Module.symvers" | LC_ALL=C sort >"$BB/crc-module.txt"
+[ -s "$BB/crc-kernel.txt" ] && cmp -s "$BB/crc-kernel.txt" "$BB/crc-module.txt" ||
+	{ echo "bluetooth.ko's exported symbol checksums differ from the stock interface" >&2; exit 1; }
+BTKO=$GEN/usr/share/halium-overlay/android/system_dlkm/lib/modules/android16-6.1/bluetooth.ko
+mkdir -p "$(dirname "$BTKO")"
+"$T/toolchain/clang-r563880c/bin/llvm-strip" --strip-debug -o "$BTKO" "$BB/bluetooth.ko"
+chmod 644 "$BTKO"
 
 # libgiuliac-hfd-feedback.so for hfd-service (LD_PRELOAD, zz-giuliac-haptics.conf): short
 # vibrations as the vibrator HAL's click effect (tools/hfd-feedback/hfd-feedback.c). For glibc,

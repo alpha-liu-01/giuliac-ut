@@ -1,0 +1,182 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 00:00:00 +0000
+Subject: [PATCH] Bluetooth: hci_event: Fix not using key encryption size when
+ its known
+
+A backport to android16-6.1 of upstream commit c82b6357a546 ("Bluetooth:
+hci_event: Fix not using key encryption size when its known", by Luiz
+Augusto von Dentz), the fix the Nothing Phone (1) port uses for the same
+problem (spacewar-ut-fixes, bluetooth-controllers).
+
+After an encryption change on a bonded ACL link, the kernel sends
+HCI_Read_Encryption_Key_Size but leaves conn->enc_key_size at 0 until the
+reply. A HID device that reconnects to us (a game controller) opens its
+L2CAP channels as soon as the link is encrypted; when its connection
+request arrives before the reply, l2cap_connect's check of the key size
+sees 0 and answers "security block", and the controller disconnects a few
+seconds later. Pairing for the first time works because the key size
+reply has long arrived by then.
+
+Seed conn->enc_key_size from the size stored with the link key or LTK (or
+hdev->min_enc_key_size when none is stored) before sending the read, check
+the reply against the stored size too (a downgrade fails), and store the
+size from the reply. Unlike upstream, hci_conn_key_enc_size() is static in
+hci_event.c, so no header changes and the module's exported interface (its
+symbol CRCs) stays the one the stock dependent modules were built against.
+
+---
+--- a/net/bluetooth/hci_event.c
++++ b/net/bluetooth/hci_event.c
+@@ -718,6 +718,71 @@
+ 	return rp->status;
+ }
+ 
++/* The encryption key size remembered with the link key (BR/EDR) or the LTK (LE),
++ * as upstream's hci_conn_key_enc_size() (kept static here, so that no header and
++ * no exported interface changes).
++ */
++static u8 *hci_conn_key_enc_size(struct hci_conn *conn)
++{
++	if (conn->type == ACL_LINK) {
++		struct link_key *key;
++
++		key = hci_find_link_key(conn->hdev, &conn->dst);
++		if (!key)
++			return NULL;
++
++		return &key->pin_len;
++	} else if (conn->type == LE_LINK) {
++		struct smp_ltk *ltk;
++
++		ltk = hci_find_ltk(conn->hdev, &conn->dst, conn->dst_type,
++				   conn->role);
++		if (!ltk)
++			return NULL;
++
++		return &ltk->enc_size;
++	}
++
++	return NULL;
++}
++
++static int hci_read_enc_key_size(struct hci_dev *hdev, struct hci_conn *conn)
++{
++	struct hci_cp_read_enc_key_size cp;
++	u8 *key_enc_size = hci_conn_key_enc_size(conn);
++
++	/* Only send HCI_Read_Encryption_Key_Size if the controller really
++	 * supports it. If it doesn't, assume the default size (16).
++	 */
++	if (!(hdev->commands[20] & 0x10)) {
++		conn->enc_key_size = HCI_LINK_KEY_SIZE;
++		return -EOPNOTSUPP;
++	}
++
++	bt_dev_dbg(hdev, "hcon %p", conn);
++
++	memset(&cp, 0, sizeof(cp));
++	cp.handle = cpu_to_le16(conn->handle);
++
++	/* If the key enc_size is already known, use it as conn->enc_key_size,
++	 * otherwise use hdev->min_enc_key_size so the likes of
++	 * l2cap_check_enc_key_size don't fail while waiting for
++	 * HCI_OP_READ_ENC_KEY_SIZE response.
++	 */
++	if (key_enc_size && *key_enc_size)
++		conn->enc_key_size = *key_enc_size;
++	else
++		conn->enc_key_size = hdev->min_enc_key_size;
++
++	if (hci_send_cmd(hdev, HCI_OP_READ_ENC_KEY_SIZE, sizeof(cp), &cp)) {
++		bt_dev_err(hdev, "sending read key size failed");
++		conn->enc_key_size = HCI_LINK_KEY_SIZE;
++		return -EIO;
++	}
++
++	return 0;
++}
++
+ static u8 hci_cc_read_enc_key_size(struct hci_dev *hdev, void *data,
+ 				   struct sk_buff *skb)
+ {
+@@ -747,10 +812,17 @@
+ 			   handle);
+ 		conn->enc_key_size = 0;
+ 	} else {
++		u8 *key_enc_size = hci_conn_key_enc_size(conn);
++
+ 		conn->enc_key_size = rp->key_size;
+ 		status = 0;
+ 
+-		if (conn->enc_key_size < hdev->min_enc_key_size) {
++		/* Attempt to check if the key size is too small or if it has
++		 * been downgraded from the last time it was stored as part of
++		 * the link_key.
++		 */
++		if (conn->enc_key_size < hdev->min_enc_key_size ||
++		    (key_enc_size && conn->enc_key_size < *key_enc_size)) {
+ 			/* As slave role, the conn->state has been set to
+ 			 * BT_CONNECTED and l2cap conn req might not be received
+ 			 * yet, at this moment the l2cap layer almost does
+@@ -763,6 +835,10 @@
+ 			clear_bit(HCI_CONN_ENCRYPT, &conn->flags);
+ 			clear_bit(HCI_CONN_AES_CCM, &conn->flags);
+ 		}
++
++		/* Update the key encryption size with the connection one */
++		if (key_enc_size && *key_enc_size != conn->enc_key_size)
++			*key_enc_size = conn->enc_key_size;
+ 	}
+ 
+ 	hci_encrypt_cfm(conn, status);
+@@ -3220,23 +3296,11 @@
+ 		if (ev->encr_mode == 1 && !test_bit(HCI_CONN_ENCRYPT, &conn->flags) &&
+ 		    ev->link_type == ACL_LINK) {
+ 			struct link_key *key;
+-			struct hci_cp_read_enc_key_size cp;
+ 
+ 			key = hci_find_link_key(hdev, &ev->bdaddr);
+ 			if (key) {
+ 				set_bit(HCI_CONN_ENCRYPT, &conn->flags);
+-
+-				if (!(hdev->commands[20] & 0x10)) {
+-					conn->enc_key_size = HCI_LINK_KEY_SIZE;
+-				} else {
+-					cp.handle = cpu_to_le16(conn->handle);
+-					if (hci_send_cmd(hdev, HCI_OP_READ_ENC_KEY_SIZE,
+-							 sizeof(cp), &cp)) {
+-						bt_dev_err(hdev, "sending read key size failed");
+-						conn->enc_key_size = HCI_LINK_KEY_SIZE;
+-					}
+-				}
+-
++				hci_read_enc_key_size(hdev, conn);
+ 				hci_encrypt_cfm(conn, ev->status);
+ 			}
+ 		}
+@@ -3674,24 +3738,8 @@
+ 
+ 	/* Try reading the encryption key size for encrypted ACL links */
+ 	if (!ev->status && ev->encrypt && conn->type == ACL_LINK) {
+-		struct hci_cp_read_enc_key_size cp;
+-
+-		/* Only send HCI_Read_Encryption_Key_Size if the
+-		 * controller really supports it. If it doesn't, assume
+-		 * the default size (16).
+-		 */
+-		if (!(hdev->commands[20] & 0x10)) {
+-			conn->enc_key_size = HCI_LINK_KEY_SIZE;
++		if (hci_read_enc_key_size(hdev, conn))
+ 			goto notify;
+-		}
+-
+-		cp.handle = cpu_to_le16(conn->handle);
+-		if (hci_send_cmd(hdev, HCI_OP_READ_ENC_KEY_SIZE,
+-				 sizeof(cp), &cp)) {
+-			bt_dev_err(hdev, "sending read key size failed");
+-			conn->enc_key_size = HCI_LINK_KEY_SIZE;
+-			goto notify;
+-		}
+ 
+ 		goto unlock;
+ 	}

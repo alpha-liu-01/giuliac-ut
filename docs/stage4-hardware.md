@@ -2541,6 +2541,128 @@ Live (2026-11-27; the binary bind-mounted from a tmpfs, the indicator restarted)
   the page reopened, and they reconnected when Bluetooth went on. Log: 21:14:09 powered off ("were
   connected: Moondrop Nekocake"), 21:14:14 on, connected at 21:14:19 at the first attempt.
 
+Image: `ubuntu.img` `0cd45b37...`, `userdata-ut.img` `acc00c80...` (the service checked inside it, `c2fbfc2f...`,
+mode 755). To check after its reboot: the toggle with the earbuds, from the installed binary.
+
+## 15. Bluetooth music too quiet (2026-11-27)
+
+The maintainer: earbuds connected after a boot, music played, no call yet: the volume is "nerfed",
+well below what it should be; it may come back after a call. (stone saw the same: "A2DP was quiet at
+first (3/4 of the slider was 'acceptable') and normal after a call. Not investigated yet",
+`stone-ut/docs/roadmap-hardware-2.md`.)
+
+What is seen (PulseAudio 16.1, the Moondrop Nekocake on A2DP):
+
+| Volume | Value |
+| --- | --- |
+| the earbuds' sink (`bluez_sink.23_10_19_B3_D1_4C.a2dp_sink`, `HW_VOLUME_CTRL`) | **31 %, -30.1 dB** |
+| BlueZ's `MediaTransport1.Volume` for it (0 to 127) | **40** (= 31 %) |
+| the music's stream (`media-hub-server`, role `multimedia`: what the slider sets) | 28 %, -33.6 dB |
+| the speaker's sink, for comparison | 100 % |
+
+- Ubuntu Touch's volume slider sets the per-role stream volume; every sink is meant to stay at 100 %.
+  The earbuds' sink is a hardware volume: `module-bluez5-device` runs with
+  `avrcp_absolute_volume=1`, so its volume is the earbuds' own (AVRCP absolute volume), and
+  PulseAudio takes it from them when they connect. No `module-device-restore` is loaded, so the 31 %
+  came from the earbuds (a volume they remembered). The music was 28 % of 31 %, about 9 %.
+- A call sets the earbuds' speaker volume over HFP (`+VGS`, ofono); these earbuds seem to keep one
+  volume for calls and music, so A2DP came back at full level after a call.
+- Turning absolute volume off would not help: the earbuds would keep their own 40 of 127.
+
+Live test: `pactl set-sink-volume ... 100%`: the transport went to 127, and the maintainer: "Volume is
+back to normal, slider steps sound even".
+
+Fix: `overlay/system/usr/libexec/giuliac/bt-volume.py` with `giuliac-bt-volume.service` (user, wanted
+by `pulseaudio.service`, as `giuliac-bt-sco-hal`): it watches PulseAudio (`pactl subscribe`) and sets
+every bluez sink that appears (and those present at start) to 100 %, which sends 127 to the device;
+the slider is then the only volume, as on the speaker. It acts only when a sink appears, so the
+device's own buttons still work while it is connected; after a call the A2DP sink is created again
+and reset again.
+
+Live (2026-11-27; the helper as a transient user unit from `/run`): the earbuds lowered to 31 %
+(transport 39), disconnected and connected again with `bluetoothctl`: the helper logged "volume
+100%" for the new sink, the transport read 127, the earbuds connected.
+
+stone has the same issue and the same fix would apply (the same PulseAudio setup).
+
+Image: `ubuntu.img` `b9d3ff7c...`, `userdata-ut.img` `39ffe724...` (checked inside it: `bt-volume.py` 755,
+the user unit and its `pulseaudio.service.wants` link; item 14's indicator as before).
+
+After its reboot (2026-11-27): `giuliac-bt-volume` started at 10.4 s and set the earbuds' new sink to 100 %
+at 19.7 s ("volume 100%"); the sink at 100 %, the transport at 127; the maintainer: "Volume is normal this
+time." **Item 15 done.** (Boot clean: only `console-setup` failed, as at every boot; item 14's indicator
+`c2fbfc2f...` and the display service active.)
+
+Item 14 on the installed image (2026-11-27, the maintainer): the Bluetooth toggle works as expected (off
+disconnects the earbuds and stays off, on reconnects them). **Item 14 done.**
+
+## 16. Game controllers drop 5 s after they reconnect (2026-11-27)
+
+The maintainer: the same issue as on the Nothing Phone (1) (`spacewar-ut-fixes/bluetooth-controllers`):
+a paired game controller works the first time, but once it has disconnected it never connects
+properly again: it connects and drops about 5 s later, until it is unpaired and paired again.
+
+The cause found there (with a btmon trace, that is BlueZ's HCI packet logger) is a kernel race, and
+this kernel has it too:
+
+1. The controller reconnects to the phone; the link is encrypted with the stored link key
+   (Encryption Change).
+2. The kernel sends HCI Read Encryption Key Size, to check the key's length, and until the answer
+   `conn->enc_key_size` is 0.
+3. Within milliseconds the controller opens its HID channels (L2CAP Connection Request, PSM 17).
+   `l2cap_connect()` checks the encryption key size of incoming connections
+   (`net/bluetooth/l2cap_core.c` line 4194, `l2cap_check_enc_key_size()`), sees 0 and answers
+   "security block"; the controller gives up and disconnects.
+4. A first pairing works because the phone opens the channels itself then, and outgoing channels
+   wait for the key size.
+
+Upstream fixed it in c82b6357a546 ("Bluetooth: hci_event: Fix not using key encryption size when
+its known"): while the read is pending, the key size stored with the link key (or LTK) is used, or
+the minimum allowed size if none is stored; the answer is checked for a downgrade and stored. This
+kernel (android16-6.1, the stock `net/bluetooth`) has the strict check but not the fix:
+`hci_encrypt_change_evt()` and `hci_conn_complete_evt()` send the read without setting the size.
+
+Where the code is: unlike spacewar's (built into the kernel), the Bluetooth core here is a GKI module,
+`/system_dlkm/lib/modules/android16-6.1/bluetooth.ko`, loaded by the vendor's
+`system_dlkm_modprobe.sh` in the Android container at early init; the stock `hidp`, `rfcomm`,
+`hci_uart`, `btqca`, `btbcm`, `btsdio` and our `hci_vhci` depend on it. The stock module has the same
+`srcversion` (AC5B32401A8895B729DB275, a checksum of its sources) as the one our kernel build makes
+from `third_party/kernel/sm8650`, so the source is the stock one. So only this one module is
+replaced; the kernel and boot image stay as they are.
+
+Fix:
+
+- `kernel/bluetooth/0001-Bluetooth-hci_event-Fix-not-using-key-encryption-size-when-its-known.patch`:
+  upstream's commit backported to 6.1 (spacewar's patch is the 6.6 backport). Upstream adds
+  `hci_conn_key_enc_size()` to `hci_conn.c` and `hci_core.h`; here it is a static function in
+  `hci_event.c`, so no header changes and the module's exported interface stays the stock one.
+  `hci_read_enc_key_size()` sets `conn->enc_key_size` before it sends the read, both callers use it,
+  and `hci_cc_read_enc_key_size()` checks for a downgrade and stores the size.
+- `tools/build-rootfs.sh` builds `bluetooth.ko` with it as an external module against `out/kernel`, as
+  `hci_vhci.ko` (so the kernel tree stays clean), and puts it, debug info stripped, at
+  `/usr/share/halium-overlay/android/system_dlkm/lib/modules/android16-6.1/bluetooth.ko`.
+  `mount-halium-overlay` bind-mounts it over the stock file; `/android/system_dlkm` and the
+  container's `rootfs/system_dlkm` are in the same shared mount group (as `/android/vendor` and the
+  container's `/vendor`, where `qms.rc` and `init.qcom.early_boot.sh` already arrive this way), and the
+  overlay is mounted before the container starts.
+- The other modules are bound to `bluetooth.ko` by symbol checksums (modversions: a CRC of each
+  exported function's signature). The build stops unless all 78 of the new module's checksums equal
+  the kernel build's `Module.symvers` ones; checked against the stock module too: the same 78 values.
+  `vermagic` is ours (`6.1.175-halium-g401c752bf56d`, as the running kernel). The kernel does not
+  require signed modules, as for `hci_vhci.ko`.
+
+Image: `ubuntu.img` `85b43e63...`, `userdata-ut.img` `be87d733...` (the module 1,215,360 bytes; the
+stock one is 1,215,425).
+
+After its reboot (2026-11-27): the overlay's `bluetooth.ko` is bound over both
+`/android/system_dlkm/...` and the container's `rootfs/system_dlkm/...`, and the loaded module is ours
+(`/sys/module/bluetooth/srcversion` 9A4AE931B5A4D8F52EA1D40, the stock one is AC5B32401A8895B729DB275);
+`hidp`, `rfcomm`, `hci_uart`, `btqca` and `hci_vhci` loaded against it with no checksum or symbol
+errors; bluebinder and bluetoothd up. A bonded DualShock 4 (054C:05C4) reconnected at 40.9 s and again
+at 54.0 s and stayed connected each time; the maintainer: "Controller connection is reliable now."
+**Item 16 done.** (Boot clean: only `console-setup` failed, as at every boot; the HCI Reset timeout at
+9.1 s is item 2's, before the vendor's HAL is up.)
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -2702,3 +2824,10 @@ Live (2026-11-27; the binary bind-mounted from a tmpfs, the indicator restarted)
 - 2026-11-27: item 14: the Bluetooth toggle did nothing (the indicator never fell back to BlueZ's
   `Powered` when `/dev/rfkill` was not writable); the indicator patched and rebuilt; live, the earbuds
   disconnect at off and reconnect at on (the maintainer).
+- 2026-11-27: item 15: Bluetooth music quiet until a call: the earbuds' remembered AVRCP volume (40 of 127)
+  under the slider; `giuliac-bt-volume` sets a new Bluetooth sink to 100 %; live, normal level (the maintainer).
+- 2026-11-27: image `b9d3ff7c...`: the earbuds at full device volume from boot, music at the normal level (the maintainer); item 15 done.
+- 2026-11-27: item 16: bonded game controllers drop about 5 s after they reconnect (the kernel's L2CAP key size
+  check before the key size is read; spacewar's issue); upstream's fix backported to the stock `bluetooth.ko`,
+  built with the stock interface and bound over the system_dlkm one; image `85b43e63...`.
+- 2026-11-27: image `85b43e63...`: bonded controllers reconnect reliably (the maintainer); item 16 done.
