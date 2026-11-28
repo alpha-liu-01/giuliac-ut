@@ -1,0 +1,79 @@
+From 0d6733b62861ce381ff1a54375b4ccbdc794eebc Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:19:30 -0500
+Subject: [PATCH] android: answer the composer's refresh request with a redraw
+
+The composer's onRefresh callback (its request for a frame, which
+SurfaceFlinger answers with a repaint) did nothing. A pending change of
+the panel's mode, for one, only takes effect at the next commit: on a
+still screen nothing is composed, so a mode switched through the
+vendor's display config service (setActiveConfig, then refreshScreen,
+which raises onRefresh) never reached the panel until something moved.
+
+Mir composes when the scene changes or when the compositor starts, and
+the platform cannot reach the compositor directly. So on a refresh
+request mark the configuration for an update (through the hotplug path,
+not from the composer's own callback), and let that one apply report
+that it does not preserve the display buffers: the compositor is
+stopped and started again, and composes a frame. At most every 250 ms.
+
+Tested on the OnePlus Ace 5 (SM8650, Ubuntu Touch 24.04-2.x).
+---
+ src/platforms/android/server/display.cpp | 18 +++++++++++++++++-
+ src/platforms/android/server/display.h   |  4 ++++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/src/platforms/android/server/display.cpp b/src/platforms/android/server/display.cpp
+index 9fedfb5..0c559a8 100644
+--- a/src/platforms/android/server/display.cpp
++++ b/src/platforms/android/server/display.cpp
+@@ -336,7 +336,19 @@ void mga::Display::on_vsync(DisplayName name, mg::Frame::Timestamp timestamp)
+ 
+ void mga::Display::on_refresh()
+ {
+-    // Could be used later
++    // The composer asks for a frame (SurfaceFlinger repaints on this). A pending change of
++    // the panel's mode, for one, only takes effect at the next commit, and on a still screen
++    // nothing is composed. Mir composes when the scene changes or when the compositor starts,
++    // so: a configuration update (not from the composer's own callback) whose apply restarts
++    // the compositor once. At most every 250 ms.
++    using namespace std::chrono;
++    auto const now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
++    if (now - last_refresh_ns.load() < duration_cast<nanoseconds>(milliseconds{250}).count())
++        return;
++    last_refresh_ns = now;
++    mir::log_info("the composer asked for a redraw");
++    redraw_requested = true;
++    on_hotplug();
+ }
+ 
+ mg::Frame mga::Display::last_frame_on(unsigned output_id) const
+@@ -420,6 +432,10 @@ bool mga::Display::apply_if_configuration_preserves_display_buffers(
+      * connections and configure's checking.
+      */
+     std::lock_guard<decltype(configuration_mutex)> lock{configuration_mutex};
++    if (redraw_requested.exchange(false)) {
++        mir::log_info("redraw requested: restarting the compositor");
++        return false;
++    }
+     if (config.output_connections() == old_outputs) {
+         mir::log_info("does not invalidate display buffers");
+         configure_locked(conf, lock);
+diff --git a/src/platforms/android/server/display.h b/src/platforms/android/server/display.h
+index 3b5c360..f7f4795 100644
+--- a/src/platforms/android/server/display.h
++++ b/src/platforms/android/server/display.h
+@@ -133,6 +133,10 @@ private:
+     int streak{0};                                   // under vsync_mutex
+     std::chrono::nanoseconds last_rate_check{0};     // under vsync_mutex
+     void note_configured_period() const;
++    // The composer asked for a redraw (onRefresh): the next configuration apply restarts the
++    // compositor, so that a frame is composed even on a still screen.
++    std::atomic<bool> redraw_requested{false};
++    std::atomic<int64_t> last_refresh_ns{0};
+ };
+ 
+ }
+-- 
+2.53.0
+

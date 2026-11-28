@@ -1,0 +1,160 @@
+From 7343bdb4b8d087982313f4c55ff764569c31e669 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 19:01:24 -0500
+Subject: [PATCH] android: read the display configuration again when the
+ refresh rate changes
+
+The HWC2 path reads the panel's mode once: the compat layer has no call
+to list or set configs, and forwards no "vsync period changed" event.
+When the panel's mode is switched underneath Mir (on Qualcomm phones
+through the vendor's display config service, which switches it at once
+and without a flicker), the vsync spacing changes, but the display
+configuration, and so the system compositor's clients (the nested
+shell, and its own clients through it), keep the old rate: apps keep
+rendering at it, and at a lower panel rate part of their frames is
+drawn for nothing.
+
+Watch the primary output's vsync intervals: when 8 in a row agree with
+each other (within 5 %) but not with the configured period (by more
+than 10 %), mark the configuration dirty through the hotplug path, so
+that it is read again from the composer (whose active config already
+has the new vsync period) and the change is passed on as a display
+configuration change. One missed vsync or the gap while the display is
+off does not make such a streak, nor do the varying intervals of a
+variable refresh rate; and the check runs at most every 2 seconds.
+
+Tested on the OnePlus Ace 5 (SM8650, Ubuntu Touch 24.04-2.x), whose
+panel has 60, 90 and 120 Hz modes.
+---
+ src/platforms/android/server/display.cpp | 55 ++++++++++++++++++++++++
+ src/platforms/android/server/display.h   | 12 ++++++
+ 2 files changed, 67 insertions(+)
+
+diff --git a/src/platforms/android/server/display.cpp b/src/platforms/android/server/display.cpp
+index 14b91c5..9fedfb5 100644
+--- a/src/platforms/android/server/display.cpp
++++ b/src/platforms/android/server/display.cpp
+@@ -36,6 +36,7 @@
+ #include "mir/gl/program_factory.h"
+ #include "mir/fd.h"
+ 
++#include <cmath>
+ #include <memory>
+ #include <boost/throw_exception.hpp>
+ #include <fcntl.h>
+@@ -206,6 +207,17 @@ mga::Display::Display(
+ 
+     display_report->report_successful_egl_make_current_on_construction();
+     display_report->report_successful_display_construction();
++    note_configured_period();
++}
++
++void mga::Display::note_configured_period() const
++{
++    auto const& primary = config.primary();
++    int64_t period = 0;
++    if (primary.current_mode_index < primary.modes.size() &&
++        primary.modes[primary.current_mode_index].vrefresh_hz > 0)
++        period = static_cast<int64_t>(1e9 / primary.modes[primary.current_mode_index].vrefresh_hz);
++    configured_period_ns = period;
+ }
+ 
+ mga::Display::~Display() noexcept
+@@ -230,6 +242,7 @@ void mga::Display::update_configuration(std::lock_guard<std::mutex> const&) cons
+             config.external().power_mode,
+             config.virt());
+         configuration_dirty = false;
++        note_configured_period();
+     }
+ }
+ 
+@@ -263,7 +276,44 @@ void mga::Display::on_hotplug()
+ 
+ void mga::Display::on_vsync(DisplayName name, mg::Frame::Timestamp timestamp)
+ {
++    bool rate_changed = false;
++    {
+     std::lock_guard<decltype(vsync_mutex)> lock{vsync_mutex};
++    if (name == mga::DisplayName::primary)
++    {
++        // The refresh rate changed if 8 vsync intervals in a row agree with each other (within
++        // 5 %) but not with the configured period (by more than 10 %). One missed vsync, or the
++        // gap while the display is off, does not make a streak; nor do the varying intervals of
++        // a variable refresh rate (Q-Sync). Then the configuration is read again from the
++        // composer, at most every 2 s.
++        using namespace std::chrono;
++        auto const now = timestamp.nanoseconds;
++        auto const configured = configured_period_ns.load();
++        if (last_vsync.count() > 0 && now > last_vsync && configured > 0)
++        {
++            auto const interval = now - last_vsync;
++            auto const off = [](nanoseconds a, int64_t b, double tolerance)
++                { return std::abs(static_cast<double>(a.count()) - b) > tolerance * b; };
++            if (!off(interval, configured, 0.10))
++                streak = 0;
++            else if (streak > 0 && !off(interval, streak_period.count(), 0.05))
++                streak++;
++            else
++            {
++                streak = 1;
++                streak_period = interval;
++            }
++            if (streak >= 8 && now - last_rate_check > seconds{2})
++            {
++                last_rate_check = now;
++                streak = 0;
++                rate_changed = true;
++                mir::log_info("vsync every %.2f ms, configured %.2f ms: reading the display configuration again",
++                    interval.count() / 1e6, configured / 1e6);
++            }
++        }
++        last_vsync = now;
++    }
+     /*
+      * XXX It's presently useful but idealistically inefficient that we
+      *     get a callback on every frame, even when the compositor is idle.
+@@ -277,6 +327,11 @@ void mga::Display::on_vsync(DisplayName name, mg::Frame::Timestamp timestamp)
+     auto& f = last_frame[as_output_id(name).as_value()];
+     f.increment_with_timestamp(timestamp);
+     display_report->report_vsync(as_output_id(name).as_value(), f.load());
++    }
++    // Outside the vsync lock: on_hotplug() takes the configuration lock, and only marks the
++    // configuration for an update (the composer is not called from its own callback).
++    if (rate_changed)
++        on_hotplug();
+ }
+ 
+ void mga::Display::on_refresh()
+diff --git a/src/platforms/android/server/display.h b/src/platforms/android/server/display.h
+index 35541fc..3b5c360 100644
+--- a/src/platforms/android/server/display.h
++++ b/src/platforms/android/server/display.h
+@@ -29,6 +29,8 @@
+ #include "display_configuration.h"
+ #include "overlay_optimization.h"
+ 
++#include <atomic>
++#include <chrono>
+ #include <memory>
+ #include <mutex>
+ #include <array>
+@@ -121,6 +123,16 @@ private:
+ 
+     std::mutex mutable vsync_mutex;
+     std::unordered_map<unsigned,AtomicFrame> last_frame;
++
++    // The primary output's refresh period as configured, and a watch on the measured one: when
++    // the composer switches the panel's mode (through the vendor's display config service), the
++    // vsync spacing changes while the configuration still holds the old rate.
++    std::atomic<int64_t> mutable configured_period_ns{0};
++    std::chrono::nanoseconds last_vsync{0};          // under vsync_mutex
++    std::chrono::nanoseconds streak_period{0};       // under vsync_mutex
++    int streak{0};                                   // under vsync_mutex
++    std::chrono::nanoseconds last_rate_check{0};     // under vsync_mutex
++    void note_configured_period() const;
+ };
+ 
+ }
+-- 
+2.53.0
+

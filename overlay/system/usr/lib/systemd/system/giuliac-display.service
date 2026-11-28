@@ -1,0 +1,17 @@
+[Unit]
+Description=The panel's refresh rate, switched live (io.giuliac.Display1)
+# See /usr/libexec/giuliac/display-config.py: the vendor's display config service runs in the
+# Android container; at start it sets the saved refresh rate (docs/stage3-display-performance.md,
+# item 3).
+After=lxc-android-config.service dbus.service
+Wants=lxc-android-config.service
+
+[Service]
+Type=dbus
+BusName=io.giuliac.Display1
+ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/display-config.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

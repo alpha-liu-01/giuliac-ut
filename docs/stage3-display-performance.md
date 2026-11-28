@@ -1,0 +1,941 @@
+# Stage 3: display, performance and UTDeck
+
+Started 2026-11-27, after stage 4's hardware items ([stage4-hardware.md](stage4-hardware.md)).
+Nothing in this document has been run on the phone yet, apart from the read-only checks in "Where
+it stands". As in every stage, each write waits for the maintainer's OK at that moment (roadmap D7).
+
+Scope (the maintainer, 2026-11-27): this stage does **everything in
+[stage6-new-phone.md](stage6-new-phone.md)**. That file was copied from UTDeck's repository, and its
+"stage 6" is UTDeck's numbering, not this port's: all of it is done here, together with the
+roadmap's own stage 3 (the display) and the performance work moved here from stage 4 (thermal
+profiles). The roadmap's stage 6 is merged into this one. Where code lives in UTDeck's or
+dolphin-ut's repository rather than this one, the item says so; the work is still this stage's.
+
+Goal: the display as on Android (120 Hz pacing, the 60/90/120 Hz switch, the camera cutout); the
+GPU, CPU and thermal behaviour under load; UTDeck running here (Turnip on the Adreno 750, Wine and
+DXVK, a Direct3D 11 game measured), dolphin-ut running here; the display following games (the
+refresh rate by frame cap, then Q-Sync); X11 drawn with the GPU; and two new ideas evaluated
+(NTSync, an NPU upscaler).
+
+Rules (roadmap D7, UTDeck's `CLAUDE.md`): live tests first, fixes into the repository after;
+hardware values stay at the vendor's (GPU and CPU frequency tables, thermal limits, panel timings
+and voltages, the device tree). Stage 4's item 13 is the one recorded exception
+(`vblankoffdelay`), made on a measurement.
+
+Done when:
+1. the panel switches 60/90/120 Hz from System Settings, Lomiri scrolls at the panel's rate, and
+   the cutout is set;
+2. the vendor's thermal profiles can be chosen;
+3. Turnip runs on the Adreno 750 over KGSL and presents to Lomiri; UTDeck's runtime and app are
+   installed and a Direct3D 11 game is measured with the overlay against the Nothing Phone (1)'s
+   numbers; dolphin-ut runs;
+4. the refresh rate follows a game's frame cap (level 1), and Q-Sync works in a game or has a
+   recorded reason (level 2);
+5. X11 is drawn with the GPU (Xwayland with libhybris glamor), and OpenGL inside X11 programs has
+   a result or a recorded reason;
+6. NTSync and the NPU upscaler each have a recorded decision, with numbers where they were tried.
+
+## Terms used here
+
+The terms of [stage6-new-phone.md](stage6-new-phone.md) (Halium, HAL, GKI, KMI, KGSL, Turnip, zink,
+composer, VRR, Q-Sync, Xwayland, glamor, GBM, DRI3) apply. A few more:
+- *vsync* = the panel's once-per-refresh signal; *vblank* = the kernel's name for it. *Present
+  fence* = a marker the composer signals when a frame is on the panel.
+- *governor* = the kernel code that picks a clock frequency from the load (`walt` for the CPUs here,
+  `msm-adreno-tz` for the GPU).
+- *thermal-engine* = Qualcomm's daemon that lowers clocks as parts heat up, by rules from the
+  vendor's configuration; a *thermal profile* is a set of those rules (Android picks one per mode,
+  for example a game mode).
+- *perf HAL* = Qualcomm's (and OnePlus's) service that raises clock floors for a moment when
+  Android says something happens (a touch, an app start).
+- *UBWC* = Qualcomm's compressed buffer layout; a reader that expects plain (linear) pixels sees
+  garbage in it.
+- *android_wlegl* = libhybris' Wayland protocol for sharing Android graphics buffers between a
+  client and Lomiri; UTDeck's Turnip patch presents through it.
+- *LFC* = low frame rate compensation: below the panel's VRR minimum, each frame is shown twice.
+- *NTSync* = a kernel driver (`/dev/ntsync`, Linux 6.14) that implements Windows' synchronization
+  objects (events, mutexes, semaphores) in the kernel, so Wine does not ask its server for each
+  wait. *fsync* is the older way, built on the `futex_waitv` system call (Linux 5.16).
+- *wineserver round trip* = a request from a game to Wine's server process and its reply.
+- *NPU* = the neural processing unit; on Snapdragon it is the Hexagon processor's tensor part
+  (HTP, version 75 on the 8 Gen 3), reached through FastRPC (calls from Linux into the DSP).
+  *QNN* = Qualcomm's AI Engine Direct runtime, which runs neural networks on it.
+- *FSR 4* = AMD's upscaler with a neural network: the game renders at a lower resolution, the
+  network rebuilds the full one. *OptiScaler* = a tool that swaps a game's upscaler (DLSS, FSR 2/3,
+  XeSS) for another.
+
+## Where it stands (2026-11-27)
+
+Read-only, on the running port:
+
+| Area | State |
+| --- | --- |
+| Lomiri | on the panel with touch, GPU acceleration, rotation, brightness, screen off and on (stage 2) |
+| Network shell | ssh over Wi-Fi from the first boot (stage 2); Wi-Fi stays up with the screen off (stage 4, item 11) |
+| Refresh rate | 120 Hz (`1264x2780x120cmd`, a command mode panel); 60 and 90 offered by the panel; no switch |
+| Camera cutout | not set: [OP5D2BL1.yaml](../overlay/system/etc/deviceinfo/devices/OP5D2BL1.yaml) says "set in stage 3" |
+| Display cost | `crtc_event` fixed (stage 4, item 13: 0.8 % of a core); Mir keeps HWC vsync on whenever the display is on |
+| Mir's Android platform | the same build as stone's (`mir1-platform-graphics-android2-16` `1.8.0~20260320103600.20~72f96d2+ubports24.04.2`), so stone's 120 Hz findings may apply as they are |
+| Q-Sync | the panel's minimum is 30 Hz, `qcom,qsync-enable` set ([stage0-probe.md](stage0-probe.md), item 7); the vendor's display config service has `setQsyncMode` |
+| CPU | 8 cores in four clusters: `policy0` (cpu 0-1, 2.27 GHz), `policy2` (cpu 2-4, 3.15 GHz), `policy5` (cpu 5-6, 2.96 GHz), `policy7` (cpu 7, 3.30 GHz); governor `walt` |
+| GPU | Adreno 750 v2, 231 to 903 MHz in 12 steps, governor `msm-adreno-tz` |
+| Thermal | `thermal-engine-v2` and the thermal HAL run; 104 thermal zones |
+| Perf services | `vendor.qti.hardware.perf2-hal-service`, `vendor.oplus.hardware.performance-service`, the power HAL and `qspmhal` run; nothing on the Ubuntu side calls them |
+| Memory | 11.5 GB; zram swap 6 GiB; cgroup v2 with `cpuset cpu io memory` |
+| Kernel | `6.1.175-halium`, `CONFIG_PREEMPT=y`, `HZ=250`; `futex_waitv` present (fsync possible); no NTSync (6.1 predates it) |
+| Device access for phablet | `/dev/kgsl-3d0` 0666; `/dev/dma_heap/system` 0444 (allocation works read-only, as on Android); `/dev/uinput` root:plugdev 0660, phablet is in plugdev |
+| Measuring | `/sys/class/drm/sde-crtc-0/` has `measured_fps` and `vsync_event`, as stone's |
+| NPU | the vendor's FastRPC driver (`/dev/adsprpc-smd`, system:system 0664, and `-secure`), `cdsprpcd` running, `fastrpc_shell_unsigned_3` in `/vendor/dsp/cdsp`; no QNN libraries in the vendor partition |
+| Firmware | the crDroid 12.12 build and the ColorOS firmware recorded in stage 0; the phone's updates stay off (roadmap, risk 3) |
+
+## Part A: the display
+
+### 1. Measuring tools and a baseline
+
+Goal: every later item measured the same way, before and after.
+
+Planned steps:
+1. Port stone's tools: `tools/phone-debug/fps-panel.py` (the panel's vsync period and committed
+   frames from `sde-crtc-0`, GPU busy and clock from kgsl, CPU clocks, once a second) and
+   `fps-probe.qml` (a full-screen animating test app). Paths checked above.
+2. Add the battery current (`current_now`, mA on this driver) and the power, as in stage 4's
+   `vblank-power.py`, so each change also gets a power number.
+3. Baseline: scrolling the app drawer and System Settings, the test app, a still screen; frames on
+   the panel, GPU clock, CPU load, current.
+
+Implementation notes (2026-11-27):
+- `tools/phone-debug/fps-panel.py`: stone's, with the battery's current and power on every line and
+  their means in the summary (marked "not valid" on a charger), and the `VSYNC=` line read on its
+  own (this driver's `vsync_event` has a second line, `AVR_STATUS=`); the CPU clusters listed
+  `policy0`, `policy2`, `policy5`, `policy7` (the folder also holds a `boost` file).
+- `fps-probe.qml`: stone's test app, unchanged. `fps-test.sh`: stone's phases and its root clock
+  comparison, with a GPU floor of 578 MHz (a step of this GPU's table) in place of stone's 490.
+- `fps-baseline.sh`: the baseline's phases with the phone's vibrator as the cue
+  (`com.lomiri.hfd.Vibrator.vibrate`, system bus), so no terminal is needed while scrolling: idle
+  10 s, the test app 12 s, the app drawer 20 s, System Settings 20 s.
+- Checked on the phone: the sysfs files exist (`gpu_busy_percentage`, `gpuclk`,
+  `devfreq/mod_percent` = 100, `card0-DSI-1/modes`), Lomiri is `lomiri-full-greeter.service` (as
+  stone's), the vibrator answers; `fps-panel.py` runs (screen off: no vsyncs, as expected).
+
+Baseline (2026-11-27, `fps-baseline.sh`; the maintainer: unplugged, automatic brightness off, the
+phone untouched except when scrolling; 120 Hz, `vblankoffdelay=0`, stock governors):
+
+| Phase | Frames on the panel per second | GPU | CPU clusters (MHz) | Power |
+| --- | --- | --- | --- | --- |
+| Idle, home screen (10 s) | 0 (nothing to commit) | idle, 231 MHz | idle | 88 mA, 396 mW |
+| Test app (12 s) | 112 to 118 | 231 MHz, 53 to 59 % busy | low | 152 mA, 677 mW |
+| App drawer, scrolling (20 s) | **116 to 120**, mean 119.0 | 231 MHz, 55 to 59 % | `cpu0` 0.8 to 1.7 GHz, the others at their floor | 342 mA, 1,523 mW |
+| System Settings, scrolling (20 s) | **40 to 47** (one second 94), mean 47.0 | 231 MHz (twice 310), 35 to 54 % | `cpu0` 0.6 to 1.25 GHz, the others at their floor | 285 mA, 1,271 mW |
+
+The panel's vsync was 8.32 ms (120.2 Hz) in every phase. The test app's own counter said 60 frames
+a second with at most 10 ms between frames, which cannot both be true: the same undercount stone
+found (its QML `frameSwapped` counter); the panel's 112 to 118 are its real rate.
+
+What it says:
+- Lomiri itself reaches the panel's rate: the app drawer at 116 to 120. Stone's 60 fps limit (the
+  system compositor's present-fence wait) does not show here, so item 2's fix may not be needed;
+  item 2's first step is done.
+- Apps are where it falls short: System Settings at 40 to 47 while the GPU sits at its lowest clock
+  half busy and the big CPU clusters stay at their floor. So the limit is on the CPU side of the
+  app (its main or render thread on a slow core, or the governor not ramping), not the panel or
+  Mir. Items 6 (governor) and 8 (boost) take it up, with a sample of the app's threads while it
+  scrolls.
+- Power with the screen on: 0.4 W still, 1.3 to 1.5 W scrolling.
+
+### 2. 120 Hz pacing in Mir
+
+Goal: Lomiri at the panel's rate while scrolling (stone reached 95 to 103 fps of 120).
+
+What is known: on stone, `RealHwc2Wrapper::set()` in Mir's Android platform waited for the previous
+frame's present fence, which cost a whole vsync per frame with Qualcomm's composer, so the system
+compositor never passed 60 fps (stone's `roadmap-hardware-2.md`, item 11). The same Mir build runs
+here.
+
+Planned steps:
+1. Measure with item 1's tools: if the app drawer stops near 60 fps on a 120 Hz panel, it is the
+   same wait.
+2. Then the fix from stone's source patch
+   (`stone-ut/tools/upstream/mir-android2-platform-0001-server-dont-block-on-the-previous-frames-present-fence.patch`):
+   a rebuilt `graphics-android2.so.16` in the overlay, as `tools/upower/` rebuilds `upowerd`, rather
+   than stone's byte patch at boot. The same rebuild carries item 18's commit change later.
+3. The GPU governor next (item 6), since stone needed both.
+
+### 3. The 60/90/120 Hz switch
+
+Goal: System Settings > Brightness offers 60, 90 and 120 Hz, as stone's offers 60 and 120.
+
+What is known: stone switches through the composer's `vendor.display.config@2.0::IDisplayConfig`
+(hwbinder) with its `display-mode.py`; this vendor's display config service is AIDL
+(`vendor.qti.hardware.display.config.IDisplayConfig`, clients V2 to V11 in `/vendor/lib64`). Mir
+reads the rate only when it starts, so a switch restarts the display stack, as on stone.
+
+Planned steps:
+1. Read which interface this composer offers, then port stone's `display-mode.py`,
+   `stone-refresh-rate` and the System Settings section to it.
+2. Check each mode for flicker or a wrong panel rate after a cold boot (stone's 60 Hz flicker came
+   from its video mode panel's refresh command; this panel is command mode, so a different check:
+   the panel's `measured_fps` and the TE rate per mode).
+3. Keep the switch callable without System Settings: item 17 drives it from a game's frame cap.
+
+Scope (the maintainer, 2026-11-27): not stone's way (a saved choice applied by restarting the
+display stack). The targets are (1) the refresh rate slider in System Settings (to be written; the
+vendor's back end exists) switching the panel **live**, and (2) Q-Sync (item 18), which needs the
+same live path.
+
+### What each layer can do (2026-11-27)
+
+| Layer | What it offers |
+| --- | --- |
+| Mir's Android platform (`mir1-platform-graphics-android2-16`, the same build as stone's) | one mode only: `RealHwc2Wrapper::display_configs()` returns the active config (the listing code is commented out), `set_active_config()` does nothing; the mode's rate is read once, at start |
+| Halium's `libhwc2_compat_layer.so` (in the GSI, `/system/lib64`) | `hwc2_compat_display_get_active_config` (the **current** config with its vsync period), no call to list or set configs |
+| The vendor's `vendor.qti.hardware.display.config.IDisplayConfig/default` (AIDL, V11; no HIDL `vendor.display.config@2.0` on this vendor) | `setActiveConfig`, `getActiveConfig`, `getConfigCount`, `getDisplayAttributes`, `getSupportedDisplayRefreshRates`, `setQsyncMode`, `controlQsyncCallback`, and 50 more |
+| qtmir's `mirserver` plugin (Lomiri, Qt 5.15) | reads each mode's refresh rate from Mir and passes a change on to Qt (`handleScreenRefreshRateChange`) |
+| qtubuntu's `ubuntumirclient` plugin (apps, Qt 5) | the same, from `mir_output_mode_get_refresh_rate`, with change handling |
+
+The transaction numbers of `IDisplayConfig` V11 were read from the vendor's own client library
+(`vendor.qti.hardware.display.config-V11-ndk.so`: each `BpDisplayConfig` method passes its number
+to `AIBinder_transact`; the argument order from its `AParcel_writeInt32` calls): 4
+`getConfigCount(DisplayType)`, 5 `getActiveConfig(DisplayType)`, 6 `setActiveConfig(DisplayType,
+int)`, 7 `getDisplayAttributes(int config, DisplayType)`, 39 `setQsyncMode`, 42
+`controlQsyncCallback`, 45 `getSupportedDisplayRefreshRates`, 48 `isSupportedConfigSwitch`. The
+panel is `DisplayType` 1 (PRIMARY). Read with the container's `/system/bin/service call`:
+
+| Config | Vsync period | Rate | Size |
+| --- | --- | --- | --- |
+| 0 (active at boot) | 8,333,333 ns | 120 Hz | 1264x2780 |
+| 1 | 16,666,666 ns | 60 Hz | 1264x2780 |
+| 2 | 11,111,111 ns | 90 Hz | 1264x2780 |
+| 3 | 8,333,333 ns | 120 Hz | 1264x2780 (the kernel's mode list has 120 twice too) |
+
+`getSupportedDisplayRefreshRates`: 120, 60, 90.
+
+### Live switch under the running Lomiri (2026-11-27)
+
+`tools/phone-debug/refresh-switch-test.sh` (root): `setActiveConfig` through the vendor service, 12 s
+per phase, the maintainer scrolling the app drawer throughout, `fps-panel.py` sampling:
+
+| Phase | Config | Panel vsync | Committed per second | The maintainer |
+| --- | --- | --- | --- | --- |
+| 1 | 0 (120) | 8.32 ms | 116.5 to 119.9 | smooth, as before |
+| 2 | 1 (60) | 16.64 ms | 59.1 to 60.0 | much less smooth |
+| 3 | 2 (90) | 11.10 ms | 89.2 to 90.0 | between the two |
+| 4 | 0 (120) | 8.32 ms | 119.1 to 120.0 | smooth |
+
+Every call answered OK, the switch took effect at once, no flicker, and Lomiri committed a frame on
+every refresh at each rate. So the panel side of a live switch works with the vendor's service as it
+is. What does not follow is Mir and what sits on it:
+
+- **Apps' animations run at twice the real speed, at any rate (an existing bug, not caused by the
+  switch).** A test app (`anim-speed.qml`: 360 degrees in 2,000 ms, so 180 degrees a second)
+  measured **360 degrees a second** at 120 Hz and at 60 Hz. Qt's log: "Animation Driver: using
+  vsync: 16.67 ms", and about 120 frames rendered a second: Qt 5's threaded render loop steps
+  animations by a fixed 16.67 ms per frame because the app's screen reports no refresh rate (stone's
+  probe printed `Screen.refreshRate=0.00` too), and frames every 8.33 ms sit exactly on its "too
+  fast" limit (half the step), so it never falls back to its timer. With `QSG_RENDER_LOOP=basic`
+  (timer-driven) the same app measured 180.0 degrees a second at both rates, but rendered only about
+  62 frames a second, so that is not a fix.
+- **At 60 Hz, apps still render about 120 frames a second**: Lomiri still paces its clients at the
+  120 Hz it read at start, so half the frames are drawn and dropped.
+- Lomiri's own animations: stone measured Lomiri's driver at 8.33 ms (it gets 120 from Mir through
+  qtmir); after a live switch it keeps that step until Mir publishes a new rate. Not measured here yet.
+
+### Design (agreed with the maintainer, 2026-11-27)
+
+1. **Back end**: a small system service around the vendor's `IDisplayConfig` (set and read the
+   mode, list the rates; later Q-Sync), the one place that System Settings, item 17 and item 18 call.
+2. **Mir**: a patch to Mir's Android platform (rebuilt as stone rebuilt it): when the composer's
+   active config changes, read it again through the compat layer's `get_active_config` and publish a
+   display configuration change; qtmir already turns that into Lomiri's new refresh rate.
+3. **Apps**: find where the refresh rate is lost between Lomiri and its clients, and fix it there.
+4. **UI**: the refresh rate slider in System Settings (60, 90, 120), calling the service.
+
+Started with step 3 (read-only, and it fixes a bug users see today).
+
+### Step 3: where apps lose the refresh rate (2026-11-27)
+
+- Not in the servers: `mirout` against the system compositor (`/run/mir_socket`) and against Lomiri
+  (`/run/user/32011/mir_socket`, the server apps connect to) both print `1264x2780 120.00*+` for the
+  panel. So an app is told 120.
+- In qtubuntu's `ubuntumirclient` plugin (the apps' Qt platform plugin; UBports `qtubuntu`, the
+  installed `qtubuntu-android` 0.66 is commit `b4f0209`, and `src/ubuntumirclient/qmirclientscreen.*`
+  is unchanged from it to `main` `977a4c0`), two bugs:
+  1. `QMirClientScreen` stores the rate (`mRefreshRate = mir_output_mode_get_refresh_rate(mode)` in
+     `updateMirOutput()`) but **does not override `refreshRate()`**, so Qt asks the base class,
+     `QPlatformScreen::refreshRate()`, which returns 60. Every Qt 5 app believes its screen is 60 Hz,
+     whatever Mir says: on a 120 Hz panel its animations run at twice the real speed.
+  2. In `updateMirOutput()`, the "old" values (`oldRefreshRate`, `oldScale`, `oldFormFactor`,
+     `oldGeometry`) are taken **after** the new ones are written, so they always equal the new ones
+     and no change is ever passed on to Qt (`handleScreenRefreshRateChange`, the geometry and scale
+     signals). A later live rate change would not reach the app even with bug 1 fixed.
+- Lomiri's side (qtmir's `mirserver` plugin) has neither bug: it overrides `refreshRate()` and
+  compares before it writes.
+
+Fix (planned): a qtubuntu patch (both bugs), built for the Qt 5 plugin (and the Qt 6 one, same
+source), tested first on one app through `QT_PLUGIN_PATH` without touching the installed plugin.
+Expected: Qt's "Animation Driver: using vsync: 8.33 ms" and 180 degrees a second in
+`anim-speed.qml` at 120 Hz. After a live switch, Qt 5's animation driver keeps the step it read at
+start, but falls back to its timer when frames come at more than 1.5 times that step (at 60 Hz,
+16.7 ms against 8.33): to be measured, with step 2 (Mir) in place.
+
+Implementation (2026-11-27): `tools/qtubuntu/` builds the Qt 5 plugin as `tools/qtubuntu-camera/`
+builds the camera plugin: qtubuntu at `b4f0209` plus
+`qtubuntu-0001-QMirClientScreen-report-the-output-s-refresh-rate-to-Qt.patch` (`refreshRate()`
+overridden, the rate starting at Qt's 60 until Mir's arrives; the old values taken before the
+update; the change signals skipped when called from the constructor, before Qt has a `QScreen`),
+cross-built in Docker with qmake and `PLATFORM_API_TOUCH`, as `debian/rules`, against Qt's GLES
+variant as on the phone (`libqt5gui5-gles` 5.15.13). The content hub and URL dispatcher libraries
+pull Lomiri's application stack, which cannot be installed in a cross image, so the image unpacks
+those four packages without their dependencies. Output:
+`overlay/system/usr/lib/aarch64-linux-gnu/qt5/plugins/platforms/libqpa-ubuntumirclient.so`, sha256
+`a4c48278...`, the same from two builds; it links the same libraries as the packaged plugin.
+
+Live (2026-11-27, `anim-speed2.qml`, the panel at 120 Hz, the patched plugin for that one app through
+`QT_PLUGIN_PATH`, `QT_DEBUG_PLUGINS` showing which file loaded):
+
+| Plugin | Qt's animation step | Rotation (180 degrees a second expected) |
+| --- | --- | --- |
+| packaged | "using vsync: 16.67 ms" | 359.3 to 360.7 degrees a second |
+| patched | "using vsync: **8.33 ms**" | **179.6 to 180.4** degrees a second |
+
+The Qt 6 plugin (`qtubuntu-qt6`) has the same source; which apps use it is checked before it is
+built too.
+
+Image: `ubuntu.img` `9e240d6c...`, `userdata-ut.img` `d9516f58...` (the patched plugin checked inside
+it, `a4c48278...`). To check after its reboot: apps' animations at their real speed (half what they
+were), `anim-speed2.qml` at 180 degrees a second without `QT_PLUGIN_PATH`.
+
+After its reboot (2026-11-27): the installed plugin is the patched one (`a4c48278...`); `anim-speed2.qml`
+with no overrides: Qt's step 8.33 ms, **179.8 to 180.2 degrees a second**. The app's own QML
+`frameSwapped` counter now counts **120** frames a second instead of 60: the undercount found in item 1
+(and on stone) was this bug too. The rest as before (`vblankoffdelay` 0, QMS, Wake-on-WLAN).
+
+### Step 2: Mir follows a live switch (2026-11-27)
+
+What is missing: Mir reads the panel's mode once. The compat layer has no call to list or set
+configs, and passes on only three composer callbacks (vsync, hotplug, refresh), not the composer's
+"vsync period changed" event. But the vsync timestamps already arrive in Mir, and the compat
+layer's `get_active_config` gives the current config with its vsync period.
+
+Patch (`tools/mir-android2-platform/mir-android2-platform-0001-android-read-the-display-configuration-again-when-the-refresh-rate-changes.patch`,
+on `72f96d2`, the installed build: the packaged `graphics-android2.so.16` is stone's stock
+`146cf674...`): `mga::Display::on_vsync` watches the primary output's vsync intervals; when 8 in a row
+agree with each other (within 5 %) but not with the configured period (by more than 10 %), it marks
+the configuration dirty through the existing hotplug path (`on_hotplug()`, outside the vsync lock),
+so Mir reads the active config again from the composer and passes the change on as a display
+configuration change; at most every 2 s. One missed vsync or the gap while the display is off does
+not make such a streak, nor do a variable refresh rate's varying intervals (item 18). It logs "vsync
+every X ms, configured Y ms: reading the display configuration again". The configured period is kept
+in an atomic, set at start and at every configuration read.
+
+Build: `tools/mir-android2-platform/build.sh` (stone's cross-build, with stone's Dockerfile), output
+`overlay/system/usr/lib/aarch64-linux-gnu/mir1/server-platform/graphics-android2.so.16`, sha256
+`a9545ed2...` with patch 0001 alone, the same from two builds (with 0002 below: `60769f0e...`); 528 KB against the package's 463 KB (Debian builds with
+link-time optimization; the exported entry points are the same).
+
+Live (2026-11-27; the module bind-mounted over the packaged one and lightdm restarted, the maintainer
+agreeing):
+- First try: the compositor did not start ("Failed to load module ... failed to map segment from
+  shared object"): `/run` is `noexec`, and a file bind-mounted from it keeps that. The packaged module
+  was put back and lightdm started again; the second try used a tmpfs of its own, without `noexec`.
+- The switch, unlocked, with the patched qtubuntu (step 3) installed:
+
+| State | System compositor (`mirout`, `/run/mir_socket`) | Lomiri (`/run/user/32011/mir_socket`) | A new app: Qt's step, frames per second, degrees per second |
+| --- | --- | --- | --- |
+| 120 Hz | 120.00 | 120.00 | 8.33 ms, 120, 180 |
+| `setActiveConfig` 60 | **60.00** (log: "vsync every 16.65 ms, configured 8.33 ms", 0.2 s after the call) | **60.00** | **16.67 ms, 60, 180** |
+| `setActiveConfig` 120 | 120.00 ("vsync every 8.32 ms, configured 16.67 ms") | 120.00 | 8.33 ms, 120, 180 |
+
+- An app already running when the rate changes (`anim-speed3.qml`, started at 120, switched to 60 after
+  5 s): 120 frames and 180 degrees a second, then Qt's "animation driver switched to timer mode",
+  one second at 171.4 degrees, then **60 frames and 180.0 degrees a second**. So a running app follows
+  too, through Qt 5's own fallback.
+- In the first run Lomiri still showed 120 after the switch: Lomiri had been started before the
+  compositor restart; it restarted when the maintainer unlocked, and from then on it followed.
+
+So with steps 2 and 3, a live switch reaches the whole stack: the panel, the system compositor,
+Lomiri and apps; apps render only the frames the panel shows, and animations keep real time.
+
+### Step 1: the service (2026-11-27)
+
+What the service has to deal with, found on the way:
+- **A switch waits for a frame.** `setActiveConfig` takes effect at the composer's next commit. On a
+  still screen nothing is composed, so the panel kept its old mode: 8 s on the idle home screen
+  without a change (`vsync-watch.py`, the vsync period every 250 ms), and the two switches of an
+  earlier idle test landed at 19:17:00 and 19:18:00, when the indicator clock was redrawn. In the
+  first live test the maintainer was scrolling, so the switch was immediate.
+- `refreshScreen` (transaction 11) makes the composer ask its client for a frame (`onRefresh`; the
+  compat layer passes it on), which Mir ignored (`on_refresh()`: "Could be used later"). Mir composes
+  only when the scene changes or the compositor starts, and its Android platform answers every
+  configuration apply "in place" (`apply_if_configuration_preserves_display_buffers` true unless an
+  external display comes or goes), so its hotplug path forces no frame (Mir 1.8.2's
+  `MediatingDisplayChanger::apply_config` stops and starts the compositor only for an apply that is
+  not in place).
+- **Patch 0002** (`tools/mir-android2-platform/mir-android2-platform-0002-android-answer-the-composer-s-refresh-request-with-a-redraw.patch`):
+  `on_refresh()` marks a redraw as requested and goes through the hotplug path (at most every
+  250 ms, not from the composer's own callback); that one apply then answers "not in place", so the
+  compositor is stopped and started, and composes a frame. Module with 0001 and 0002: `60769f0e...`.
+- Live (2026-11-27; lightdm restarted with the module, the maintainer agreeing; the first attempt to
+  swap the bind mount failed, "target is busy", before anything was restarted; stopping lightdm
+  first, then a lazy unmount, worked): on the still home screen, **0 redraw requests from the
+  composer in 60 s** (one at the compositor's start), and with `setActiveConfig` plus
+  `refreshScreen` the panel switched **within 250 ms** both ways (120 to 60, 60 to 120), the system
+  compositor and Lomiri following.
+- Screen off and on: not tested yet (repowerd's `setScreenPowerMode` answered `false` from adb).
+
+The service, `overlay/system/usr/libexec/giuliac/display-config.py` (`giuliac-display.service`, root,
+after `lxc-android-config.service`): the vendor's `IDisplayConfig` through libgbinder from the Ubuntu
+side (as `keymint-shared-secret.py` talks to KeyMint), no container hop. At start it waits for the
+service, reads each config's vsync period and maps the rates to configs (60 Hz config 1, 90 Hz
+config 2, 120 Hz config 0; the second 120 Hz config is left out), and sets the saved rate. On the
+system bus as `io.giuliac.Display1` (`/io/giuliac/Display1`; the name is the port's own, to rename
+if it goes upstream): properties `RefreshRates` (`au`) and `RefreshRate` (`u`, read from the
+composer's active config), method `SetRefreshRate(u)` (only the panel's rates; `setActiveConfig`,
+`refreshScreen`, a check of the active config, `PropertiesChanged`), the choice kept in
+`/var/lib/misc/giuliac-refresh-rate` (on Ubuntu Touch's persistent writable list). D-Bus policy
+`overlay/system/usr/share/dbus-1/system.d/io.giuliac.Display1.conf`: root owns the name, any local
+user may call it.
+
+Live (2026-11-27; the policy through a tmpfs copy of `/usr/share/dbus-1/system.d` and a D-Bus
+`ReloadConfig`, the service as a transient unit), as phablet with `busctl`, the screen still:
+
+| Call | `RefreshRate` | Panel | System compositor | Lomiri | Saved |
+| --- | --- | --- | --- | --- | --- |
+| (start) | 120 | | | | |
+| `SetRefreshRate 60` | 60 | 60.1 Hz | 60.00 | 60.00 | 60 |
+| `SetRefreshRate 90` | 90 | 90.1 Hz | 90.00 | 90.00 | 90 |
+| `SetRefreshRate 120` | 120 | 120.2 Hz | 120.00 | 120.00 | 120 |
+| `SetRefreshRate 75` | refused: "75 Hz is not one of the panel's rates [60, 90, 120]" | | | | |
+
+To check after the image: the saved rate set at boot; screen off and on; a click app's access (UTDeck is
+confined by AppArmor, with D-Bus mediation since stage 4's item 10) when item 17 comes.
+
+Image: `ubuntu.img` `010d75cc...`, `userdata-ut.img` `6e78f90d...` (checked inside it: the Mir module
+`60769f0e...`, the qtubuntu plugin `a4c48278...`, `display-config.py` 755, the D-Bus policy, the unit and
+its `multi-user.target.wants` link).
+
+After its reboot (2026-11-27): `giuliac-display.service` active at 5.5 s, "panel rates: 60 Hz
+(config 1), 90 Hz (config 2), 120 Hz (config 0)", the saved 120 set at 6.6 s; `RefreshRates` 60 90
+120; both rebuilt modules installed (Mir `60769f0e...`, qtubuntu `a4c48278...`); the rest as before
+(`vblankoffdelay` 0, QMS, Wake-on-WLAN; only `console-setup` failed, as at every boot).
+- **The saved rate at start**: 60 set through the service (saved), the service stopped, the panel set to
+  120 directly, the service started: "refresh rate 60 Hz (was 120 Hz)", the panel, the system
+  compositor and Lomiri at 60. (One sample right before, with the service stopped, still read 60 after
+  the direct switch to 120; a repeat switched within 500 ms, with Mir's redraw logged: not explained,
+  most likely the 2 s median taken across the switch.)
+- **Screen off and on** (the maintainer, the power button, at 60 Hz): still 60 afterwards (panel
+  16.65 ms, the service, the system compositor and Lomiri); the composer asked for one redraw at
+  screen on, which Mir answered.
+- Set back to 120 (saved).
+
+Steps 1 to 3 of the design done; step 4 (the slider in System Settings) next.
+
+### Step 4: the slider in System Settings (2026-11-27)
+
+stone's section (`stone-ut/.../usr/share/stone/settings/RefreshRate.qml`) offered two choices and
+then "the new rate takes effect when the display restarts". Here the switch is live, so the
+section is a slider that switches when it is let go:
+- `overlay/system/usr/share/giuliac/settings/RefreshRate.qml`: "Refresh rate:", a Lomiri `Slider`
+  from the lowest to the highest of the service's `RefreshRates` (60 to 120 here), the value to the
+  right ("120 Hz", the rate it would snap to while it is dragged), and a caption ("Higher rates
+  make scrolling and animations smoother, and use more battery."). On release it snaps to the
+  nearest rate and calls `SetRefreshRate`; it reads the state again from the answer. Hidden when the
+  service does not answer or offers only one rate.
+- `overlay/system/usr/share/giuliac/settings/refresh_rate.py` (pyotherside, as stone's section):
+  `state()` and `set_rate(hz)` over the system bus (`python3-dbus`).
+- `patches/lomiri-system-settings/0001-Brightness-refresh-rate-slider.patch`: a `Loader` for the section
+  after the brightness controls (after "Adjust automatically"), applied by `tools/build-rootfs.sh` to
+  the root filesystem's own `qml-plugins/brightness/PageComponent.qml` (the same as the phone's), no
+  fuzz.
+
+Live (2026-11-27; test copies in a tmpfs, the page bind-mounted): the maintainer: "The slider works,
+snaps cleanly and switches instantly." The service's log: 60, 90, 120 in turn; ends at 120 (saved).
+
+Image: `ubuntu.img` `a3ba62ff...`, `userdata-ut.img` `72d96390...` (checked inside it: the patched
+Brightness page with the `Loader`, `RefreshRate.qml` and `refresh_rate.py`, the APN database beside them in
+`/usr/share/giuliac/`). To check after its reboot: the section from the installed files, and item 3 done.
+
+### 4. The camera cutout
+
+Goal: indicators skip the front camera and the rounded corners (stone release item 16).
+
+Planned steps: take `config_mainBuiltInDisplayCutout` from the vendor's framework overlay, turn it
+into `DisplayCutoutsCollapsed` and `DisplayCutoutsExpanded` rectangles in physical pixels in
+`OP5D2BL1.yaml`, test with `device-info get` and a restart of Lomiri, as stone did.
+
+### 5. Mir and idle vsync (open from stage 4, item 13)
+
+Mir keeps HWC vsync on whenever the display is on; Android's SurfaceFlinger turns it off when
+nothing draws. With `vblankoffdelay=0` the cost is now one interrupt per frame (0.8 % of a core), so
+this is low priority; it would matter for idle battery with the screen on. A Mir change, made with
+item 2's rebuild if at all.
+
+## Part B: performance
+
+### 6. GPU governor
+
+Goal: the GPU clocks up when Lomiri or a game needs it and back down when idle, within the
+vendor's frequency table.
+
+What is known: on stone, `msm-adreno-tz` saw about 60 % busy for serialized frames and stayed low;
+`mod_percent=200` let it ramp. The Adreno 750's table goes to 903 MHz.
+
+Planned steps: measure under item 2's scrolling and item 14's game; change only the governor's
+own tunables, never the frequency table.
+
+### 7. Thermal profiles
+
+Goal: the vendor's thermal profiles readable and selectable from the Ubuntu side, as UTDeck uses
+the Nothing Phone (1)'s `high.perf` (+16 % in Stray at the same temperature). Moved here from stage
+4, item 10.
+
+Planned steps:
+1. Read-only: `thermal-engine-v2`'s configuration and profiles, how Android selects one (a
+   property, the thermal HAL, OnePlus's performance service), and which zones cover the CPU
+   clusters, the GPU, the NSP (the NPU) and the skin.
+2. A small selector (a script or `giuliac-thermal`), with only the vendor's own profiles.
+3. UTDeck's sampler and boost read this phone's cluster names and sensors (item 12).
+
+### 8. Boost on touch and app start
+
+Goal: the short clock floors Android gets from the perf HAL on a touch or an app start, for
+Lomiri's first frames.
+
+Planned steps: read how the perf HAL is called (`vendor.qti.hardware.perf2`, its hint IDs), then a
+small client on the Ubuntu side, the same way stage 4 talks to other vendor services; measure
+item 1's numbers with and without it.
+
+## Part C: UTDeck and dolphin-ut on this phone
+
+From [stage6-new-phone.md](stage6-new-phone.md), sections 2, 3, 6 and 7, in that file's order of
+work. UTDeck's code lives in its own repository; this port carries what the phone needs (kernel,
+udev rules, overlay files, vendor services).
+
+### 9. UTDeck's stage 0 probe
+
+Goal: UTDeck's read-only probe on this port (kernel features, KGSL, device access, memory), the
+same checks it ran on stone and the Nothing Phone (1).
+
+Planned steps: run it; record what differs from the other two phones; anything missing becomes an
+item here (most of section 6's list is already known, see "Where it stands").
+
+Implementation notes (2026-11-27): UTDeck's stage 0 was a set of checks, not one script. Its
+section 1 checks are now `tools/phone-debug/utdeck-stage0.py` (read-only, as phablet: the kernel
+configuration, system calls called directly through ctypes, sysctls, device nodes, CPUs, memory);
+its section 2 is UTDeck's own `wlegl-probe.py`, run from a scratch copy that also asks for this
+panel's sizes (1264x2780 and 2780x1264). Its sections 4 and 5 (Turnip, DXVK's features,
+Geekbench) belong to items 10 and 14.
+
+Results (2026-11-27), against stone's (UTDeck `stage0-probe.md`):
+
+| # | Question | giuliac | stone | What it changes |
+| --- | --- | --- | --- | --- |
+| 1a | 4 KiB pages | yes | yes | |
+| 1b | Address space | 39 bits | 39 bits | the same: Wine 11.15 or later, or `-static-pie` (UTDeck's bases are both fine) |
+| 1c | Fast synchronization | **fsync possible** (`futex_waitv` present), esync possible, no NTSync | esync only | Proton's Wine can use fsync here; NTSync is item 21 |
+| 1d | `userfaultfd` | **present**: plain call EPERM (`vm.unprivileged_userfaultfd` 0), but **`UFFD_USER_MODE_ONLY` works** as phablet | missing | Proton's fast write-watch path is open |
+| 1e | User namespaces | yes (`unshare -Ur` gives uid 0) | yes | pressure-vessel possible |
+| 1f | `/dev/uinput` | **rw for phablet** (root:plugdev 0660) | no access | touch controls can become a virtual gamepad |
+| 1f' | `/dev/uhid` | root:root 0660, no access | root:3011 | only needed for HID-level virtual devices |
+| 1g | `/dev/input/event*` | rw (android_input) | readable | |
+| 1g' | `hidraw` | `CONFIG_HIDRAW` y, no node now (no pad); HID drivers for Sony, PlayStation, Nintendo, Steam, Microsoft built in | the same | permissions to check with a pad connected (item 12) |
+| 1h | GPU device | `/dev/kgsl-3d0` 0666; `card0` and `renderD128` are the display controller's | the same | Turnip can open KGSL from any app |
+| 1i | CPU | 2x Cortex-A520 (cpu 0-1), 5x Cortex-A720 (cpu 2-6), 1x Cortex-X4 (cpu 7); **LSE2 (`uscat`) and RCPC2 (`ilrcpc`)**, i8mm, bf16 | A55 and A78, no LSE2 or RCPC2 | FEX gets the instructions that make x86 memory ordering cheaper |
+| 1j | Core parking | `core_ctl` **on for cpu 5-6 and cpu 7, minimum 0: the three fastest cores parked at idle**; off for cpu 0-1 and 2-4; `nproc` 8 | on for the little cluster, `nproc` 6 | thread pools see all 8 here, but a game may start on 5 active cores; items 6 and 8 (it may also be why System Settings scrolled at 42 fps, item 1) |
+| 1k | Kernel | `PREEMPT`, HZ 250, `UCLAMP_TASK` and `UCLAMP_TASK_GROUP` y, **transparent huge pages `always`**, PSI y, `memory.reclaim` in phablet's cgroup | THP not set; `/proc/<pid>/reclaim` | small gains for FEX and big games; UTDeck's stage 5.3 reclaim can use the cgroup file |
+| 1l | Memory | 11.5 GB, 8.8 GB available at idle; zram 6 GiB; swappiness 100; `overcommit_memory` 1; `mmap_min_addr` 32768 | 7.3 GB, zram 2 GB | |
+| 1m | Others | `memfd_secret` missing; `clone3`, `pidfd_open`, `process_madvise`, `close_range`, `openat2`, `epoll_pwait2`, `io_uring` present; `binfmt_misc` built in, not mounted; open files 1024 soft, 1048576 hard | `close_range`, `openat2`, `epoll_pwait2` missing | |
+| 1n | NPU | `/dev/adsprpc-smd` 0664 system: **read-only for phablet** | | item 22 |
+| 2 | `android_wlegl` buffers | **pass**: version 2, no `zwp_linux_dmabuf_v1`; every size gives a linear buffer, stride rounded up to 64 px (1264 to 1280, 2780 to 2816), from the `qcom,system` heap, 2 fds (the second 32 KiB of metadata), mmap and `DMA_BUF_IOCTL_SYNC` work | pass, 22 ints | the handle has **26 ints** here (22 on stone); RGBA buffers are padded to a height rounded up to 32 rows (2784 for 2780, 736 for 720), still linear. UTDeck's patch reads fd[0] and the stride only: item 10 confirms it |
+
+The load average at idle is about 3.5, from three vendor kernel threads that sleep in the
+uninterruptible state (`usbtemp_kthread`, `ufcs_sm`, `smcinvoke_adci_thread`): counted in the load,
+no CPU used.
+
+Item 9 done: nothing in it stops UTDeck; the core parking goes to items 6 and 8, the pad's `hidraw`
+permissions to item 12, the NPU node to item 22.
+
+### 10. Turnip on the Adreno 750
+
+Goal: Vulkan 1.3 through Turnip's KGSL backend on this GPU, presenting to Lomiri through
+`android_wlegl`.
+
+What is known: UTDeck's Turnip patches were only tested on Adreno 6xx (a6xx); the Adreno 750 is a7xx,
+which upstream Turnip supports, but not yet with UTDeck's presentation path. Buffers shared with
+Lomiri must be linear: a UBWC buffer would be read wrongly (stone's stage 0 checked this for its
+Lomiri, stage6-new-phone.md section 2).
+
+Planned steps:
+1. `vulkaninfo` and Mesa's own tests (`deqp-vk` subsets) on KGSL, headless.
+2. A Vulkan program presenting through `android_wlegl`: correct colours, no tearing, the buffer's
+   layout checked (linear).
+3. zink on Turnip for OpenGL, through Mesa's EGL (UTDeck's patch 0003), on Lomiri.
+4. DXVK's own test (UTDeck's Direct3D 11 test program).
+
+Implementation notes (2026-11-27): the driver is UTDeck's own build, `UTDeck/build/turnip`
+(`tools/mesa-build/build-turnip.sh`: panxiao81/debian-mesa `adb4b85e82`, Mesa 26.2.5 with the
+`android_wlegl` WSI patch, plus UTDeck's patches 0001 to 0006; library sha256 `664e9a88...`),
+unchanged. As in UTDeck's stage 0, the phone has no standard Vulkan loader and no `vulkaninfo`
+(only libhybris' `libvulkan.so.1.2.183`), so Ubuntu 24.04's arm64 `libvulkan1` and `vulkan-tools`
+1.3.275 were unpacked on the PC and put in the test folder (`/home/phablet/utdeck-probe/vk/`); the
+driver is chosen with `VK_DRIVER_FILES` and its ICD file, the loader with `LD_LIBRARY_PATH`.
+Nothing system-wide changes.
+
+Step 1 (2026-11-27), as phablet over adb:
+- `vulkaninfo`: one device, **"Turnip Adreno (TM) 750"**, API **1.4.354**, driver Mesa 26.2.5
+  (`git-adb4b85e82`), conformance 1.4.0.0, 185 device extensions. No driver errors.
+- Presentable surface on Lomiri (`VK_KHR_wayland_surface`): 4 formats, all RGBA (R8G8B8A8 SRGB
+  and UNORM, UTDeck's patch 0005); present modes MAILBOX and FIFO; `minImageCount` 4.
+- DXVK 2.7.1's required features (`UTDeck/tools/ut-probe/dxvk-check.py` against DXVK's
+  `dxvk_device_info.cpp`): **41 of 41**, Vulkan 1.3 and 256-byte push constants: ok.
+- Beyond 2.7.1: `storageBuffer16BitAccess` and `storageBuffer8BitAccess` **present** (missing on
+  stone's Adreno 619, where they kept DXVK at 2.7.x), so DXVK 3 is possible here;
+  `descriptorBuffer` and `nullDescriptor` present (VKD3D-Proton); `shaderFloat64` absent (DXVK
+  does not need it).
+- Full dumps in the phone's test folder (`turnip750-vulkaninfo.txt`, the JSON `VP_VULKANINFO_...`),
+  not committed. Mesa's `deqp-vk` subsets are left for a later look, if a game shows a driver bug.
+
+Step 2 (2026-11-27): `vkcube-wayland --c 1200 --present_mode 2` (FIFO) on Turnip, presenting
+through `android_wlegl`, with `fps-panel.py` beside it (the screen on, the phone on the charger):
+- 1,200 frames in 10.40 s; the panel committed **119.2 to 119.8 frames a second** for the whole run
+  (the first and last seconds partial); GPU 231 MHz, 57 % busy.
+- **0.73 s of CPU in all, about 0.6 ms per frame** (7 % of one core), against 25 ms per frame for
+  stone's software presentation before the patch: the frames go to Lomiri without CPU copies.
+- The maintainer: colours and the logo right, smooth, no tearing. So the 26-int buffer handle
+  (item 9) is read correctly, and the buffers are linear.
+
+Step 3 (2026-11-27): zink on Turnip, through Mesa's EGL (UTDeck's build `UTDeck/build/zink`, the
+same Mesa with patches 0001 to 0005), set up in `/home/phablet/utdeck-probe/zink/` as UTDeck's stage
+1.3 did (`lib/`, a glvnd vendor file, an ICD file, `env.sh`); the one difference here:
+`LD_LIBRARY_PATH` also puts our Vulkan loader before libhybris' `libvulkan.so.1`. Test program:
+UTDeck's `gltest`.
+- Headless: OpenGL **4.6 core** and OpenGL ES **3.2**, renderer "zink Vulkan 1.4 (Turnip Adreno (TM)
+  750)"; the triangle 0 pixels wrong, the compute shader 0 values wrong, no GL errors, in both.
+- On screen (the window 1264x2708, below the indicator panel), 1,200 frames each; the maintainer:
+  all three looked the same, right and smooth:
+
+| Run | Frame rate (median frame time) | Frames per band (6-10.5 / 10.5-14 / 14-20 ms) | Committed per second | CPU per frame |
+| --- | --- | --- | --- | --- |
+| zink, OpenGL 4.6, swap interval 1 | 74.7 fps (13.15 ms) | 1 / 884 / 282 | about 76 | 1.61 ms |
+| zink, OpenGL ES, interval 1 | 74.1 fps (13.23 ms) | 0 / 842 / 325 | about 77 | 1.65 ms |
+| vendor Adreno GLES through libhybris, interval 1 | 117.5 fps (8.31 ms) | 1,163 / 5 / 0 | 120 | 0.89 ms |
+
+- So zink waits about 5 ms more per frame than the vendor driver when it waits for vsync: UTDeck's
+  stage 1.4 found why (Mesa's EGL for zink, `dri2_wl_kopper_swap_buffers_with_damage`, waits for
+  its frame callback before it sends the frame's GPU work). On this phone Lomiri itself answers in
+  time (the vendor driver and native Turnip reach 120), so that wait is zink's own.
+- UTDeck's game defaults (no vsync wait, `vblank_mode=0` / interval 0, and a frame limiter), zink
+  GLES, 600 frames each:
+
+| Run | Frame rate (median) | Frames per band (<6 / 6-10.5 / 10.5-14 / 14-20 ms) | Committed per second | stone (UTDeck stage 1.4, M3) |
+| --- | --- | --- | --- | --- |
+| interval 1, `--flush` | 80.6 fps (12.20 ms) | 0 / 5 / 516 / 46 | 80.2 to 81.5 | 51 to 55 |
+| interval 0, limiter 60 | 60.0 fps (16.63 ms) | 0 / 0 / 7 / 562 | **59.5 to 59.7** | 59.6 to 59.9, less even |
+| interval 0, limiter 90 | 90.0 fps (11.27 ms) | 0 / 202 / 356 / 11 | **89.4 to 89.7** | 86 to 89.5 |
+| interval 0, limiter 120 | 120.0 fps (8.32 ms) | 17 / 525 / 27 / 0 | **115.5 to 119.9** | 101 to 107 |
+
+  UTDeck's defaults hold here and work better than on stone: steady 60 and 90, and 120 nearly
+  reached. 120 becomes a real target for light games on this phone.
+
+Step 4 (DXVK's Direct3D 11 test) needs UTDeck's Wine runtime: it moves to item 13.
+
+Item 10 done (steps 1 to 3): Turnip on the Adreno 750 creates a device with DXVK's features, presents
+through `android_wlegl` at 120 Hz without CPU copies, and zink gives OpenGL 4.6 and ES 3.2 on it.
+
+### 11. Lomiri's Wayland protocols, touch and input
+
+Goal: Wine's Wayland driver works as UTDeck's patches expect.
+
+Planned steps: check the protocols Lomiri offers here against UTDeck's patches (no `wp_viewporter`,
+no relative pointer, no pointer locking, no text input on Mir 1: the same as stone, or better);
+touch through `wl_touch` (Wine's first finger as the mouse, patches 0002 and 0025); a mouse's side
+buttons (lost inside Lomiri on the Nothing Phone (1) although the kernel sees `BTN_SIDE` and
+`BTN_EXTRA`).
+
+### 12. Device access, memory and per-phone names
+
+Goal: UTDeck's runtime starts here without workarounds.
+
+Planned steps:
+1. Already fine: KGSL, the dma-buf heaps, `uinput`, zram, cgroup v2 with the memory controller,
+   `futex_waitv` (Wine's fsync).
+2. To check: `hidraw` and `/dev/input/*` for controllers; `memory.reclaim` in phablet's cgroup
+   (stage 5.3 of UTDeck had to use `/proc/<pid>/reclaim` on 5.4); the GPU's kgsl files readable for
+   the overlay (`/sys/class/kgsl/kgsl-3d0/`).
+3. UTDeck's sampler and boost: this phone's four CPU clusters (`policy0`, `policy2`, `policy5`,
+   `policy7`; the sampler broke on the Nothing Phone (1) by assuming stone's `policy6`) and its
+   thermal sensor names (item 7).
+4. Missing pieces are added here as udev rules or overlay files, never by loosening the vendor's
+   own nodes beyond what UTDeck needs.
+
+### 13. UTDeck's runtime and app
+
+Goal: UTDeck installed as on the other phones: the runtime (Wine, FEX, Box64, DXVK, VKD3D-Proton),
+the app, Steam.
+
+Planned steps: install from UTDeck's build; run its console test in all four architectures and
+its first-start checks; DXVK's Direct3D 11 test (moved here from item 10, step 4); Steam's library
+on userdata.
+
+### 14. The first game numbers
+
+Goal: a Direct3D 11 game measured with UTDeck's overlay, the first number for this phone, against
+the Nothing Phone (1)'s (Ys IX, Stray and Need for Speed ran at 14 to 18 fps there, the reason this
+phone was chosen).
+
+Planned steps: the same games and spots as UTDeck's stage 4.10 game round; frame rate, GPU and CPU
+clocks, temperatures, current; with items 6 and 7's settings at stock first, then tuned.
+
+### 15. dolphin-ut
+
+Goal: the Dolphin emulator runs here as on stone (roadmap's former stage 6, step 3).
+
+Planned steps: install dolphin-ut's build; a GameCube and a Wii title; its Vulkan backend on
+Turnip and its OpenGL backend on the vendor's driver, compared.
+
+### 16. Firmware pinned
+
+Goal: the vendor and modem builds the port and UTDeck's numbers depend on stay as recorded.
+
+Already done in stage 0 (the crDroid build and ColorOS firmware archived) and kept by turning the
+phone's updates off; this item only checks it again before item 14's numbers are published.
+
+## Part D: the display for games
+
+### 17. Level 1: the refresh rate follows the frame cap
+
+Goal: a cap of 30 shows on 60 or 120 Hz, 40 on 120 Hz (three refreshes a frame), 45 on 90 Hz, 60 on
+60 Hz: even frame times at the cap, as the Steam Deck does (stage6-new-phone.md section 3; UTDeck's
+`stage5.2-frame-limiter.md`).
+
+Planned steps: UTDeck's frame limiter asks for a rate; item 3's switch sets the panel's mode while
+the game is in front and puts it back after. Mir reads the rate at start, so first measure whether
+a running game follows a live switch (stone: running clients keep their old pacing); if not, Mir
+needs to re-read it (item 2's rebuild).
+
+### 18. Level 2: Q-Sync
+
+Goal: during a game the panel refreshes when a frame arrives, between 30 Hz (the panel's Q-Sync
+minimum) and the mode's rate, so an uncapped game at 47 fps shows 47 even frames.
+
+Planned steps (stage6-new-phone.md section 3):
+1. Call `setQsyncMode` from the Ubuntu side (a small binder client through libhybris, or in the
+   compositor), on when a game is in front, off after.
+2. Read how Mir's Android platform schedules commits: it must commit as soon as the game's buffer
+   arrives, not on a fixed vsync tick; best with the game's buffer going straight to a display plane
+   (no extra copy by Lomiri).
+3. Below 30 fps: show frames twice (LFC), or keep the cap above the minimum.
+
+Hardware safety: only the vendor's own modes and Q-Sync, switched through the vendor's own service;
+panel timings, voltages and the device tree are not changed.
+
+## Part E: X11
+
+### 19. Xwayland with libhybris glamor
+
+Goal: X11's own drawing (2D, windows) on the GPU. Today UTDeck's hidden Steam runs on Xvfb and
+draws its interface with llvmpipe (the CPU) at 2 to 5 fps.
+
+Planned steps: UBports' `hybris-support/xwayland-hybris` (Droidian's `glamor-hybris` is the same
+idea), on this phone's vendor EGL; Steam's window and a few X11 programs measured.
+
+### 20. OpenGL inside X11 programs
+
+Goal: Steam's Chromium (and other X11 OpenGL programs) drawn with the GPU.
+
+What is known: it needs buffers shared with the X server (DRI3), which needs GBM, which needs a DRM
+GPU device, which this phone does not have (`card0` and `renderD128` are the display controller's).
+Two ways, both open (stage6-new-phone.md section 2):
+- Chromium drawing through ANGLE on Vulkan (Turnip), presented by Mesa's X11 WSI with a copy;
+- a GBM over Turnip's dma-buf export (new Mesa work).
+
+Planned steps: the ANGLE way first (no new Mesa code); the GBM way only if the copy costs too much.
+
+## Part F: new ideas
+
+### 21. NTSync
+
+#### What it would give
+
+- Upstream Wine uses `/dev/ntsync` by itself since Wine 10.16 (2025-10): both UTDeck bases
+  (Hangover's Wine 11.16 and Proton's Wine 11.0) are newer, so neither needs patches, only a kernel
+  that has the driver. That is its advantage over fsync, which only Proton's Wine carries.
+- How much it gains is bounded by UTDeck's own measurement on stone (UTDeck `stage3.3-wine-base.md`,
+  step 1, with server-side synchronization):
+  - one wineserver round trip costs about 17 µs (native ARM64) to 25 µs (through FEX);
+  - Ys IX: about 200 requests per frame, about 7 % of a frame spread over all threads, but the game
+    is GPU-bound, so close to nothing to gain;
+  - ATRI (CPU-bound): about 1.7 % of a frame, and its main thread is blocked only 8 % in all.
+  - The large NTSync numbers published for desktop games compare it with plain server-side
+    synchronization in games with heavy synchronization traffic. UTDeck's measured games are not
+    those, so "a lot faster" is not expected for them; it can matter for a game with much more
+    server traffic (UTDeck's `wineserver-cost.sh` shows that in a minute).
+- What it also removes: wineserver's own CPU time (8 to 18 % of a core on stone), and part of the
+  waiting on a slow round trip in CPU-bound games.
+
+#### How it would be done on this port
+
+- As an **external module**, the same way `hci_vhci.ko` is built (`tools/build-rootfs.sh`, against
+  `out/kernel`): the kernel tree and its KMI stay untouched, so the stock modules keep loading and
+  the release string stays clean.
+- The source: `drivers/misc/ntsync.c` and `include/uapi/linux/ntsync.h` from a recent stable kernel
+  (6.14 or later, with its fixes). It uses kernel helpers newer than 6.1 (the scoped locking of
+  `cleanup.h`, from 6.5, among others), so the backport rewrites those parts by hand. Community
+  DKMS packages exist, but their users report build failures on kernels older than about 6.12; none
+  is known to build on 6.1.
+- A udev rule gives `/dev/ntsync` to phablet.
+- In UTDeck's repository: Wine built with the `linux/ntsync.h` header available (UTDeck builds in an
+  Ubuntu 24.04 container, whose kernel headers predate it), and each base's way of choosing NTSync
+  over fsync checked.
+
+#### Suggestion
+
+Worth trying, because it is small and contained: one module, one udev rule, no Wine patches. But
+it should be **measured, not assumed**: UTDeck's `syncbench` (one round trip) and
+`wineserver-cost.sh` on two or three games, without and with the module, once item 14's games run.
+Keep it only if a game gains. Risk: a bug in a backported driver is a kernel crash, so the
+backport follows upstream's stable fixes, and the module is loaded only for testing until it has
+run games for a while.
+
+### 22. An NPU upscaler (as vela)
+
+#### What vela is
+
+[vela](https://github.com/zrprod9-cmyk/vela) (read 2026-11-27) is a Decky plugin for armadaOS on
+Snapdragon handhelds:
+- it replaces a game's upscaler (DLSS, FSR 2/3, XeSS) through its own OptiScaler fork (an ARM64EC
+  build) with FSR 4, and runs FSR 4's neural network on the Hexagon NPU through a Vulkan layer and
+  a daemon (QNN 2.47, HTP);
+- if the NPU is late for a frame, that frame runs on the GPU, so the game never waits;
+- it works in a handful of games (Resident Evil 4, Control, Bright Memory: Infinite, Into the Dead:
+  Our Darkest Days, Deep Rock Galactic), not in games without DLSS, FSR or XeSS, nor with
+  anti-cheat;
+- reported numbers: Control 8.32 ms on the NPU (Retroid Pocket 6, SM8550); Deep Rock Galactic at
+  1920x1080 about 6.5 % faster;
+- SM8650 is listed, but checked only by a contributor (a Lenovo Legion Tab Gen 3), not by its
+  authors, who test on SM8550;
+- licences: its code is GPL-3.0; it ships Qualcomm's QNN runtime in its own image under the
+  Qualcomm AI Stack License, which allows distribution only inside an application.
+
+#### What differs here
+
+- armadaOS runs a mainline kernel with the upstream FastRPC driver (`/dev/fastrpc-cdsp`) and a
+  glibc `libcdsprpc`. This port runs the vendor's kernel and FastRPC driver (`/dev/adsprpc-smd`)
+  with the vendor's Android `libcdsprpc.so`. So vela's NPU package does not run here as it is.
+- Two ways that look possible, both untested:
+  - QNN's Android build with the vendor's `libcdsprpc.so`, loaded through libhybris into the game's
+    process, as the vendor's EGL is;
+  - a helper process inside the Android container that runs the network, with frames shared as
+    dma-buf buffers.
+- In favour: the cDSP is up (`cdsprpcd`), and the vendor ships the unsigned protection domain
+  (`fastrpc_shell_unsigned_3`), which lets code that Qualcomm did not sign run on the DSP.
+
+#### Where each part lives
+
+- **In this repository**: a tested NPU path: device access for the game's user, the cDSP and its
+  unsigned domain working from the Ubuntu side, and one small QNN HTP test network running through
+  it (a "hello world"), with its time per run. The NPU's heat is handled by the vendor's
+  thermal-engine (the NSP zones, item 7).
+- **In UTDeck's repository**: everything on the game side: OptiScaler, FSR 4, the Vulkan layer, the
+  models, per-game settings. That part is the same on every Snapdragon phone UTDeck supports.
+
+#### Suggestion
+
+After item 14, in this order:
+1. FSR 4 or another upscaler on the **GPU** first, through OptiScaler. vela itself falls back to the
+   GPU, so this part is needed anyway, and it shows whether the upscaler's GPU time is a real share
+   of the frame on the Adreno 750.
+2. Only if it is: the NPU "hello world" (above), to learn whether QNN runs through libhybris at all,
+   and what one run costs.
+3. Then the network moves to the NPU.
+
+To check before step 2: the licence terms for FSR 4's network and for QNN's runtime (a user
+download may be needed instead of shipping it), and whether the vendor's DSP libraries accept QNN's
+Android build.
+
+## Order of work (proposed)
+
+1. Item 1 (tools), then item 9 and 10 early: Turnip on the a7xx is the largest unknown for the whole
+   stage, and reading it costs little.
+2. Items 2, 3 and 4 (the display), 6, 7 and 8 (performance).
+3. Items 11, 12 and 13 (UTDeck installed), then 14 (the first numbers) and 15 (dolphin-ut).
+4. Items 17 and 18 (the display for games), 19 and 20 (X11).
+5. Items 21 and 22 once games run (both need item 14's numbers to judge); item 5 and 16 when they
+   fit.
+
+## Decisions for the maintainer
+
+1. The order above, or another.
+2. NTSync (item 21): an external module, tried and measured once games run (recommended), or not at
+   all.
+3. NPU upscaler (item 22): GPU upscaling first, the NPU check after (recommended), or the NPU check
+   first.
+
+## Risks
+
+- **Turnip on a7xx with UTDeck's presentation** (item 10) is the stage's largest risk: UTDeck's
+  patches were written for a6xx, and a UBWC buffer reaching Lomiri would give wrong pictures.
+- A Mir rebuild (items 2, 17, 18) ties the overlay to one Mir build: the build script checks the
+  installed package version, as stone's byte patch checks its hash.
+- Q-Sync (item 18) depends on how Mir commits frames; it may need more Mir work than level 1.
+- OpenGL inside X11 (item 20) may need new Mesa code (GBM over Turnip).
+- A backported kernel driver (item 21) can crash the kernel; it is tested before it is loaded at
+  every boot.
+- NPU work (item 22) depends on Qualcomm's proprietary runtime and its licence.
+- Thermal profiles (item 7): only the vendor's own; none is edited.
+
+## Events
+
+- 2026-11-27: stage 3 started (the maintainer); read-only snapshot of the CPU, GPU, thermal,
+  memory, device access and NPU nodes; NTSync and the NPU upscaler added.
+- 2026-11-27: scope corrected (the maintainer): stage6-new-phone.md's "stage 6" is UTDeck's
+  numbering, and all of it is this stage's work (Parts C, D and E); the roadmap's stage 6 merged
+  into stage 3.
+- 2026-11-27: the order of work as proposed (the maintainer); item 1: stone's tools ported, with
+  the battery added, and a baseline runner with vibration cues.
+- 2026-11-27: item 1's baseline (the maintainer): the app drawer at 116 to 120 fps, System
+  Settings at 40 to 47 with the GPU and the big CPU clusters at their floor; 0.4 W still, 1.5 W
+  scrolling.
+- 2026-11-27: item 9: UTDeck's stage 0 checks on this port (`utdeck-stage0.py`, `wlegl-probe.py`):
+  fsync, `userfaultfd` (user mode), `uinput`, LSE2 and RCPC2, linear `android_wlegl` buffers; the
+  three fastest cores parked at idle by `core_ctl`; item 9 done.
+- 2026-11-27: item 10, step 1: UTDeck's Turnip creates a device on the Adreno 750 (Vulkan 1.4.354),
+  a Wayland surface on Lomiri, DXVK 2.7.1's features 41 of 41, and the 16/8-bit storage DXVK 3 needs.
+- 2026-11-27: item 10, step 2: Turnip presents through `android_wlegl` at the panel's 120 Hz, 0.6 ms of
+  CPU per frame; colours right, no tearing (the maintainer).
+- 2026-11-27: item 10, step 3: zink on Turnip gives OpenGL 4.6 and ES 3.2 (all checks pass); with vsync
+  waiting 74 fps (zink's own wait), with UTDeck's defaults (no vsync wait, a limiter) a steady 60, 90
+  and 116 to 120; step 4 moved to item 13; item 10 done.
+- 2026-11-27: item 3: a live switch through the vendor's `IDisplayConfig` (`setActiveConfig`) works under
+  the running Lomiri (60, 90, 120, no flicker); Mir knows only its start mode; apps' animations run at
+  twice the real speed (Qt 5's fixed 16.67 ms step, no refresh rate reaching apps).
+- 2026-11-27: item 3, design agreed (service, Mir, apps, UI); step 3: the rate is lost in qtubuntu's
+  `ubuntumirclient` (no `refreshRate()` override, so 60; change signals never sent).
+- 2026-11-27: item 3, step 3: qtubuntu patched and rebuilt (`tools/qtubuntu/`); live, an app's animations
+  at their real speed (180 degrees a second, Qt's step 8.33 ms) instead of twice it.
+- 2026-11-27: image `9e240d6c...`: the patched qtubuntu from boot; apps' animations at their real speed,
+  and their frame counters right (120 a second).
+- 2026-11-27: item 3, step 2: Mir's Android platform patched (`tools/mir-android2-platform/`): a live
+  switch now reaches the system compositor, Lomiri and apps (new and running); apps render 60 frames
+  at 60 Hz, animations at their real speed.
+- 2026-11-27: item 3, step 1: a mode switch waits for the composer's next commit; Mir patch 0002 answers
+  the composer's redraw request; the service `io.giuliac.Display1` (`giuliac-display.service`) switches
+  60, 90 and 120 live within 250 ms on a still screen and keeps the choice.
+- 2026-11-27: image `010d75cc...`: the service from boot (rates 60, 90, 120); a saved rate set at start; the
+  rate kept through screen off and on (the maintainer); back to 120.
+- 2026-11-27: item 3, step 4: the refresh rate slider in System Settings > Brightness (live: snaps to 60,
+  90, 120 and switches at once, the maintainer).
+
+## Sources
+
+- What UTDeck needs: [stage6-new-phone.md](stage6-new-phone.md)
+- stone's display work: `stone-ut/docs/roadmap-hardware-2.md` item 11 (120 Hz), `roadmap-release.md`
+  item 16 (cutouts)
+- UTDeck's measurements and plans: `UTDeck/docs/ut-deck/stage3.3-wine-base.md` (wineserver cost),
+  `stage4.10-game-round.md` (the Nothing Phone (1)'s numbers), `stage5.2-frame-limiter.md`
+- Wine 10.16 with NTSync: https://www.gamingonlinux.com/2025/10/wine-10-16-released-with-fast-synchronization-support-using-ntsync/,
+  https://phoronix.com/news/Wine-10.15-With-NTSYNC
+- NTSync outside the kernel tree: https://aur.archlinux.org/packages/ntsync-dkms,
+  https://github.com/fldlqu/ntsync-dkms
+- vela: https://github.com/zrprod9-cmyk/vela (README, `npu/README.md`, `LICENSING.md`)
+- UBports' Xwayland with libhybris: https://gitlab.com/ubports/development/core/hybris-support/xwayland-hybris;
+  Droidian's glamor: https://github.com/droidian/glamor-hybris

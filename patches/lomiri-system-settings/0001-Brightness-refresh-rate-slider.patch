@@ -1,0 +1,26 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 20:00:00 -0500
+Subject: [PATCH] Brightness: refresh rate slider
+
+Load the port's refresh rate section (a slider over the panel's rates,
+which switches the panel live through giuliac-display.service) after
+the brightness controls. The section hides itself when the service does
+not answer.
+---
+--- a/plugins/brightness/PageComponent.qml
++++ b/plugins/brightness/PageComponent.qml
+@@ -144,6 +144,14 @@
+ 
+             ListItem.Divider {}
+ 
++            /* giuliac-ut: the refresh rate slider (/usr/share/giuliac/settings/), which
++               switches the panel live through giuliac-display.service */
++            Loader {
++                anchors.left: parent.left
++                anchors.right: parent.right
++                source: "file:///usr/share/giuliac/settings/RefreshRate.qml"
++            }
++
+             SettingsItemTitle {
+                 text: i18n.tr("Display:")
+                 visible: brightnessPanel.widiSupported

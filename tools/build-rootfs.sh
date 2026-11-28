@@ -119,6 +119,14 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$BTCONF" >"$OUT/main.conf"
 patch --fuzz=0 -s -o "$GEN/$BTCONF" "$OUT/main.conf" "$ROOT"/patches/bluez/0001-*.patch
 chmod 644 "$GEN/$BTCONF"
 rm -f "$OUT/main.conf"
+# System Settings > Brightness with the refresh rate slider (overlay's /usr/share/giuliac/settings/,
+# docs/stage3-display-performance.md, item 3), from the root filesystem's own page; no fuzz
+LSSBRIGHT=usr/share/lomiri-system-settings/qml-plugins/brightness/PageComponent.qml
+mkdir -p "$GEN/$(dirname "$LSSBRIGHT")"
+tar -xzf "$ROOTFS_TAR" -O --wildcards "*$LSSBRIGHT" >"$OUT/PageComponent.qml"
+patch --fuzz=0 -s -o "$GEN/$LSSBRIGHT" "$OUT/PageComponent.qml" "$ROOT"/patches/lomiri-system-settings/0001-*.patch
+chmod 644 "$GEN/$LSSBRIGHT"
+rm -f "$OUT/PageComponent.qml"
 # hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
 # built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
 # symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock

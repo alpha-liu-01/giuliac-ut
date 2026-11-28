@@ -247,6 +247,13 @@ giving a black screen.
 
 Done when: Lomiri usable by touch, rotation, brightness, screen off and on.
 
+**Started 2026-11-27** ([stage3-display-performance.md](stage3-display-performance.md)), widened
+(the maintainer): the display, the performance work moved from stage 4 (thermal profiles), and
+**everything in [stage6-new-phone.md](stage6-new-phone.md)**, whose "stage 6" is UTDeck's
+numbering, not this port's: Turnip on the Adreno 750, UTDeck's runtime and a game measured,
+dolphin-ut, the display following games (frame cap, Q-Sync), X11 with the GPU; plus two ideas to
+evaluate (NTSync, an NPU upscaler). The former stage 6 below is merged into it.
+
 ### Stage 4: hardware
 
 In stone's order, one item at a time, each with its own document section:
@@ -275,6 +282,10 @@ Waydroid, AppArmor mediation, long-run tests (battery, no reboot).
 Done when: someone else can install and update the port from published instructions.
 
 ### Stage 6: UTDeck and dolphin-ut on giuliac
+
+**Merged into stage 3 on 2026-11-27** (the maintainer;
+[stage3-display-performance.md](stage3-display-performance.md), Parts C to E). Kept below as first
+planned.
 
 From [stage6-new-phone.md](stage6-new-phone.md), section 7; it can start as soon as stage 3 is done
 and runs beside stages 4 and 5:
