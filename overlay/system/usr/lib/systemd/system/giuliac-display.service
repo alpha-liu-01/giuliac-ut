@@ -1,8 +1,9 @@
 [Unit]
-Description=The panel's refresh rate, switched live (io.giuliac.Display1)
+Description=The panel's refresh rate, switched live, and the display timing for games
 # See /usr/libexec/giuliac/display-config.py: the vendor's display config service runs in the
 # Android container; at start it sets the saved refresh rate (docs/stage3-display-performance.md,
-# item 3).
+# item 3), and offers io.github.alphaliu01.utdeck.DisplayTiming1 with its timing file in
+# /run/utdeck (item 17).
 After=lxc-android-config.service dbus.service
 Wants=lxc-android-config.service
 
@@ -12,6 +13,8 @@ BusName=io.giuliac.Display1
 ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/display-config.py
 Restart=on-failure
 RestartSec=5
+RuntimeDirectory=utdeck
+RuntimeDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target

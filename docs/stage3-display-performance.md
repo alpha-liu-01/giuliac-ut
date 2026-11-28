@@ -716,6 +716,223 @@ the game is in front and puts it back after. Mir reads the rate at start, so fir
 a running game follows a live switch (stone: running clients keep their old pacing); if not, Mir
 needs to re-read it (item 2's rebuild).
 
+### Item 17 measured: a running client, a live switch, and what makes a cap even (2026-11-27)
+
+Tools: `tools/phone-debug/frame-pacing/` (each script says how it is run). The client is UTDeck's
+`gltest` in its game mode (`--gles --interval 0`, no vsync wait, its own limiter sleeping to absolute
+deadlines, as MangoHud's "early" method does), on the vendor EGL under Lomiri. A frame is "even" when
+the interval between frames retired to the panel (`retire_frame_event`) is the expected number of
+refreshes; a "slip" is one refresh more or less (it comes in pairs: one frame late, the next on time).
+The panel config was set through the vendor service directly (transaction 6), not saved; every run
+ended on config 0 (120 Hz), the service's saved rate (120) untouched.
+
+**1. A running client follows a live switch.** With item 3's Mir patches the switch needs nothing from
+the client: a 45 fps client at 120 Hz retired frames 25.0 / 16.5 ms apart (151 / 71, the judder of 45 on
+120); switched live to 90 Hz without restarting, 204 of 225 frames came 22.2 ms apart (2 refreshes
+each). 30 and 60 fps switched live to 60 Hz: 151 of 151 and 300 of 300 even. So the plan's question is
+answered: no further Mir change is needed for the switch itself.
+
+**2. The panel's rates are not the nominal ones.** The slips at 90 Hz came in bursts every 8 s. The
+vendor reports the nominal periods (`getDisplayAttributes`: 8,333,333, 16,666,666 and 11,111,111 ns);
+the panel's vsync timestamps, on the same monotonic clock the limiter sleeps on, give (`te-period.py`,
+6 s each, with the client running):
+
+| Config | Nominal | Measured period | Measured rate |
+| --- | --- | --- | --- |
+| 0 (`sdc_fhd_120`) | 120 Hz | 8.3209 ms | 120.179 Hz |
+| 1 | 60 Hz | 16.6418 ms | 60.090 Hz |
+| 2 | 90 Hz | 11.0949 ms | 90.131 Hz |
+| 3 (`oplus_fhd_120`) | 120 Hz | 8.3209 ms | 120.180 Hz |
+
+About 0.15 % fast. A cap of 45.000 on 90.131 Hz moves its phase against the panel by one refresh every
+8 s, and while it crosses a refresh edge frames slip: 102 of 900 frames in 20 s, in bursts at 2 to 3 s,
+10 to 11 s and 17 to 19 s. A cap must be the measured rate divided by n (45.0657, not 45). MangoHud
+accepts that: `fps_limit` in its settings file is a float (`std::stof`; v0.8.4's `parse_fps_limit`), its
+frame time `1e9 / fps` in nanoseconds; only its environment variable `MANGOHUD_FPS_LIMIT` truncates to
+an integer.
+
+**3. With the exact rate, the phase decides.** Caps at the exact rates, 20 s each: 45.0657 on 90 Hz, 6
+slips of 901; 30.0449 on 60 Hz, 2 of 601; but 40.0599 on 120 Hz, **186 of 801**: with no drift, the
+limiter's phase stays where it happened to start, here near an edge. So `gltest` got a test option
+(`gltest-vsync-lock.patch`: `--lock PERIOD_NS N OFFSET_NS`, deadlines every N refreshes at a fixed offset
+after a vsync timestamp read from `/sys/class/drm/sde-crtc-0/vsync_event`, which is world-readable), and
+the offset was swept (`lock-sweep.sh`, 6 s per offset; slips per about 240 frames):
+
+| 120 Hz, cap 40 (offset in ms) | 0: 2 | 1: 0 | 2: 4 | 3: 6 | 4: 44 | 5: 106 | 6: 98 | 7: 9 | 8: 0 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **90 Hz, cap 45** | 0: 16 | 2: 91 | 3: 79 | 5: 2 | 7: 2 | 8: 0 | 9: 6 | 10: 12 | |
+| **60 Hz, cap 30** (of 180) | 0: 0 | 3: 2 | 5.5: 2 | 9: 0 | 12: 78 | 14: 5 | | | |
+
+**4. Why: Lomiri commits a fixed time after the client's swap.** The display driver's event log
+(`lock-trace.sh`: 4 s, the trace clock set to `mono` for the run and put back to `local` after;
+`trace-analyze.py`), per frame:
+
+| | 120 Hz, offset 1.3 ms | 90 Hz, offset 8 ms (good) | 90 Hz, offset 2.5 ms (bad) |
+| --- | --- | --- | --- |
+| client swap to the composer's commit (`atomic_commit`) | 19 ms (17 to 23) | 20 ms (16 to 23) | 19 ms (17 to 22) |
+| commit after the panel's TE | 3 to 5.5 ms | 4.5 to 9 ms | about 10.5 ms (period 11.1) |
+| commit to transfer (`wr_ptr`) | 3 to 6 ms | 3 to 6 ms | 9 to 12 ms |
+| frames retired (refreshes apart) | 3: 154, slips 6 | 2: 135, slips 0 | 2: 133, slips 24 |
+
+Lomiri composes and commits about 19.5 ms (plus or minus 3) after the client hands a frame over,
+whatever the panel's phase: two refreshes or so of composition latency (Mir's present path waits for
+the previous frame's present fence, `real_hwc2_wrapper.cpp`; the rest is in Lomiri, not traced
+further). The client's phase therefore sets the commit's phase, and a commit has to arrive before the
+next TE (minus about 0.7 ms) or its frame waits one refresh more. One model fits every sweep: the
+best deadline offset is (P / 2 minus 20.25 ms) modulo the period P (19.5 ms to the commit, the
+limiter's 0.4 ms wake-up, half the 0.7 ms margin), about 0.55 ms at 120 Hz, 7.5 ms at 90 Hz and 4.7 ms
+at 60 Hz (the 60 Hz slips predicted at 13 ms, seen at 12). The delay moved by about 1 ms between
+sessions, so a fixed calibration is approximate.
+
+**5. 120 Hz has little room.** Lomiri's spread (17 to 23 ms, 6 ms) nearly fills the 120 Hz slot (8.3 ms
+less the 0.7 ms margin): 20 s locked at the best offset still slipped 59 of 801 frames at cap 40 and 70
+of 602 at cap 30 on 120 Hz, while 30 on 60 Hz slipped 6 of 601. So the lowest panel rate that the cap
+divides is the better choice (more room and fewer refreshes, so less power), not the highest one as
+proposed under item 18's Q-Sync notes: 30 and 60 on 60 Hz, 45 on 90 Hz, 40 only on 120 Hz.
+
+What this means for the design (to be agreed with the maintainer):
+- The service reports each mode's measured period (nanoseconds), not a rounded rate, and gives the
+  exact cap for a request (45.0657).
+- A limiter that wants even frames locks its deadlines to the panel's vsync at an offset; the service
+  gives the vsync reference (a recent vsync timestamp and the period) and the offset. MangoHud's limiter
+  has no such option: a small MangoHud patch in UTDeck.
+- 40 fps (120 Hz) stays a few percent uneven until Lomiri's composition latency spread is smaller; that
+  is Lomiri's own (or a direct display plane for the game: item 18, step 2), not the panel's.
+
+The maintainer's decisions (2026-11-27): the interface in UTDeck's namespace
+(`io.github.alphaliu01.utdeck.DisplayTiming1`), so any port can offer it and UTDeck never names a phone;
+and the phase lock in UTDeck too (a MangoHud patch).
+
+### Item 17, the service: `io.github.alphaliu01.utdeck.DisplayTiming1` (2026-11-27)
+
+`overlay/system/usr/libexec/giuliac/display-config.py` (item 3's service, one process) now offers two
+interfaces: `io.giuliac.Display1` for the slider as before, and the display timing interface for games,
+with its D-Bus policy (`io.github.alphaliu01.utdeck.DisplayTiming1.conf`: root owns it, any local user
+may call it) and `/run/utdeck` from the unit (`RuntimeDirectory=utdeck`). The service's docstring is the
+interface's description; in short:
+
+| Member | What |
+| --- | --- |
+| `Modes` (a(dt)) | each mode's measured rate and period (ns): 60.0897 / 16641800, 90.1315 / 11094900, 120.179 / 8320900 |
+| `RefreshPeriod` (t) | the active mode's period |
+| `VariableRefresh` (b), `VariableRange` (dd), `VariableGrid` (t) | VRR, its range, the grid its refreshes snap to (0 = free timing); false here except in the test mode |
+| `TimingFile` (s) | `/run/utdeck/display-timing` |
+| `RequestCap(d fps, u pid) -> (d cap, d rate, t period, u id)` | the lowest mode the cap divides (within 1 %), the exact cap (45 gives 45.0658 on 90.1315 Hz); held until process `pid` ends (0: until the caller leaves the bus) or `Release(id)`; the newest request wins, the user's rate comes back after the last; no mode fits (28, 48): nothing changes, cap = fps |
+| `Release(u id)` | ends a request |
+| `GetVsync() -> (t vsync, t period, t offset)` | a recent vsync (CLOCK_MONOTONIC ns), the period, the hand-over offset |
+
+The timing file exists only while a request holds the panel, rewritten about once a second (`period_ns`,
+a fresh `vsync_ns`, `offset_ns`); a limiter in the game's process re-reads it each second and snaps each
+deadline to `vsync_ns + offset_ns + k * period_ns`. The offset is item 17's (P / 2 minus 20.25 ms) modulo
+P. While a request holds the panel the service watches the panel's vsync timestamps (only then: the
+watch wakes the service on every refresh) and refines the measured periods: the trimmed mean of
+intervals of one period, smoothed (single measurements spread by about 100 ppm, as the vsync interrupt
+is switched on and off with the compositor; with the file re-read every second that moves the phase by
+0.1 ms at most), kept in `/var/lib/misc/giuliac-display-periods` once the last request ends (no writes
+during a game). A first version that counted gaps of several periods was off by up to 230 ppm.
+
+The test mode (plan step 4): while `/run/giuliac-display-vrr-test` exists (root only), the interface
+reports VRR from 30 Hz to 120.179 Hz on the 8320900 ns grid, and a request runs config 3 with Q-Sync
+mode 3 and OnePlus's 30 Hz minimum (`0x5C00001E`); at release the minimum goes back to 0, Q-Sync off,
+then the mode. The timing file then gives the grid (with free timing, `VariableGrid` 0, a port would
+offer no file: nothing to snap to).
+
+The user's slider while a game holds the panel: the rate is kept (and saved) and set when the last
+request ends, so a game's mode is never changed under it.
+
+Live (2026-11-27; the new script and a combined D-Bus policy bind-mounted from a tmpfs, D-Bus's
+configuration reloaded, the service restarted; gone at the next boot): as phablet, `RequestCap` 45, 30,
+40, 60, 28, 48 gave 45.0658 on config 2, 30.0448 and 60.0897 on config 1, 40.0598 on config 0, 28 and 48
+unchanged; the timing file appeared (0644, root), went away and the panel came back to the user's 120 Hz
+when the holding process ended; an unknown pid was refused before anything was held; a client holding a
+request on the bus released it by `Release` and by leaving. The test mode: during a request the
+connector's `qsync_mode` 1 and `qsync_min_fps` 30, after it 0 and 0, 120 Hz.
+
+The whole chain as UTDeck will use it (`cap-e2e.sh`: `RequestCap` held by the script, then `gltest` with
+the exact cap and `--timing /run/utdeck/display-timing`, the algorithm of the MangoHud patch to come;
+20 s each, slips of one refresh):
+
+| Cap | Mode | Integer cap, free phase (before) | Exact cap, snapped to the timing file |
+| --- | --- | --- | --- |
+| 30 | 60 Hz | 70 of 602 (30 on 120 Hz) | 6 of 601, 0 of 601, 0 of 601 |
+| 45 | 90 Hz | 102 of 900 | 16 of 901, 10 of 902, 12 of 901 |
+| 60 | 60 Hz | | 1 of 1201, 0 of 1201 |
+| 40 | 120 Hz | 19 of 199 (5 s) | 28 of 801, 18 of 802 |
+
+30 and 60 fps are even (0 to 1 %), 45 nearly (1 to 2 %), 40 a little less (2 to 3.5 %, Lomiri's spread
+on the 120 Hz slot). Next: UTDeck's side (a MangoHud limiter patch reading the timing file, and
+`game-run.sh` calling `RequestCap` with the game's process and writing the exact cap as `fps_limit`),
+tested here once UTDeck is installed (item 13).
+
+Image: `ubuntu.img` `5671f640...`, `userdata-ut.img` `e13279d6...` (checked inside it: the service, the
+unit with `RuntimeDirectory=utdeck`, the D-Bus policy; stage 4 item 16's `bluetooth.ko` as before).
+
+### Item 17, UTDeck's side and a phase found per game (2026-11-27)
+
+**MangoHud's limiter random-walks.** UTDeck's MangoHud (v0.8.4, `fps_limit_method=early`) sleeps
+relative to the end of its last sleep, not to absolute deadlines, so its phase against the panel
+wanders even at the exact cap. `vkcube` on Turnip (UTDeck's probe; MAILBOX, as games run), MangoHud
+loaded hidden, `fps_limit=45.0665` from `RequestCap` (`mangohud-run.sh base`): **457 of 1352 frames off
+(34 %)**. So UTDeck got a MangoHud patch: `tools/mangohud-build/patches/0004-fps-limit-on-the-display-s-refresh-grid.patch`
+(in the UTDeck repository): with `UTDECK_DISPLAY_TIMING` naming the timing file, each deadline is the
+last one plus the target, snapped to the nearest `vsync_ns + offset_ns + k * period_ns`, the file
+re-read every 250 ms; no file, the limiter as before. And `tools/ut-probe/game-run.sh` calls
+`RequestCap` with its own process (it waits for the game, so the request lasts as long as the game;
+the reply is cut, so the game's arguments in `"$@"` stay), writes the exact cap as `fps_limit` and
+exports `UTDECK_DISPLAY_TIMING`; no service (other phones): as before. Checked on the phone with the
+block cut out of the script: limit 45 became 45.0609 with the file, 28 stayed 28, off did nothing,
+the panel back at 120 Hz after.
+
+**The best phase depends on the game.** With the patch and the model's offset (7.49 ms at 90 Hz),
+`vkcube` still lost 41 of 270 frames. Swept with its own timing file (`mangohud-sweep.sh`, 6 s each):
+
+| Offset (ms) | 0 | 1.5 | 3 | 4.5 | 6 | 7.5 | 9 | 10.5 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `vkcube` on Turnip through MangoHud, slips of about 270 | 4 | 0 | 0 | 14 | 62 | 143 | 59 | 4 |
+
+The bad zone is centred at 7.5 ms, where `gltest` on the vendor's GLES was cleanest: Turnip's present
+path takes about 5.5 ms longer to reach Lomiri. One offset cannot serve every game, and the client
+cannot see the panel. The service can: it watches the frames retired to the panel
+(`retire_frame_event`) while a request holds a mode.
+
+**The phase search** (`PhaseTuner` in the service): after a warm-up (two 1 s windows in a row with the
+game's frames within 30 % of its cap, at most 15 s; before that the frames are Lomiri's or the game's
+start-up), it sets 8 offsets over one period in turn (the model's first), each for 0.5 s to settle and
+1.2 s to count frames whose interval is not the cap's whole number of refreshes; a window that is not
+the game's at its cap is measured again (up to 3 times). It keeps the offset whose neighbourhood is
+cleanest (each share smoothed 1, 2, 1 with its neighbours: one late frame is already 3 to 5 % of a
+window), then watches 5 s windows and searches again if frames slip clearly more than the search found
+there (3 % and 5 points above, at most every 30 s). About 14 s of mixed phases at a game's start. Two
+earlier versions were worse: one picked the middle of the longest run of windows under 2 % (noisy,
+next to the bad zone), and both counted the first window, before the game runs (85 to 91 % "off" at the
+model's offset, every time).
+
+Also changed: a measured period replaces the one in use only beyond 500 ppm (live measurements sat
+about 130 ppm above the 6 s measurement with the vsync on throughout, and drifted the stored value; a
+port starting from the nominal periods, 1500 ppm off here, is still corrected); a request that no mode
+fits (28 fps) gets no timing file and no search, so its limiter keeps its own timing. The test
+`gltest` re-reads the file every 250 ms too.
+
+After the search (frames 20 s on of 40 s runs; `mangohud-run.sh grid` and `cap-e2e.sh`):
+
+| Client | 30 fps, 60 Hz | 60 fps, 60 Hz | 45 fps, 90 Hz | 40 fps, 120 Hz |
+| --- | --- | --- | --- | --- |
+| `vkcube`, MangoHud with patch 0004 | 2 of 601, 0 of 601 | 1 of 1201 | 17 of 902, 2 of 902 | 2 of 802 |
+| `gltest` (the same algorithm) | | | 10 of 903 | 2 of 802 |
+| `vkcube`, UTDeck's MangoHud as it is (exact cap) | | | 457 of 1352 (whole run) | |
+
+The two clients' bad zones were found where they are (`vkcube` 7.5 to 10.3 ms, `gltest` 10.3 to 0.6 ms at
+90 Hz), and 40 fps on 120 Hz is even now too (with the model's offset: 2 to 3.5 %; with `vkcube` and an
+earlier version of the search: 3 to 21 %). The VRR test mode and the requests' lifetimes as before.
+
+Left for when UTDeck runs here (item 13): a real game through `game-run.sh` with the runtime's MangoHud
+built with patch 0004 (its next runtime release); Steam's own launch (`steam-in-container.sh`) is a
+separate path, not changed yet. The phone's stored periods (written by the test versions) were deleted
+after the tests, so the shipped calibration applies.
+
+Image: `ubuntu.img` `945f3085...`, `userdata-ut.img` `47fedfa3...` (the service as tested last, checked inside
+it; the D-Bus policy and stage 4 item 16's `bluetooth.ko` as before).
+
 ### 18. Level 2: Q-Sync
 
 Goal: during a game the panel refreshes when a frame arrives, between 30 Hz (the panel's Q-Sync
@@ -1137,6 +1354,15 @@ Android build.
   at once and the panel refreshes only per frame, but the TE stays on the 8.33 ms grid.
 - 2026-11-27: item 18: 94 and 72 fps in the frame-driven mode: the TE stays on the 120 Hz grid; no rate off
   it. Even caps come from whole multiples of the panel's rates (30, 36, 40, 45, 60 between 30 and 60).
+- 2026-11-27: item 17 measured: a running client follows a live switch; the panel runs 0.15 % fast
+  (90.131 Hz), so caps must be the measured rate / n; with the rate exact, the limiter's phase decides,
+  as Lomiri commits about 19.5 ms after the swap; the lowest panel rate the cap divides is the better one.
+- 2026-11-27: item 17: the display timing interface (`io.github.alphaliu01.utdeck.DisplayTiming1`, the
+  maintainer's choice of namespace) in item 3's service: measured modes, cap requests held by a process,
+  the timing file for a limiter, a VRR test mode; live, 30 and 60 fps even, 45 within 2 %, 40 within 3.5 %.
+- 2026-11-27: item 17: MangoHud's limiter random-walks (34 % of frames off at the exact cap); UTDeck's
+  MangoHud patch 0004 and `game-run.sh`; the best phase differs per client (5.5 ms between gltest and
+  vkcube), so the service searches it per game; after the search 30, 40, 45 and 60 fps within 0 to 2 %.
 
 ## Sources
 

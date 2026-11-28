@@ -1,0 +1,88 @@
+--- a/tools/ut-probe/gl/gltest.c
++++ b/tools/ut-probe/gl/gltest.c
+@@ -42,6 +42,23 @@
+ static int gles;
+ static int swap_interval = 1;
+ static int flush_first;     /* --flush: glFlush before eglSwapBuffers */
++static long lock_period, lock_n, lock_off; /* --lock: deadlines on the panel's vsync */
++static FILE *dumpf; /* GLTEST_DUMP: each swap's return time (ns) */
++static const char *timing_file; /* --timing FILE: snap deadlines to the display timing file's grid */
++static long long t_period, t_vsync, t_offset, t_read_at;
++static void timing_read(long long now)
++{
++    if (now - t_read_at < 250000000LL) return;
++    t_read_at = now;
++    FILE *f = fopen(timing_file, "r");
++    if (!f) { t_period = 0; return; }
++    char line[128]; long long p = 0, v = 0, o = 0;
++    while (fgets(line, sizeof line, f)) {
++        sscanf(line, "period_ns=%lld", &p); sscanf(line, "vsync_ns=%lld", &v); sscanf(line, "offset_ns=%lld", &o);
++    }
++    fclose(f);
++    t_period = (p > 0 && v > 0) ? p : 0; t_vsync = v; t_offset = o;
++}
+ static double limit_fps;     /* --limit FPS: app-side frame limiter */
+ static int windowed;         /* --windowed: no xdg_toplevel_set_fullscreen */
+ static int use_subsurface;   /* --subsurface: GL into a subsurface over a grey shm buffer */
+@@ -330,8 +347,23 @@
+     printf("swap interval: %d%s", swap_interval, flush_first ? ", glFlush before each swap" : "");
+     if (limit_fps > 0) printf(", limiter %.1f fps", limit_fps);
+     printf("\n");
++    if (getenv("GLTEST_DUMP")) dumpf = fopen(getenv("GLTEST_DUMP"), "w");
++    if (dumpf) setvbuf(dumpf, NULL, _IOLBF, 0);
++    struct timespec pre;
+     struct timespec next;
+     clock_gettime(CLOCK_MONOTONIC, &next);
++    if (lock_period > 0) { /* first deadline: a vsync + offset, later than now */
++        char buf[128] = ""; long long vs = 0;
++        FILE *vf = fopen("/sys/class/drm/sde-crtc-0/vsync_event", "r");
++        if (vf) { if (fgets(buf, sizeof buf, vf)) sscanf(buf, "VSYNC=%lld", &vs); fclose(vf); }
++        long long now = next.tv_sec * 1000000000LL + next.tv_nsec;
++        long long step = lock_n * lock_period, d = vs + lock_off;
++        while (d < now + step) d += lock_period;
++        d -= step; /* the loop adds one step before the first sleep */
++        next.tv_sec = d / 1000000000LL; next.tv_nsec = d % 1000000000LL;
++        limit_fps = 1e9 / (double)step;
++        printf("lock: vsync %lld, step %lld ns, offset %ld ns\n", vs, step, lock_off);
++    }
+     double *ft = calloc(frames + 1, sizeof(double));
+     GLuint prog = program(shader(GL_VERTEX_SHADER, VS), shader(GL_FRAGMENT_SHADER, FS));
+     GLuint vao;
+@@ -356,15 +388,27 @@
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         if (flush_first) p_glFlush();
+         if (limit_fps > 0) { /* sleep to an absolute deadline, like a game's frame limiter */
+-            long step = (long)(1e9 / limit_fps);
++            long step = lock_period > 0 ? lock_n * lock_period : (long)(1e9 / limit_fps);
+             next.tv_nsec += step;
+             while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
++            if (timing_file) {
++                long long d = next.tv_sec * 1000000000LL + next.tv_nsec;
++                timing_read(d);
++                if (t_period > 0) {
++                    long long base = t_vsync + t_offset, k = (d - base + t_period / 2) / t_period;
++                    if (d < base) k = -((base - d + t_period / 2) / t_period);
++                    d = base + k * t_period;
++                    next.tv_sec = d / 1000000000LL; next.tv_nsec = d % 1000000000LL;
++                }
++            }
+             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+         }
++        clock_gettime(CLOCK_MONOTONIC, &pre);
+         if (!eglSwapBuffers(dpy, es)) { fprintf(stderr, "eglSwapBuffers failed at frame %d: 0x%x\n", f, eglGetError()); return 1; }
+         struct timespec ts;
+         clock_gettime(CLOCK_MONOTONIC, &ts);
+         ft[f] = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
++        if (dumpf) fprintf(dumpf, "%lld %lld\n", (long long)pre.tv_sec * 1000000000LL + pre.tv_nsec, (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec);
+     }
+     /* Time between consecutive swaps, skipping the first 30 frames (start-up). */
+     int nf = 0, band[6] = { 0 };
+@@ -395,6 +439,8 @@
+         else if (!strcmp(argv[i], "--interval") && i + 1 < argc) swap_interval = atoi(argv[++i]);
+         else if (!strcmp(argv[i], "--flush")) flush_first = 1;
+         else if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit_fps = atof(argv[++i]);
++        else if (!strcmp(argv[i], "--timing") && i + 1 < argc) timing_file = argv[++i];
++        else if (!strcmp(argv[i], "--lock") && i + 3 < argc) { lock_period = atol(argv[++i]); lock_n = atol(argv[++i]); lock_off = atol(argv[++i]); }
+         else if (!strcmp(argv[i], "--windowed")) windowed = 1;
+         else if (!strcmp(argv[i], "--subsurface")) use_subsurface = 1;
+         else frames = atoi(argv[i]);
