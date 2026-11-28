@@ -615,6 +615,9 @@ Fixes:
   (after `85-android.rules`). The indicator then logs "Can't open /dev/rfkill for use as a
   killswitch backend: Permission denied" and switches BlueZ's `Powered`: BlueZ disconnects the
   links, the HAL and the chip stay up. urfkill, NetworkManager and bluebinder run as root.
+  **Correction (2026-11-27, item 14):** the indicator did not fall back; its toggle did nothing
+  until its own bug was fixed (item 14). The live test below set `Powered` with `busctl`, not
+  through the indicator.
 - `usr/libexec/giuliac/bt-power-watch.py` with `giuliac-bt-power-watch.service` (multi-user)
   reads `/dev/rfkill` events for `bt_power`: when it is blocked (or found blocked at start: flight
   mode at shutdown is restored by systemd-rfkill), it stops bluebinder, which closes the HAL;
@@ -2489,6 +2492,55 @@ After the reboot into `0d0b5222...`: journald with lxc-android-config's `ReadKMs
 registered. At 3 minutes of uptime the journal took 3 lines in 60 s, all from the check itself.
 Failed units: `console-setup` only.
 
+## 14. The Bluetooth toggle (2026-11-27)
+
+The maintainer: turning Bluetooth off in System Settings does nothing; back on the Bluetooth page the
+toggle is on again, and the earbuds stay connected. (stone had a toggle that did not disconnect
+cleanly: `stone-ut/docs/roadmap-release.md` item 13.)
+
+What is seen:
+- `bluetoothctl power off` works and stays off (BlueZ's own power off; `bt-autoconnect` logs "powered
+  off"). So the toggle takes another way.
+- System Settings' toggle is `ayatana-indicator-bluetooth`'s `bluetooth-enabled` action. The
+  indicator's log: "Can't open /dev/rfkill for use as a killswitch backend: Permission denied" at
+  start (item 2's udev rules, as intended), then **"Could not write rfkill event: Bad file
+  descriptor" at every toggle** (20:26, 20:28 twice, 21:00).
+- The cause is the indicator's own (upstream 26.6.1, `src/bluez.vala`): its killswitch field is
+  initialised with `new RfKillSwitch ()`, so it is never null, even when that killswitch could not
+  open `/dev/rfkill` (`is_valid()` false); `main.vala` creates the backend with `new Bluez (null)`,
+  and `try_set_enabled()` only falls back to `org.bluez.Adapter1.Powered` when there is no
+  killswitch. So with `/dev/rfkill` not writable the toggle can never work. Item 2's live test set
+  `Powered` with `busctl`, not through the indicator, so it missed this.
+- stone's case was the other way round: its users could write `/dev/rfkill`, so its toggle blocked
+  rfkill, and the kernel closed `hci0` without an HCI Disconnect (stone's kernel patch 0010). Kernel
+  6.1 does the same (`hci_rfkill_set_block()` → `hci_dev_do_close()` → `hci_dev_close_sync()`: the
+  links dropped on the host side only, `hci_conn_hash_flush()`), and here a block also cuts the chip
+  (`bt_power`). BlueZ's `Powered = false` is the clean way: a mgmt power off disconnects every link
+  first, and the chip and the HAL stay up.
+
+Choice (the maintainer): fix the indicator, rather than undo item 2's rules.
+
+Fix:
+- `tools/ayatana-indicator-bluetooth/ayatana-indicator-bluetooth-0001-bluez-fall-back-to-BlueZ-s-Powered-when-dev-rfkill-cannot-be-opened.patch`:
+  the field starts null; the constructor keeps a killswitch it is given as before, or else its own
+  `RfKillSwitch` only if `is_valid()`. With `/dev/rfkill` writable nothing changes; without it the
+  toggle sets `Powered`. For upstream.
+- `tools/ayatana-indicator-bluetooth/build.sh` (Dockerfile on the cross image): upstream's `26.6.1`
+  tag plus the patch, CMake with Vala (native) and the cross compiler, Ubuntu's hardening flags.
+  Output `overlay/system/usr/libexec/ayatana-indicator-bluetooth/ayatana-indicator-bluetooth-service`,
+  sha256 `c2fbfc2f...`, the same from two builds.
+- The installed package is UBports' `26.6.1-1ubports1` (packaging commit `66ea68e`, not public in
+  a place found). Against its binary: the same linked libraries, the size within 16 bytes, and
+  every `bluez.vala:<line>` message shifted by exactly the patch's 8 lines: UBports' `bluez.vala` is
+  upstream's.
+
+Live (2026-11-27; the binary bind-mounted from a tmpfs, the indicator restarted):
+- Through the indicator's action (`org.gtk.Actions.SetState bluetooth-enabled`): off and on, BlueZ's
+  `Powered` followed, it stayed off, the action's state followed; no rfkill warning.
+- The maintainer, System Settings, the earbuds connected: they disconnected, the toggle stayed off on
+  the page reopened, and they reconnected when Bluetooth went on. Log: 21:14:09 powered off ("were
+  connected: Moondrop Nekocake"), 21:14:14 on, connected at 21:14:19 at the first attempt.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -2647,3 +2699,6 @@ Failed units: `console-setup` only.
   of the script.
 - 2026-11-27: image `272d69a0...`: `vblankoffdelay` 0 from boot, `crtc_event` 0.8 % with the
   screen on; item 13 done.
+- 2026-11-27: item 14: the Bluetooth toggle did nothing (the indicator never fell back to BlueZ's
+  `Powered` when `/dev/rfkill` was not writable); the indicator patched and rebuilt; live, the earbuds
+  disconnect at off and reconnect at on (the maintainer).

@@ -454,6 +454,10 @@ Image: `ubuntu.img` `a3ba62ff...`, `userdata-ut.img` `72d96390...` (checked insi
 Brightness page with the `Loader`, `RefreshRate.qml` and `refresh_rate.py`, the APN database beside them in
 `/usr/share/giuliac/`). To check after its reboot: the section from the installed files, and item 3 done.
 
+After its reboot (2026-11-27): no test mounts left; the installed page loads the section, its back end answers
+`{'available': True, 'rates': [60, 90, 120], 'rate': 120}`; the maintainer: the slider appears and switches.
+**Item 3 done.**
+
 ### 4. The camera cutout
 
 Goal: indicators skip the front camera and the rounded corners (stone release item 16).
@@ -728,6 +732,206 @@ Planned steps (stage6-new-phone.md section 3):
 Hardware safety: only the vendor's own modes and Q-Sync, switched through the vendor's own service;
 panel timings, voltages and the device tree are not changed.
 
+### Q-Sync on this panel (2026-11-27)
+
+Tools: `drmprops.py` (a DRM object's properties through libdrm, as root, read-only: the panel
+connector is 69, its CRTC 199), `retire-watch.py` (the intervals between frames retired to the panel,
+from `/sys/class/drm/sde-crtc-0/retire_frame_event`), `vsync-watch.py` (the panel's TE). The client:
+UTDeck's `gltest` in its game mode (`--interval 0 --limit 47`, MAILBOX-like, no vsync wait) on the
+vendor EGL, which keeps 47.0 fps steadily (432 of 449 frames 20 to 30 ms apart).
+
+- `setQsyncMode(int disp, QsyncMode)` (transaction 39; the proxy writes the display, then the
+  mode): display 0 is the panel (1 gives exception -3); mode 1 (`WAIT_FOR_FENCES_ONE_FRAME`) leaves
+  the connector's `qsync_mode` at 0, **mode 3 (`WAIT_FOR_COMMIT_EACH_FRAME`) sets it to 1**, the
+  kernel's continuous Q-Sync (`SDE_RM_QSYNC_CONTINUOUS_MODE`); mode 0 back to 0. `qsync_min_fps`
+  stays 0 (the driver then uses the panel's 30, `qcom,mdss-dsi-qsync-min-refresh-rate`).
+- The panel (`AA577 P 3 A0020`, DSC command mode) has `qcom,qsync-enable`, a 30 Hz minimum, and OnePlus's
+  ADFR (`oplus,adfr-config = <0xe51>`, its high-precision modes on). In command mode the driver's
+  Q-Sync widens the tear check's window (`_get_tearcheck_cfg`, OnePlus's ADFR can replace its minimum,
+  "osync window"); the panel's own TE keeps its beat.
+- **Config 0 (`sdc_fhd_120`)**: Q-Sync off and mode 3 give the same: frames retired 25.0 ms (131) and
+  16.5 ms (104) apart, so 2 and 3 refreshes in turn, the usual judder of 47 fps on 120 Hz; the TE at
+  8.32 ms. Q-Sync has no visible effect.
+- **Config 3 (`oplus_fhd_120`, the second 120 Hz config)**: the one timing with an "osync" table
+  (`oplus,adfr-osync-hw-stabilize-frame-config-table = <120 90 60>`) and a minimum-rate table of
+  120 and 30. Q-Sync off: the same as config 0. **Q-Sync mode 3: frames retired 8.5 ms (142) and
+  41.5 ms (92) apart**, 47 a second on average: Q-Sync changes the timing here, but in pairs, worse
+  than the fixed grid. The TE still at 8.32 ms. Not understood yet (what `retire_frame_event` marks in
+  this mode, whether Lomiri's composition pairs frames, what OnePlus's framework also sets: the
+  connector's `high_precision_fps` stayed 0).
+- OnePlus's ADFR tables (timing `sdc_fhd_120`): high-precision rates 120, 90, 72, 60; idle minimum
+  rates 120, 60, 30, 20, 10, 1 (`/sys/kernel/oplus_display/min_fps` reads 1, `adfr_config` 0xe51).
+  Fixed steps, not a variable rate.
+- The phone was put back to config 0, Q-Sync off (the service: 120).
+
+Tracing config 3 with Q-Sync (2026-11-27; the display driver's own event log, `sde_evtlog` in the
+trace buffer, 3 s with the 47 fps client; `sde-analyze.py` on the PC):
+
+| | Config 0, Q-Sync off | Config 3, Q-Sync mode 3 |
+| --- | --- | --- |
+| Kickoffs (`sde_encoder_phys_cmd_trigger_start`) | about 21 ms apart (19.5 to 23) | spread, 11.5 to 32 ms |
+| Transfers into the panel (`wr_ptr_irq`) | 25.0 ms (77), 16.5 ms (61) | **8.5 ms (82), 41.5 ms (52)** |
+| The panel's TE (`te_rd_ptr_irq`) | 8.5 / 8.0 ms only | **8.5 ms (107), 33.5 ms (53)** |
+| Transfer after the last TE | 8 ms (all) | 8 ms (85), 33 ms (53) |
+
+So in config 3 with Q-Sync **the panel does vary its own refresh**: with no new frame it waits up to
+its 30 Hz minimum (33.5 ms). But a frame kicked off while it waits is not sent until that timeout;
+the next one follows 8.5 ms later: the pairs. The reason, from the driver: in OnePlus's mode (OA,
+`h_skew` `OPLUS_ADFR`), the window in which an early frame may go out comes from the connector's
+`qsync_min_fps` property (`CONNECTOR_PROP_ADFR_MIN_FPS`, read by `oplus_adfr_set_osync_params`);
+at 0, as here, the driver closes the window at once ("close osync window at once when osync min fps
+is 0"). (The expected present time, `EPT`, is not used for command mode with Q-Sync.)
+
+Who sets `qsync_min_fps` on Android: the composer. Its DRM layer (`libsdedrm.so`, "Setting Qsync min
+fps %d", "Setting high_precision_fps %d") and core (`libsdmcore.so`: `OPlusSetQSyncMinFps`,
+`OPlusSetHighPrecisionFps`, `OPlusIsQSyncMinFpsForAuto`, "VRR + update qsync mode %u minfps") have
+OnePlus's code for it. And the composer service gates OnePlus's mode: in its config update, for each
+config the vendor marks as OA (`g_oplus_adfr_panel_modes[i] == 2`), it reads
+`persist.oplus.display.vrr.adfr`; if the property cannot be read or is 0, it logs "Get config is OA
+mode, no support in GSI, skip it" and leaves the config out. On ColorOS the property is presumably
+set; under crDroid (a "GSI" to the composer) it is not (`getprop`: absent). Next: set it and restart
+the composer (it is read when the display is created), then repeat the trace.
+
+With the switch (2026-11-27; the maintainer agreeing: `setprop persist.oplus.display.vrr.adfr 1` in the
+container, lightdm stopped, the composer service `vendor.qti.hardware.display.composer` stopped and
+started, lightdm started): the composer logged "persist.oplus.display.vrr.adfr: 1, ret = 0",
+"num_configs = 4". The same trace (config 3, Q-Sync mode 3, 47 fps): **the same pairs** (transfers
+8.5 / 41.5 ms, TE 8.5 / 33.5 ms), `qsync_min_fps` still 0. The switch only lets the composer take the OA
+config; the minimum has to be given.
+
+How the minimum is given: the composer's `sdm::DisplayBuiltIn::SetQSyncModeLocked(QSyncMode)`
+(`libsdmcore.so`) reads the top byte of the value: `0x5C` = the low 24 bits are the Q-Sync minimum rate
+(`OPlusSetQSyncMinFps`, "VRR + qsync minfps change to"), `0x5A` = a high-precision rate
+(`OPlusSetHighPrecisionFps`), anything else an ordinary Q-Sync mode. The vendor service's
+`setQsyncMode` passes the value through. So `setQsyncMode(0, 0x5C00001E)` (minimum 30): the connector's
+**`qsync_min_fps` = 30**, and the trace (config 3, Q-Sync mode 3, 47 fps):
+
+| | Minimum 0 (window closed) | Minimum 30 |
+| --- | --- | --- |
+| Transfer after kickoff | 7 ms (53), 25 to 31 ms (29) | **0 ms (118 of 134)** |
+| Transfers (`wr_ptr`) | 8.5 ms (78), 41.5 ms (50) | **20 to 24 ms** (each frame) |
+| Retire fence | 8.5 / 41.5 ms | **20 to 24 ms** |
+| The panel's TE | 8.5 ms (86), 33.5 ms (51), 8.0 ms (43) | **25.0 ms (75), 16.5 ms (55)**: 134 in 3 s |
+
+So OnePlus's frame-driven mode works: every frame goes to the panel the moment it is ready, and the
+panel refreshes only when a frame arrives (about 45 times a second instead of 120). But the TE still
+falls on the 8.33 ms grid (16.5 or 25 ms apart): if the TE marks when the panel shows the new frame,
+a 47 fps game is still shown 2 and 3 refreshes in turn, as without Q-Sync; what it gains then is
+fewer refreshes (power), not even frames. Open: whether the TE is the panel's real scan start in this
+mode (a visual comparison, or a camera, decides), and whether OnePlus's high-precision rates (`0x5A`)
+give a finer grid.
+
+State afterwards: config 0, Q-Sync off (`qsync_min_fps` 0, `qsync_mode` 0); the switch
+`persist.oplus.display.vrr.adfr` stays 1 for now (to be kept or cleared with the maintainer).
+
+Is the panel's refresh tied to its 120 Hz grid in this mode? (2026-11-27; the maintainer's idea: if 47
+is possible, 94 is too, so every frame would be shown for exactly 2 refreshes.) The same setup
+(config 3, Q-Sync mode 3, minimum 30), the client at 94 and 72 fps:
+
+| Client | Frames sent (`wr_ptr`) | The panel's TE |
+| --- | --- | --- |
+| 94 fps (10.6 ms) | 8.5 ms (133), then 9 to 16 ms | 8.5 / 8.0 ms (202), 16.5 / 17.0 ms (77) |
+| 72 fps (13.9 ms) | 13.5 to 16 ms | 16.5 ms (117), 8.0 / 8.5 ms (67) |
+| 47 fps (above) | 20 to 24 ms | 25.0 ms (75), 16.5 ms (55) |
+
+Every TE interval is a multiple of 8.33 ms: **the panel only skips refreshes; the ones it makes stay on
+its 120 Hz grid.** So no rate off the grid, neither 47 nor 94. The idea holds in its other form: a cap
+is even when one of the panel's own rates is a whole multiple of it, each frame then shown for a fixed
+number of refreshes:
+
+| Panel rate | Even caps (refreshes per frame) |
+| --- | --- |
+| 120 Hz | 120 (1), 60 (2), 40 (3), 30 (4), 24 (5), 20 (6) |
+| 90 Hz | 90 (1), 45 (2), 30 (3), 18 (5) |
+| 72 Hz (OnePlus's high-precision rate, `0x5A` marker, not tried yet) | 72 (1), 36 (2), 24 (3), 18 (4) |
+| 60 Hz | 60 (1), 30 (2), 20 (3), 15 (4) |
+
+Between 30 and 60: 30, 36 (72 Hz), 40 (120 Hz), 45 (90 Hz) and 60 are even. That is level 1 (item 17)
+with the multiplier: the service picks the highest panel rate that is a whole multiple of the cap, for
+as long as the game runs. The frame-driven mode (config 3 with a minimum) may still lower the power in
+games (the panel refreshes about once per frame), to be measured.
+
+Where the grid comes from (2026-11-27, the maintainer's question):
+- **The panel, not the stack.** The 8.33 ms grid is in the panel's own TE, read in the kernel driver;
+  nothing above the kernel (Mir, Lomiri, libhybris, Halium) touches that signal. OnePlus's own tables
+  follow the same rule: idle minimum rates 120, 60, 30, 20, 10, 1 (timing `sdc_fhd_120`) and 90, 45,
+  30, 15, 10, 1 (`sdc_fhd_90`), whole divisions of the base rate, written by OnePlus for ColorOS. So
+  the same panel on ColorOS refreshes the same way. In command mode the panel holds the frame in its
+  own memory and scans it on its own clock; its "variable refresh" skips scans (120/n), it does not
+  move them (an inference from these numbers and from how such panels usually work).
+- **What was software, and is solved**: the pairs (OnePlus's osync minimum not set, which OnePlus's
+  framework sets on ColorOS; given here through the vendor service).
+- **Another phone**: Qualcomm's Q-Sync was made mainly for video-mode panels, where the display
+  controller makes the timing and stretches the blanking between frames, so a frame can be shown at
+  any moment between the minimum and maximum rate. To look for: `dsi_video_mode` with
+  `qcom,qsync-enable` and a Q-Sync minimum in the device tree, the same display config service, and
+  then this item's measurement (TE intervals following the frames, not whole multiples of the base
+  period). Our stack would not be in the way: Mir sends each frame the moment it arrives. OLED flicker
+  or brightness shifts at low rates may still limit a panel's usable range.
+
+### VRR-ready without a VRR panel (2026-11-27, the maintainer's question)
+
+The panel stops this phone from showing frames off the grid; it does not stop the stack, nor UTDeck,
+from being ready for phones that can. What each layer needs, and how far it is tested here:
+
+| Layer | State | Tested here |
+| --- | --- | --- |
+| Panel | per device; grid-locked on this one | yes (this item) |
+| Vendor control (Q-Sync, its minimum) | `setQsyncMode` mode 3; OnePlus's `0x5C` minimum | yes |
+| Mir: a frame committed the moment it arrives | yes: 0 ms from kickoff to transfer in the frame-driven mode | yes, up to the panel's own timing |
+| Mir's rate watch (patch 0001) | ignores varying intervals by design | by design; one check with Q-Sync on to do |
+| Qt's animations | timer mode on uneven frames, real speed (step 3) | yes |
+| UTDeck's presentation | no vsync wait, the limiter paces (UTDeck's defaults) | yes (item 10) |
+| UTDeck's limiter policy | needs the phone's capabilities | not yet |
+
+Plan:
+1. **A capability interface, not a giuliac-only one** (item 17): the service reports its rates, whether
+   it has variable refresh and its range, and how refreshes behave (free timing, or a fixed grid with
+   skipped refreshes, as here); UTDeck chooses from that, never from the phone model. This port is the
+   reference implementation, under a neutral bus name, so other ports can offer the same.
+2. **Back ends per vendor**: the Mir patches and the qtubuntu fix are generic (every Halium port); the
+   service's back end is Qualcomm's `IDisplayConfig` (other Qualcomm phones), OnePlus's minimum marker
+   OnePlus's own; other SoC vendors need their own.
+3. **UTDeck's limiter, two paths**: with variable refresh, any cap from the minimum to the maximum is
+   even (1 fps steps), and below the minimum each frame is presented 2 or 3 times (the maintainer's
+   multiplier); without it, the even caps from whole multiples of the panel's rates (snapped, or the
+   others marked uneven).
+4. **Testing the VRR path here**: a test mode in which the service reports variable refresh while the
+   phone runs the frame-driven mode, so UTDeck's VRR logic and the whole chain run for real and only
+   the panel quantizes. The last step (how it looks) needs a VRR panel: stone's (video mode) is to be
+   checked for `qcom,qsync-enable` (`/sys/firmware/fdt`) when it is connected.
+
+stone checked (2026-11-27, read-only over adb: `/sys/firmware/devicetree/base`, world-readable; its
+`/sys/firmware/fdt` is root-only and sudo asks for a password over adb): the active panel
+(`msm_drm.dsi_display0=qcom,mdss_dsi_m17_38_0c_0a_fhdp_dsc_vid`, "xiaomi m17 38 0c 0a fhd dsc video dsi
+panel") is `dsi_video_mode`, but declares **no Q-Sync** (no `qcom,qsync-enable`, no Q-Sync minimum, in
+the panel node or its one timing); it has dynamic FPS only (`qcom,dsi-supported-dfps-list`,
+`qcom,mdss-dsi-pan-enable-dynamic-fps`: 120 and 60) and dynamic DSI clocks. The only Q-Sync nodes in its
+device tree are Qualcomm's reference panels (`qcom,mdss_dsi_sharp_qsync_*`), which stone does not use.
+So stone cannot be the VRR test device either; the last step waits for a phone whose panel declares
+Q-Sync. (A first `find /proc/device-tree` found nothing: `find` does not follow that symlink.)
+
+The Nothing Phone (1) probed (2026-11-27, read-only over adb; UBports' port `Spacewar`, not ours;
+kernel `5.4.289-qgki`, Ubuntu Touch on 24.04, vendor Android 11):
+
+| | Nothing Phone (1) |
+| --- | --- |
+| Panel | Visionox RM692E5 (`qcom,mdss_dsi_rm692e5_visionox_amoled_120hz_cmd`), **command mode** |
+| Modes | 60, 90, 120 Hz (`1080x2400x{60,90,120}cmd`), `qcom,dynamic-mode-switch-enabled` |
+| Q-Sync | **not declared** (no `qcom,qsync-enable`, no minimum) |
+| Running at | **60 Hz** (panel vsync 16.73 ms; `mirout`: `1080x2400 60.00`), no switch (the maintainer) |
+| Mir platform | `mir1-platform-graphics-android2-16` 1.8.0, stock `146cf674...`: **the same build as here and stone's** |
+| qtubuntu | `qtubuntu-android` 0.66 `b4f0209`: **the same** (step 3's bug too, seen only at 120 Hz) |
+| Vendor display config | HIDL `vendor.display.config@2.0` (stone's interface), not this phone's AIDL one |
+
+So it is where this phone was before item 3: Mir knows only the mode it starts in (60 Hz). Mir patches
+0001 and 0002 and the qtubuntu fix apply unchanged; the service would need a second back end for the
+HIDL `vendor.display.config@2.0` (stone's `display-mode.py` talks it); everything above the back end
+(the D-Bus interface, the slider) is the same. No VRR (command mode, no Q-Sync): at best the same
+switching and even caps. Three phones, two vendor interface generations, one Mir and qtubuntu build:
+the case for generic layers with per-vendor back ends, and for the Mir and qtubuntu changes going
+upstream (UBports), where every port gets them.
+
 ## Part E: X11
 
 ### 19. Xwayland with libhybris glamor
@@ -924,6 +1128,15 @@ Android build.
   rate kept through screen off and on (the maintainer); back to 120.
 - 2026-11-27: item 3, step 4: the refresh rate slider in System Settings > Brightness (live: snaps to 60,
   90, 120 and switches at once, the maintainer).
+- 2026-11-27: image `a3ba62ff...`: the slider from the installed files (the maintainer); item 3 done.
+- 2026-11-27: item 18: Q-Sync through the vendor service (mode 3 sets the connector's `qsync_mode`) has no
+  visible effect in config 0; in config 3 (`oplus_fhd_120`, OnePlus's osync timing) it changes the frame
+  timing, but in pairs (8.5 / 41.5 ms for 47 fps); not understood yet.
+- 2026-11-27: item 18: the pairs explained (OnePlus's osync window closed: `qsync_min_fps` 0); the minimum is
+  given through the Q-Sync value itself (`0x5C` marker, `setQsyncMode(0, 0x5C00001E)`): frames then go out
+  at once and the panel refreshes only per frame, but the TE stays on the 8.33 ms grid.
+- 2026-11-27: item 18: 94 and 72 fps in the frame-driven mode: the TE stays on the 120 Hz grid; no rate off
+  it. Even caps come from whole multiples of the panel's rates (30, 36, 40, 45, 60 between 30 and 60).
 
 ## Sources
 

@@ -1,0 +1,57 @@
+From ce79fe593e4e9924f9576c721a63389bf46728b2 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 21:10:01 -0500
+Subject: [PATCH] bluez: fall back to BlueZ's Powered when /dev/rfkill cannot
+ be opened
+
+The Bluez backend's killswitch field was initialised with a new
+RfKillSwitch, so it was never null, even when that killswitch could not
+open /dev/rfkill (is_valid() false). try_set_enabled() only uses
+org.bluez.Adapter1's Powered when there is no killswitch, so on a
+system where the user cannot write /dev/rfkill the toggle did nothing:
+every attempt logged "Could not write rfkill event: Bad file
+descriptor", the adapter stayed powered and the switch flipped back.
+
+Keep our own RfKillSwitch only when it is valid. When /dev/rfkill is
+writable nothing changes; when it is not, the toggle now powers the
+adapter off and on through BlueZ, which also disconnects the connected
+devices cleanly first.
+
+Seen on the OnePlus Ace 5 (Ubuntu Touch 24.04-2.x), whose port makes
+/dev/rfkill read-only for users because blocking every Bluetooth rfkill
+switch there also cuts the chip's power behind the Android HAL.
+---
+ src/bluez.vala | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/bluez.vala b/src/bluez.vala
+index 353b1a2..431dbde 100644
+--- a/src/bluez.vala
++++ b/src/bluez.vala
+@@ -36,7 +36,7 @@ public class Bluez: Bluetooth, Object
+     set { _powered = value; update_enabled(); }
+   }
+ 
+-  private KillSwitch killswitch = new RfKillSwitch ();
++  private KillSwitch? killswitch = null;
+ 
+   private DBusConnection bus = null;
+ 
+@@ -67,6 +67,14 @@ public class Bluez: Bluetooth, Object
+         killswitch.notify["blocked"].connect (() => update_enabled());
+         update_enabled ();
+       }
++    else
++      {
++        /* Our own rfkill killswitch, only if /dev/rfkill could be opened: without
++           one, try_set_enabled() sets BlueZ's Powered instead */
++        var rfkill = new RfKillSwitch ();
++        if (rfkill.is_valid ())
++          this.killswitch = rfkill;
++      }
+ 
+     name_watch_id = Bus.watch_name(BusType.SYSTEM,
+                                    BLUEZ_BUSNAME,
+-- 
+2.53.0
+
