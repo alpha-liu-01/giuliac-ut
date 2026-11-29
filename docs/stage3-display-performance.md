@@ -1063,6 +1063,67 @@ BlueZ's or the kernel's log. Reconnected: 30 s untouched, still connected; then 
 So opening and closing the node does not drop the pad; the first drop was the clone's own (to watch
 if it repeats). The keyboard check waits for a keyboard to pair.
 
+### Item 12: a CPU floor in a user's own cgroups (2026-11-29, UTDeck's port item P11)
+
+UTDeck's stage 6.2 (in its repository) wants the boost as a floor on the game's own systemd scope
+instead of a `uclamp_min` on each thread through `Boost1`: `cpu.uclamp.min` (the lowest utilization the
+scheduler assumes for a group's tasks, so the lowest clock it asks the governor for) written once, and
+inherited by every process the game starts. phablet may write the file in the game's scope, but the
+floor was never applied: a process in it kept `effective uclamp.min 0` in `/proc/<pid>/sched`.
+
+Why: a group's effective floor is the lower of its own and its parent's, up to the root, and the
+kernel raises a task's floor to its group's effective one (`uclamp_tg_restrict` in
+`kernel/sched/core.c`). Read from the phone (kernel 6.1.175, systemd 255, cgroup v2 with `cpu` delegated
+to the user's manager):
+
+| Group | `cpu.uclamp.min` | the file's owner | processes directly in it |
+| --- | --- | --- | --- |
+| `user.slice` | 0.00 | root | none |
+| `user.slice/user-32011.slice` | 0.00 | root | none |
+| `user.slice/user-32011.slice/user@32011.service` | 0.00 | root | none |
+| `.../user@32011.service/app.slice` | 0.00 | phablet | none |
+
+The third is root's although the group is the user's: systemd's delegation gives the user what is below
+it, not the group's own settings. Every group below the four also had 0.
+
+Live (the values written by hand, back to 0 after; the cgroup filesystem is in memory, so nothing
+outlives a reboot), a test scope with a floor of 50 % and a `sleep` in it:
+
+| Floors above the scope | the scope's process |
+| --- | --- |
+| all 0 | `effective uclamp.min 0` |
+| the three root groups `max`, `app.slice` 0 | 0 |
+| the three root groups and `app.slice` `max` | 512 (50 % of 1024) |
+| `app.slice` back to 0 | 0 |
+
+A new scope with no floor of its own still read 0 with all four at `max`, and the login sessions'
+scopes (root's, under `user-32011.slice`) kept 0. So lifting the groups above allows a floor below and
+boosts nothing by itself, since no process sits directly in them (cgroup v2 allows processes only in
+the leaves once a controller is enabled below) and every new group starts at 0.
+
+The fix, [zz-giuliac-uclamp.conf](../overlay/system/usr/lib/systemd/system/user@.service.d/zz-giuliac-uclamp.conf):
+a drop-in on `user@.service` (each user's own systemd) whose `ExecStartPre` runs as root (the `+`
+prefix) and writes `max` to `user.slice`, `user-<uid>.slice` and `user@<uid>.service` before the user's
+manager starts, so every user and every login gets it, as those groups are made again. A failure (a
+kernel without the files) is ignored (the `-` prefix) and does not stop the login. systemd has no
+setting for these files and never writes them, so the value stays. `cpu.uclamp.max` stays `max`, as it
+is. Checked on the phone with a runtime copy of the drop-in: systemd reads it with the uid in place of
+`%i`, and a throwaway unit showed its `$$` reaching the shell as one `$`. It runs for real from the
+next boot.
+
+`app.slice` is phablet's and is made by the user's manager after this drop-in has run, so it is
+UTDeck's to lift, with the game's scope (phablet may write both). Hardware safety: a floor only asks
+the governor for a higher clock within the vendor's frequency table and caps, as `Boost1` does; the
+thermal rules still lower the allowed maximum. Until this image is in, UTDeck keeps `Boost1`.
+
+To check after the next image: the three groups at `max` from boot, every group below them at 0, and
+a floor written in a test scope (with `app.slice` lifted) applied to its process.
+
+Image `36966149...` (2026-11-29): the boot log as before (no new errors). The drop-in's line ran
+(exited, status 0), the three groups read `max` from boot, and the 9 groups below them 0; Lomiri and
+PulseAudio kept `effective uclamp.min 0`. A test scope with a floor of 50 %: 0 with `app.slice` at 0,
+512 with `app.slice` at `max` (written as phablet), 0 again after (put back).
+
 ### 13. UTDeck's runtime and app
 
 Goal: UTDeck installed as on the other phones: the runtime (Wine, FEX, Box64, DXVK, VKD3D-Proton),
@@ -1784,6 +1845,11 @@ Android build.
 - 2026-11-28: item 12 (UTDeck's P8): game controllers' raw HID nodes (`hid-sony`, `hid-playstation`,
   `hid-nintendo`, `hid-steam`) opened to the seat's user with a udev rule; live, Wine takes the
   DualShock 4 clone through hidraw, but then not in XInput, so UTDeck's SDL path and patch 0028 stay.
+- 2026-11-29: item 12 (UTDeck's P11): a CPU floor in a user's own cgroups was capped at 0 by three root
+  groups above them; a `user@.service` drop-in sets their `cpu.uclamp.min` to `max` as each user's
+  manager starts; live, a 50 % floor in a test scope applied (512) once `app.slice` was lifted too.
+- 2026-11-29: image `36966149...`: item 12's floor drop-in from boot, the three groups at `max`, those below
+  at 0; a test scope's 50 % floor applied (512) with `app.slice` lifted by phablet.
 
 ## Sources
 
