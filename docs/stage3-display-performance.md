@@ -458,6 +458,41 @@ After its reboot (2026-11-27): no test mounts left; the installed page loads the
 `{'available': True, 'rates': [60, 90, 120], 'rate': 120}`; the maintainer: the slider appears and switches.
 **Item 3 done.**
 
+### Item 3: a black screen after a wake (2026-11-28)
+
+The maintainer: the screen stays completely black; USB connects and the fingerprint glow shows, nothing
+else responds (seen the day before too). Seen live in that state: the panel on (`dpms` On, backlight 866),
+vsync events still coming, but the last frame retired to the panel 204 s earlier, at the moment of a
+wake (power key at 1215.67 s; the last retired frame 1215.93 s); Lomiri, Mir's system compositor (its
+`Mir/Comp` thread) and the composer's worker threads all waiting on futexes. The system compositor's log
+(`/var/log/lightdm/unity-system-compositor.log`): "the composer asked for a redraw", then patch 0002's
+"redraw requested: restarting the compositor" and a new GL renderer, and nothing after: the restart a
+minute earlier had ended with "New display configuration", this one never did.
+
+Patch 0002 restarted Mir's compositor on every redraw request from the composer, and the composer asks
+for one each time it turns the panel on: of 17 requests in that boot, 4 came 10 to 50 ms after a power
+key press, 2 after the display service's mode switches (what the patch is for), 3 without a visible
+cause; 16 restarts, one of which (at a wake) hung. On a wake Mir composes anyway, so the restart is not
+needed there.
+
+Fix (patch 0002, `tools/mir-android2-platform/mir-android2-platform-0002-...patch`, rebuilt: module
+`fc921e4d...`, was `60769f0e...`): `configure_locked` notes when it changes the primary display's power
+mode (before it calls the composer, which asks for the frame while turning the panel on), and
+`on_refresh` does not answer requests within 1.5 s of that ("the composer asked for a redraw while the
+display's power changed: not needed"); otherwise as before (at most every 250 ms). The time is an atomic,
+so the composer's callback takes no lock for it.
+
+Live (lightdm stopped, the module bound from a tmpfs of its own, lightdm started; the phone came back
+from the black screen with it): `tools/phone-debug/wake-test.py` presses a virtual power key (uinput;
+every key device is a logind power switch here) 30 times off and on and checks the panel after each wake:
+**30 of 30 wakes with new frames**; 30 redraw requests, all 30 skipped, no compositor restart (before:
+a restart at each). (repowerd's `setScreenPowerMode` answers false and changes nothing, so it cannot
+drive such a test.) A mode switch on a still screen still reaches the panel: a 30 fps cap request
+(60 Hz) moved the vsync from 8.32 to 16.64 ms with a new frame retired, back to 8.32 ms at release, one
+compositor restart for each switch.
+
+Image: `ubuntu.img` `717162ce...`, `userdata-ut.img` `fa75c066...` (the module checked inside it).
+
 ### 4. The camera cutout
 
 Goal: indicators skip the front camera and the rounded corners (stone release item 16).
@@ -465,6 +500,41 @@ Goal: indicators skip the front camera and the rounded corners (stone release it
 Planned steps: take `config_mainBuiltInDisplayCutout` from the vendor's framework overlay, turn it
 into `DisplayCutoutsCollapsed` and `DisplayCutoutsExpanded` rectangles in physical pixels in
 `OP5D2BL1.yaml`, test with `device-info get` and a restart of Lomiri, as stone did.
+
+### Item 4: the top panel and the camera (2026-11-28)
+
+The maintainer: the top bar is at about 65 % of the right height. Lomiri's default panel is 3 grid
+units, 84 px at `GridUnit: 28`; `OP5D2BL1.yaml` set none of the cutout keys (stone's release item 16:
+`CollapsedPanelHeight`, `DisplayCutoutsCollapsed`, `DisplayCutoutsExpanded`, in physical pixels).
+
+The values, from OnePlus's framework overlay `/odm/overlay/OPlusFrameworksResTarget.apk` (its
+`resources.arsc` read with a small parser; the device's own overlay from crDroid and the other
+framework overlays have none of them):
+
+| Resource | Value | On this panel (1264 x 2780, 3.5 px per dp, 361 dp wide) |
+| --- | --- | --- |
+| `status_bar_height_portrait` | 40 dp (default), 35.56 dp (sw320dp), 40 dp (sw360dp), 45.67 dp (sw411dp) | sw360dp applies: 140 px |
+| `config_mainBuiltInDisplayCutout` | `M 0,79 M -35,79 A 35,32 0 1,0 35,79 A 35,32 0 1,0 -35,79 Z` (pixels: no `@dp`) | an ellipse 70 x 64 px centred at x 632, y 79: x 597 to 667, y 47 to 111 |
+| `config_mainBuiltInDisplayCutoutRectApproximation` | `M -38,0 L -38,140 L 38,140 L 38,0 Z` | x 594 to 670, y 0 to 140 |
+| `rounded_corner_radius` | 115 px | |
+
+So Lomiri's 84 px is 60 % of Android's 140 px. In `OP5D2BL1.yaml`: `CollapsedPanelHeight: 140`;
+collapsed cutouts `0 0 32 140` (the left corner: r - sqrt(r^2 - (r - h/4)^2) = 32 for r 115, h 140),
+`591 0 82 140` (the camera with 6 px either side, stone's tighter cutout, after a wider one let a wider
+indicator jump left of it), `1240 0 24 140` (the right corner narrower, only the clock there); expanded
+the same at 196 px (7 grid units), both corners 32 px.
+
+Live (the yaml bound from a tmpfs over `/etc/deviceinfo/devices/OP5D2BL1.yaml`, `lomiri-full-greeter`
+restarted): `device-info get` returns the three keys, and Lomiri loads `Panel/WithCutouts`. Its log
+says `Panel/WithCutouts/LomiriPanel/graphics/rectangular_dropshadow.sci` cannot be opened: the panel's
+QML asks for it next to itself, the package has it only in `Panel/graphics/` (Lomiri's own packaging,
+the same on stone; only the menus' drop shadow).
+
+The maintainer: 140 px looks a bit too tall; 128 px. So `CollapsedPanelHeight: 128` and the collapsed
+cutouts at 128 px: `0 0 35 128` (the left corner by the same estimate, wider as the icons sit closer to
+the curve), `591 0 82 128` (the camera ends at 111 px), `1240 0 24 128`; the expanded ones unchanged.
+
+Image: `ubuntu.img` `4dff2b29...`, `userdata-ut.img` `d4a552c6...` (the yaml checked inside it).
 
 ### 5. Mir and idle vsync (open from stage 4, item 13)
 
@@ -498,6 +568,183 @@ Planned steps:
    clusters, the GPU, the NSP (the NPU) and the skin.
 2. A small selector (a script or `giuliac-thermal`), with only the vendor's own profiles.
 3. UTDeck's sampler and boost read this phone's cluster names and sensors (item 12).
+
+### 23. Thermal throttling: the phone gets far too hot (2026-11-28, the maintainer)
+
+Goal: the phone throttles on its surface temperature as OnePlus made it to, so it never gets as hot as
+it does now. The maintainer: in Stray the phone does not seem to throttle at all, and it really should
+not get that hot; the port's issue, not UTDeck's. Seen (item 12's session): the CPU sensors 79 to 94 °C,
+the GPU 86 °C, `skin-msm-therm` 63 then 69 °C, the battery 49 °C, with only one cooling step (cpu7) ever
+active.
+
+What throttles on this phone, read-only (2026-11-28):
+
+- **The kernel's own trips are last-resort limits.** The CPU zones (for example `cpu-1-2-0`) pause cores
+  at 108 and 110 °C (`thermal-pause-*`, `cpu-hotplug*`); `gpuss-0` lowers the GPU at 95 °C; `xo-therm`
+  takes cores offline at 78 and 80 °C. `skin-msm-therm` showed trips at 50 and 60 °C, but its only bound
+  cooling device is `gpu-dump-skip-cdev` (a debugging aid, not a limit); neither is a throttling
+  threshold (see "The skin sensor's trips" below).
+- **Qualcomm's `thermal-engine-v2` runs with no device policy.** `/vendor/etc/thermal-engine.conf` is
+  empty ("File empty by default"), so it uses its built-in configuration (`thermal-engine-v2 -o`, 944
+  lines): shutdown rules at 115 °C (`VIRTUAL-*-TJ-SHUTDOWN`), `CHARGE-SKIN-MONITOR` (charging reduced
+  above 51 °C on `skin-msm-therm`), and copies of the kernel's zones. Nothing throttles the CPU or GPU on
+  the surface temperature.
+- **OnePlus's own throttling is the missing piece.** The vendor has it ready: `horae_shell_temp.ko`
+  takes the phone's estimated surface temperatures through `/proc/shell-temp` (world-writable, "ID
+  TEMPERATURE", for `SHELL_FRONT`, `SHELL_FRAME`, `SHELL_BACK`) and makes them the thermal zones
+  `shell_front`, `shell_frame`, `shell_back`; `oplus_ipa_thermal.ko` (which depends on it) runs the
+  kernel's power budget governor (IPA, `power_allocator`: it shares a power budget among the CPU and GPU
+  to hold a target temperature) on them. Here the three zones are disabled and read 0 °C, and their
+  budget files (`sustainable_power`, `k_po`, `k_pu`, `k_i`, `k_d`) answer with I/O errors: nothing has
+  configured or fed them. On ColorOS that is OnePlus's daemon `horae`, with its encrypted configuration
+  (`/odm/etc/horae/horae_target.conf`, present here, and per-SoC files on the system side).
+- **Why it is missing: the port's system image.** horae is a system-side program
+  (`/system_ext/bin/horae`, `/system_ext/etc/horae/*.conf`, `/system_ext/etc/init/horae.rc`, started when
+  `persist.sys.horae.enable` is 1). This port's Android system image is Halium's generic one
+  (`lineage_halium_arm64-userdebug`), not crDroid's, so it lacks it; crDroid 12.12's own `system_ext`
+  (from the release's `payload.bin`) has all of it (`bin/horae`, `horae.conf`, `horae_SM8650.conf` and
+  three other SoCs' files, `horae.rc`, and `persist.sys.horae.enable=1` in its `build.prop`). LineageOS
+  ships the same for the OnePlus 12 family (`sm8650-common`: horae, its configurations, `horae.rc`,
+  `persist.sys.horae.enable=1`).
+
+What horae needs, checked against this port's system image: most of its libraries are there; six come
+from crDroid's `system_ext` (`vendor.oplus.hardware.performance-V1-ndk`, `charger-V1-ndk`,
+`displaypanelfeature@1.0` and `-V1-ndk`, `libostatslog`, `libprotobuf-cpp-lite-21.7`), one from crDroid's
+system (`android.hardware.health-V1-ndk`), and `libostatslog` needs statsd's `libstatspull` and
+`libstatssocket` (Android's statsd APEX).
+
+The rest of its needs are on the phone: statsd's APEX (`libstatspull`, `libstatssocket`), the health
+HAL, OnePlus's charger, display panel and performance services, `/odm/etc/horae/horae_target.conf`,
+`/proc/oplusVersion`.
+
+**Live test** (2026-11-28, the maintainer's OK; Stray running): horae, its 7 libraries, its 5
+configurations and `horae.rc` from crDroid 12.12's images in a tmpfs (`/run/giuliac-horae`), merged with
+overlay mounts over `/android/system/system_ext/{bin,lib64,etc}` (the container's `rootfs/system` is in
+the same shared mount group, so it saw them); started by hand in the container. First run: "horae is not
+enabled"; with `persist.sys.horae.enable` set to 1 (as crDroid's `build.prop` has it; a persistent
+property, kept in the container's data) it runs: "starting horae version:a6cec4d", "platform (SM8650)",
+"load normal fitting model", every 5 s "target_temp:38800, back:38800, frame:38800, front:38800 ...
+algo:0", rising to 40.0 °C in 3 minutes of play; `/proc/shell-temp` and the three `shell_*` zones follow
+(still disabled). Missing for it: "unable to get ThermalService" (Android's framework, not run on
+Halium), "BATTERY_ID mismatch! use default", no ambient, `temp_level_config` or heat source models.
+
+**horae only estimates; nothing acts on it.** Every 5 s it logs "Entering notifyCallback, binder clients
+size 0": it sends its results ("broadcast thermal level:%d, temp:%d", "Broadcast throttling %d: %d") to
+clients registered with its binder service (`horae`), and none is. On ColorOS that is OnePlus's
+framework. No vendor binary or library refers to horae, and nothing in crDroid's `system` or
+`system_ext` does either (their native files and the code in every APK and JAR searched): on crDroid,
+and LineageOS (whose `thermal-engine.conf` for the OnePlus 12 family is empty too), horae runs with no
+client as here. So with horae the shell zones get a real temperature, which OnePlus's kernel parts and
+daemons read (the touch daemon logs "shellback temperature updated"), but no CPU or GPU limit follows.
+
+During the test (12 samples, 2 minutes): 23.6 to 35.1 fps, CPU 65 to 76 °C, GPU 61 to 63 °C, skin 51 °C,
+battery 39 °C, no cooling device active (this session ran cooler than item 12's). The GPU at 310 to 422
+MHz while 73 to 83 % busy is not thermal: all 12 of its power levels are allowed (`max_pwrlevel` 0,
+`thermal_pwrlevel` 0, `devfreq` 231 to 903 MHz), so that is `msm-adreno-tz`'s own choice.
+
+What can throttle here: `thermal-engine-v2` takes rules from `/vendor/etc/thermal-engine.conf` (empty on
+this phone and on LineageOS), with the cooling devices by name (`cpufreq-cpu0` to `cpu7`, the GPU's
+`devfreq-3d00000.qcom,kgsl-3d0`, `thermal-pause-*`, `cpu-hotplug*`); of its 100 copies of the kernel's
+zones, only `cpu-1-2-1` limits a clock below near-shutdown temperatures (`cpufreq-cpu7` at 90 °C: the
+one cooling step seen in item 12).
+
+**The skin sensor's trips** (corrected the same day; the maintainer had chosen "the skin sensor at the
+vendor's 50/60 °C" on my wrong description): the vendor's device tree gives `skin-msm-therm` three trips,
+`active-config0` and `active-config1` at 125 °C and `skin-msm-config0` at 60 °C with 10 °C of hysteresis,
+the last bound to `gpu_dump_skip` (a debugging aid that skips GPU snapshots when hot). The "50 °C" read
+before is the second 125 °C trip reprogrammed at runtime: it read 50, then 48 °C (thermal-engine's own
+rule for it: set 49 °C, clear 3 °C), most likely thermal-engine moving it to be woken near its charging
+monitor's 51 °C. So the vendor has no throttling threshold on the skin sensor; the 60 °C trip is the
+only device tree value there.
+
+Planned steps:
+1. Done above: horae's needs, and what it does without the Android framework (estimates only).
+2. Done above: the live test.
+3. To decide with the maintainer: the controller that acts on the temperature (a `thermal-engine.conf`
+   with rules on horae's shell temperature or on `skin-msm-therm`, limiting the CPU clusters and the GPU
+   through the vendor's own cooling devices), its sensor and its temperatures (OnePlus's are in
+   horae's encrypted files; the vendor's device tree has no throttling trip on `skin-msm-therm`, only 60
+   °C for the GPU dump skip).
+4. In the image: horae and its files through the Halium overlay (`system/system_ext`, as `odm/lib64`
+   already is), started as on crDroid, and the controller; NOTICE (OnePlus's binaries, from crDroid's
+   build).
+
+**The controller** (2026-11-28, the maintainer: the skin sensor, 55 and 62 °C). `thermal-engine-v2`'s
+own control loop (`algo_type ss`: above the set point it steps the device's maximum down one level every
+sample, below the clear point back up, in between it holds), one rule per device, so the kernel's skin
+zone (whose trips the engine's charging monitor and the GPU dump skip use) stays as it is:
+
+| Stage | Set point | Released below | Devices (thermal-engine's names) |
+| --- | --- | --- | --- |
+| 1 | 55 °C | 52 °C | `cpu-cluster3` (cpu7, X4), `cpu-cluster2` (cpu5-6), `cpu-cluster1` (cpu2-4), `gpu` |
+| 2 | 62 °C | 59 °C | the same, and `cpu-cluster0` (cpu0-1, A520) |
+
+What the engine accepts was found by trying (its format is not published): the kernel's cooling device
+names (`cpufreq-cpu7`, `devfreq-...kgsl-3d0`) and `cpu7`, `gpu0` give "Error with field 'device'";
+`cpu-cluster3` and `gpu` parse. The engine numbers clusters as the kernel's topology does (`cluster_id` 0
+to 3). Checked live with a set point below the skin's temperature (35 °C for `cpu-cluster3` and `gpu`,
+sampled every second): policy7's maximum fell 3302, 3187, 2995, 2803, 2630, 2380 MHz in 15 s and the
+GPU's 903, 770, 629, 422, 231 MHz, the other clusters untouched. Removing the rule and restarting the
+engine gave the GPU back but left policy7 at 2380 MHz (the `cpu-cluster3` cooling device at state 15 of
+34; set back to 0 by hand): the engine does not release a device it stops controlling, so the rules stay
+loaded from boot on. Then the real rules, live (a tmpfs file bound over `/vendor/etc/thermal-engine.conf`,
+the engine restarted): all 9 sections in its active settings, no parse errors.
+
+In the repository: `overlay/system/usr/share/halium-overlay/vendor/etc/thermal-engine.conf` (bound over
+the vendor's empty file, before the container starts). horae: `tools/extract-crdroid-horae.sh` takes its
+14 files from crDroid 12.12's release zip (`payload.bin`: `system_ext` and `system`, through
+`payload_dumper` and `debugfs`), checks each against its SHA-256 and keeps them in `out/crdroid-horae/`
+(31 s the first time, then cached); `tools/build-rootfs.sh` puts them in the Halium overlay under
+`android/system/system_ext/{bin,lib64,etc}` (each with `.halium-overlay-dir`, merged as in the live test),
+and `.../system_ext/etc/init/giuliac-horae.rc` sets `persist.sys.horae.enable` 1 at boot complete, as
+crDroid's `build.prop` does. Nothing of OnePlus's is in the repository. Why horae although it does not
+throttle: OnePlus's charger, touch daemon and kernel read its surface temperature, which without it
+reads 0 °C (the charger would see a cold phone; item 12's hot session was while charging, the battery
+at 49 °C).
+
+**After the image** (2026-11-28, `a94eb750...`): horae started by itself (`persist.sys.horae.enable` 1,
+`/proc/shell-temp` 38.6 °C), thermal-engine with the 9 rules, `Boost1` activatable; Stray (app 0.3.59)
+boosted through it ("6 of them through io.github.alphaliu01.utdeck.Boost1", the rest inheriting). The
+maintainer: the boost works, but the throttling nerfs the CPU, the X4 most, while for UTDeck one core's
+speed matters most (games run translated, the GPU more or less natively). In the run (UTDeck's sampler
+every 2 s, the engine's log; 6 minutes):
+
+| | Start | Within 40 s on |
+| --- | --- | --- |
+| Frame rate | 58.5 fps | 25 to 44, then a flat 30.0 for the last 3 minutes |
+| X4 (cpu7) maximum | 3302 MHz | 1708 to 2553 MHz (load 84 to 99 %) |
+| A720s (cpu2-4, cpu5-6) maximum | 3148, 2956 MHz | 1401 to 2380, 1075 to 2246 MHz |
+| GPU maximum | 903 MHz | often 231 to 500 MHz |
+
+- It started about 40 s after the game did: `skin-msm-therm` sits on the board near the chip and rises
+  with the chip's power within seconds (horae's surface estimate stays about 11 °C below it).
+- It swings: each `ss` rule steps its device one level every 2 s regardless of the others; the GPU went
+  from level 9 to 1 in 16 s and back to 10 in the next 16, the CPU clusters likewise (195 actions in 6
+  minutes).
+- Every device is stepped alike, so the X4, flat out with the boost, loses as much as the GPU.
+
+Where the fix belongs: the policy is the port's (the vendor gives none), so the order in which devices
+give way is fixed here; which order suits the program in front (a translated game: keep the X4, give way
+with the GPU and the A720s first) is UTDeck's to say, through a profile it asks for, as with item 17's
+cap and item 7's plan for thermal profiles.
+
+**The X4 last** (2026-11-28, the maintainer's choice of the fix here; a profile UTDeck could ask for is
+left until a program wants another order). New rules:
+
+| Stage | Set point | Released below | Devices |
+| --- | --- | --- | --- |
+| 1 | 55 °C | 53 °C | `gpu`, `cpu-cluster1` and `cpu-cluster2` (A720), `cpu-cluster0` (A520) |
+| 2 | 62 °C | 59 °C | `cpu-cluster3` (X4), `device_perf_floor 2496000`: never below 2.5 GHz |
+
+Sampling every 5 s instead of 2 (a slower step, less overshoot past the clear point), released 2 °C below
+the set point instead of 3. Above this the vendor's own limits still apply to the X4 (`cpufreq-cpu7` at
+90 °C on `cpu-1-2-1`, pauses at 108 and 110 °C). The floor's unit was checked live (a probe rule on
+`cpu-cluster3` below the skin's temperature: policy7's maximum 3187, 2995, 2803, 2630, then 2496 MHz and
+held, while the engine's level kept rising; released by hand after). The 5 rules live: all in the
+engine's active settings, no parse errors.
+
+Image: `ubuntu.img` `5fee09dd...`, `userdata-ut.img` `6431ba78...` (the new rules checked inside it).
+
 
 ### 8. Boost on touch and app start
 
@@ -671,6 +918,151 @@ Planned steps:
 4. Missing pieces are added here as udev rules or overlay files, never by loosening the vendor's
    own nodes beyond what UTDeck needs.
 
+### Item 12: Stray held at 24 to 30 fps, UTDeck's boost refused (2026-11-28)
+
+The maintainer: Stray (Direct3D 11 through DXVK, MAILBOX, no frame limit, overlay Full) runs at about
+24 to 30 fps at any resolution, although this phone should have about 5 times the CPU and 15 times
+the GPU of the Nothing Phone (1). Seen during the game (read-only, then one runtime test):
+
+- **No thread is saturated.** Over 3 s: `RenderThread` 47 % of a core (cpu3), `dxvk-cs` (DXVK's
+  command thread) 31 % on **cpu1, a Cortex-A520**, the game thread 27 % (cpu6), the task threads
+  16 % and less; 185 % in all. The A520s (cpu0-1) were the busiest cluster (68 %), the prime core
+  (cpu7, X4, 3.3 GHz) idle at its 672 MHz minimum. The GPU 70 to 80 % busy at 578 of 903 MHz.
+- **UTDeck's boost is refused on this kernel.** `utdeck-boost.py` (stage 3.5: `uclamp_min` 1024 on
+  the game's threads every 2 s, as phablet) was running, but every thread read `uclamp.min 0`:
+  `sched_setattr` with the clamp flags gives EPERM. This Android 6.1 kernel refuses clamp changes
+  without `CAP_SYS_NICE` (`user_check_sched_setscheduler` in `kernel/sched/core.c`: "Can't change
+  util-clamps"); stone's and the Nothing Phone (1)'s older kernels do not, so the boost worked there.
+  Without it, WALT keeps threads that are each well below a full core on the small cores.
+- **The vendor caps the clocks for Android's performance HAL to lift.** `/proc/sys/walt/sched_fmax_cap`
+  is `1804800 2707200 2707200 2147483647`: the A520s held at 1.8 of 2.27 GHz, both A720 clusters at
+  2.7 of 3.15 and 2.96 GHz, the prime core uncapped. Set by the vendor's
+  `init.kernel.post_boot-pineapple_default_2_3_2_1.sh` ("maximum frequency ... when load is not
+  detected"); `sched_fmax_cap` is one of the resources of the vendor's performance HAL
+  (`vendor/etc/perf/commonresourceconfigs.xml`, `perf2-hal` running), which on Android lifts it on the
+  framework's hints (a game in front). Ubuntu Touch sends no such hints, so the cap never lifts. Not
+  changed (a vendor value).
+- **Hot.** The CPU sensors 79 to 94 °C, `skin-msm-therm` 63 °C (after about 9 minutes of play,
+  charging). UTDeck's sampler finds none of this phone's thermal zones ("0 CPU zones, 0 GPU zones, skin
+  none": the names here are `cpu-1-2-0`, `cpuss-0`, `gpuss-0`, `skin-msm-therm`; item 12, step 3).
+
+The test (runtime only, the maintainer's game running): UTDeck's own boost (`uclamp_min` 1024 on the
+game's 103 threads and the wineserver's) applied as root, then switched off and on three times, 8 s
+each, the frame rate from the game's `.frames` file:
+
+| Round | Boost off | Boost on |
+| --- | --- | --- |
+| 1 | 30.1 fps | 37.6 fps (prime 3244 MHz, GPU 770 MHz) |
+| 2 | 30.8 fps | 40.4 fps (prime 1939 MHz, GPU 834 MHz) |
+| 3 | 33.1 fps | 41.3 fps (prime 2112 MHz, GPU 834 MHz) |
+
+25 to 30 % more with the boost UTDeck already asks for; the prime core then takes the task threads and
+`dxvk-cs` moves to an A720, and the GPU clocks up with the frame rate. The prime core's clock fell
+from 3244 to about 2 GHz over the rounds (heat). The boost was left on for the rest of that run.
+
+**What the A520s do** (the maintainer: they should be avoided, for their delay). The scheduler's
+switches on cpu0-1 for 3 s (`sched_switch` with the trace's CPU mask set to 0-1, restored after), the
+boost on: each about 50 % busy, Stray's own threads 0.7 % (with the boost they have left). The rest:
+`pulseaudio` 8.0 %, Lomiri (its scene graph render thread) 6.3 %, the vendor's display composer HAL
+5.8 %, Mir's system compositor (USC, `Mir/Comp`) 4.5 %, Steam 2.2 %, `winedevice.exe` 2.0 %,
+`thermal-engine` 1.5 %, `kgsl_hwsched` 1.2 %; and 59 % of all interrupts land on cpu0-1. So every
+stage between a game's frame and the panel runs partly on A520s (item 17's 19.5 ms from hand-over to
+commit). Nothing keeps them off: `cpu_capacity` marks the A520s (379, the A720s 867 and 923, the X4
+1024), but Lomiri, USC and the composer are allowed on 0-7, and the Android side's `top-app` and
+`foreground` cpusets are empty (the composer sits in the root cpuset). cgroup v2 offers `cpuset`.
+
+Pinned off them at runtime (`taskset` on every thread of Lomiri, USC, the composer and the game's
+18 processes, 2-7 against 0-7, three rounds of 8 s, put back to 0-7 after): 54.9 / 44.6 fps (a scene
+change), 28.0 / 29.8, 29.3 / 29.7: no difference in the frame rate that shows, but by then the phone was
+thermally limited (skin 69 °C, battery 49 °C, CPU 90 to 94 °C, GPU 86 °C, a cooling step on cpu7, every
+A720 at the vendor's 2707 MHz cap, about 29 fps even with the boost), so the frame rate is not the
+measure; item 17's hand-over to commit latency is, with a cool phone.
+
+**The boost, permanently** (2026-11-28, the maintainer: apply the fix). A root service in UTDeck's
+namespace, `io.github.alphaliu01.utdeck.Boost1` (`overlay/system/usr/libexec/giuliac/boost-service.py`,
+`giuliac-boost.service`, started by D-Bus on the first call and ended after 5 minutes without one; its
+D-Bus policy lets any local user call it): `ClampThreads(u util_min, au tids) -> (u done, u refused)` sets
+`uclamp_min` on each thread, keeping its policy, nice value and `uclamp_max`, only on threads whose real
+and effective user are the caller's, so it does nothing a user could not do to their own threads on a
+kernel without that check. UTDeck's `utdeck-boost.py` (in UTDeck's repository) hands the threads the
+kernel refuses with EPERM to it, once per pass, when the phone offers it; elsewhere as before (app
+0.3.59). Live (the service by hand, its policy bound at runtime): a test process's 6 threads got
+`uclamp.min 1024` ("6 of them through io.github.alphaliu01.utdeck.Boost1"); pid 1 (root's) was refused
+(0 done, 1 refused) and kept 0.
+
+Asked before: To decide with the maintainer: how UTDeck's boost gets `CAP_SYS_NICE` here (a root service applying it
+to a game's process on request, in UTDeck's namespace like item 17's interface, or the port's own
+helper), and whether the WALT cap is lifted while a game holds the panel, as Android's performance HAL
+does (a vendor value: only with the maintainer's OK).
+
+### Item 12: a PlayStation pad's raw node (2026-11-28, UTDeck's port item P8)
+
+The maintainer: Tales of Arise (Steam) took the DualShock 4 clone (Bluetooth) only for "press any key"
+and ignored it in its menus. UTDeck's stage 4.4 found why (in its repository): Wine's `winebus` takes
+Sony (`054c`) and Nintendo (`057e`) pads only through their raw HID node, `/dev/hidraw*` (the pad's own
+reports, without a kernel driver's interpretation), which phablet cannot open, so UTDeck's
+`controllers.reg` sends them through SDL instead (`Hidraw` = 0). There the pad keeps Sony's IDs but
+sends Wine's own gamepad reports, and a game with native DualShock 4 support reads them as Sony's.
+UTDeck's Wine patch 0028 shows such a pad as an Xbox 360 controller (`045e:028e`): a fallback. Giving
+the raw node to the user is the port's part.
+
+Seen with the pad connected (read-only):
+- `/dev/hidraw0` `root:root 0600`, its HID device `0005:054C:05C4.0004` (under `uhid`, as BlueZ makes
+  Bluetooth HID devices) bound to `sony`. Its evdev nodes are `root:android_input 0660`, which phablet
+  reads already.
+- Android's `ueventd.rc` (vendor and system) has `/dev/hidraw* 0660 system system`, but it is not
+  applied to this node; systemd's `70-uaccess.rules` gives the seat's user only audio production
+  controllers' raw nodes. So nothing opened it to phablet.
+- The seat's ACL (systemd's `uaccess` tag) works here: `/dev/uinput` has it.
+
+The fix, [70-giuliac-gamepad-hidraw.rules](../overlay/system/usr/lib/udev/rules.d/70-giuliac-gamepad-hidraw.rules):
+the `uaccess` tag on raw nodes whose HID device is bound to a game controller driver (`sony`,
+`playstation`, `nintendo`, `steam`). Not `hid-microsoft` or `hid-generic`, which also drive keyboards,
+mice and security keys: their raw nodes would let a user program read keystrokes or talk to a key. An
+Xbox pad works through SDL without its raw node.
+
+Live (the rule in `/run/udev/rules.d`, gone at reboot; `udevadm trigger` on the node): the node became
+`crw-rw----+` with `TAGS=:seat:uaccess:`, and phablet opened it read and write and read a 78 byte
+input report (the pad's full Bluetooth report, the one a native DualShock 4 driver decodes). Then
+`gptest.exe` (UTDeck's pad probe) in a throwaway Wine prefix on tmpfs, with Wine's default (`Hidraw`
+on):
+
+```
+creating hidraw device 054c:05c4 with usages 0001:0005
+ignoring non-hidraw device 054c:05c4 with usages 0001:0005
+XInput controllers:
+DirectInput 8 game controllers:  "Wireless Controller" (054c:05c4, type 0x10215)
+HID game controllers:            054c:05c4 "Wireless Controller" (usage 1:5, input report 547 bytes)
+```
+
+So Wine now gets the real pad, and drops its SDL copy, as its own check intends. But **XInput then has
+no controller**: Wine shows a raw PlayStation pad to `hid.dll` and DirectInput only. With `Hidraw` back
+on, a game with native DualShock 4 support would get the full pad and a game that reads only XInput
+(most of them) would lose it. So UTDeck's `controllers.reg` and patch 0028 stay as they are for now;
+using the raw node in games is UTDeck's next step (the pad in both places, or `Hidraw` per game), and
+the port no longer stands in its way. SDL's own HIDAPI drivers (the Steam client, SDL programs)
+can use the node already.
+
+Then in the game (the maintainer: Tales of Arise still ignored the pad). Neither fix reached it: the
+phone still had runtime `11.16-20261128`, whose `winebus.sys` lacks patch 0028 (runtime `.2` was built
+but not installed), and the game's prefix keeps `Hidraw` = 0 for `054c`, so Wine did not use the raw
+node. The prefix still listed the pad as `HID\VID_054C&PID_05C4&IG_00`.
+
+The maintainer's decision (2026-11-28): both. Games with DualShock or Switch Pro support get the real
+pad through its raw node, and the Xbox 360 fallback stays for the others. That is UTDeck's work (its
+`controllers.reg`, Wine's `winebus` and the runtime); the port's part is this rule, in the next image.
+
+To check after the next image: the rule from boot, a pad connected after boot (the rule acts on `add`
+as well), and a keyboard's raw node still closed.
+
+Image `402c7ccc...` (2026-11-28): the boot log as before (no new errors). The pad connected after boot
+got `TAGS=:uaccess:seat:` and the ACL, and phablet opened the node read and write. The first connection
+sent no report in 2 s and dropped 24 s after connecting, by itself (the maintainer), with nothing in
+BlueZ's or the kernel's log. Reconnected: 30 s untouched, still connected; then 10 s on the raw node,
+625 reports (`0x11`, 78 bytes, 62.5 a second, the first at once), closed; still connected 30 s after.
+So opening and closing the node does not drop the pad; the first drop was the clone's own (to watch
+if it repeats). The keyboard check waits for a keyboard to pair.
+
 ### 13. UTDeck's runtime and app
 
 Goal: UTDeck installed as on the other phones: the runtime (Wine, FEX, Box64, DXVK, VKD3D-Proton),
@@ -679,6 +1071,19 @@ the app, Steam.
 Planned steps: install from UTDeck's build; run its console test in all four architectures and
 its first-start checks; DXVK's Direct3D 11 test (moved here from item 10, step 4); Steam's library
 on userdata.
+
+### Item 13: the app installed (2026-11-27)
+
+UTDeck's newest click (0.3.57) predated UTDeck's last commits (it was built from uncommitted work on
+2026-11-25 at 02:07; since then the picture scaling choice, the input test programs and item 17's
+`game-run.sh`), so a new one was built from UTDeck's tree at `83f8e03`: the version raised to 0.3.58
+in `app/CMakeLists.txt` (as UTDeck's own commits do), `tools/app-build/build.sh` and
+`build-click.sh` (`utdeck.alphaliu01_0.3.58.2x_arm64.click`, framework `ubuntu-touch-24.04-2.x`;
+checked inside it: the bundled `game-run.sh` is the repository's, with `RequestCap`), installed with
+`tools/app-build/install-click.sh` (the click service over adb): `/opt/click.ubuntu.com/utdeck.alphaliu01/current`
+is 0.3.58.2x. Room: 198 GB free on userdata, 11 GB of memory. Next: the app's first-time setup (the
+runtime from UTDeck's release `runtime-11.16-20261124.2`, Xvfb, Steam and its QR code sign-in), by the
+maintainer on the phone; its logs in `~/utdeck-probe/setup-*.log`.
 
 ### 14. The first game numbers
 
@@ -1363,6 +1768,22 @@ Android build.
 - 2026-11-27: item 17: MangoHud's limiter random-walks (34 % of frames off at the exact cap); UTDeck's
   MangoHud patch 0004 and `game-run.sh`; the best phase differs per client (5.5 ms between gltest and
   vkcube), so the service searches it per game; after the search 30, 40, 45 and 60 fps within 0 to 2 %.
+- 2026-11-28: item 12: UTDeck's boost refused by this kernel (uclamp needs `CAP_SYS_NICE`); with it set as
+  root Stray ran 25 to 30 % faster; the Boost1 service and UTDeck's `utdeck-boost.py` use it (app 0.3.59).
+- 2026-11-28: item 23: no throttling on the surface temperature (the vendor's thermal-engine has no rules,
+  OnePlus's horae missing from Halium's system image and only an estimator); horae from crDroid's
+  `system_ext`, and thermal-engine rules on `skin-msm-therm` at 55 and 62 °C (the maintainer's values).
+- 2026-11-28: item 17: UTDeck's runtime `11.16-20261128` published (the maintainer's request; MangoHud patch 0004
+  and Wine patches 0021-0027), installed on the phone with `get-runtime.sh` (checked against `runtimes.list`).
+- 2026-11-28: item 23: the throttling nerfed the X4 (each rule stepped its device alike); now the GPU and the
+  A720s and A520s give way at 55 °C, the X4 only at 62 °C and not below 2.5 GHz, sampled every 5 s.
+- 2026-11-28: item 3: a black screen after a wake (the compositor restart of Mir patch 0002 racing the panel's
+  power-on); 0002 no longer answers redraw requests within 1.5 s of a power change; 30 of 30 wakes fine.
+- 2026-11-28: item 4: the top panel 128 px (Android's 140 px looked too tall) with cutouts for the camera and
+  the corners, from OnePlus's framework overlay.
+- 2026-11-28: item 12 (UTDeck's P8): game controllers' raw HID nodes (`hid-sony`, `hid-playstation`,
+  `hid-nintendo`, `hid-steam`) opened to the seat's user with a udev rule; live, Wine takes the
+  DualShock 4 clone through hidraw, but then not in XInput, so UTDeck's SDL path and patch 0028 stay.
 
 ## Sources
 

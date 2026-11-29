@@ -1,4 +1,4 @@
-From 0d6733b62861ce381ff1a54375b4ccbdc794eebc Mon Sep 17 00:00:00 2001
+From cd31f57c4032fae07627e61a905d4f4a3a6777c6 Mon Sep 17 00:00:00 2001
 From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 19:19:30 -0500
 Subject: [PATCH] android: answer the composer's refresh request with a redraw
@@ -17,17 +17,23 @@ not from the composer's own callback), and let that one apply report
 that it does not preserve the display buffers: the compositor is
 stopped and started again, and composes a frame. At most every 250 ms.
 
+Not within 1.5 s of a change of the primary display's power mode: the
+composer also asks for a frame each time it turns the panel on, Mir
+composes then anyway, and a compositor restart racing the screen's wake
+hung the compositor once in 16 restarts (a black screen with the panel
+on, every compositor thread waiting, no frame committed again).
+
 Tested on the OnePlus Ace 5 (SM8650, Ubuntu Touch 24.04-2.x).
 ---
- src/platforms/android/server/display.cpp | 18 +++++++++++++++++-
- src/platforms/android/server/display.h   |  4 ++++
- 2 files changed, 21 insertions(+), 1 deletion(-)
+ src/platforms/android/server/display.cpp | 30 +++++++++++++++++++++++-
+ src/platforms/android/server/display.h   |  6 +++++
+ 2 files changed, 35 insertions(+), 1 deletion(-)
 
 diff --git a/src/platforms/android/server/display.cpp b/src/platforms/android/server/display.cpp
-index 9fedfb5..0c559a8 100644
+index 9fedfb5..3d9b6cf 100644
 --- a/src/platforms/android/server/display.cpp
 +++ b/src/platforms/android/server/display.cpp
-@@ -336,7 +336,19 @@ void mga::Display::on_vsync(DisplayName name, mg::Frame::Timestamp timestamp)
+@@ -336,7 +336,27 @@ void mga::Display::on_vsync(DisplayName name, mg::Frame::Timestamp timestamp)
  
  void mga::Display::on_refresh()
  {
@@ -39,6 +45,14 @@ index 9fedfb5..0c559a8 100644
 +    // the compositor once. At most every 250 ms.
 +    using namespace std::chrono;
 +    auto const now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
++    // Not while the display's power is changing: the composer asks for a frame each time it turns
++    // the panel on, Mir composes then anyway, and a compositor restart at that moment could hang
++    // the compositor (seen on the OnePlus Ace 5: the screen stayed black after a wake).
++    if (now - last_power_change_ns.load() < duration_cast<nanoseconds>(milliseconds{1500}).count())
++    {
++        mir::log_info("the composer asked for a redraw while the display's power changed: not needed");
++        return;
++    }
 +    if (now - last_refresh_ns.load() < duration_cast<nanoseconds>(milliseconds{250}).count())
 +        return;
 +    last_refresh_ns = now;
@@ -48,7 +62,7 @@ index 9fedfb5..0c559a8 100644
  }
  
  mg::Frame mga::Display::last_frame_on(unsigned output_id) const
-@@ -420,6 +432,10 @@ bool mga::Display::apply_if_configuration_preserves_display_buffers(
+@@ -420,6 +440,10 @@ bool mga::Display::apply_if_configuration_preserves_display_buffers(
       * connections and configure's checking.
       */
      std::lock_guard<decltype(configuration_mutex)> lock{configuration_mutex};
@@ -59,11 +73,22 @@ index 9fedfb5..0c559a8 100644
      if (config.output_connections() == old_outputs) {
          mir::log_info("does not invalidate display buffers");
          configure_locked(conf, lock);
+@@ -468,6 +492,10 @@ void mga::Display::configure_locked(
+ 
+             if (config.primary().id == output.id)
+             {
++                // Noted before the composer is called: it asks for a frame while turning the panel on
++                if (config.primary().power_mode != output.power_mode)
++                    last_power_change_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                 power_mode(mga::DisplayName::primary, *hwc_config, config.primary(), output.power_mode);
+                 displays.configure(mga::DisplayName::primary, output.power_mode, transform, output.extents());
+             }
 diff --git a/src/platforms/android/server/display.h b/src/platforms/android/server/display.h
-index 3b5c360..f7f4795 100644
+index 3b5c360..e5cceaa 100644
 --- a/src/platforms/android/server/display.h
 +++ b/src/platforms/android/server/display.h
-@@ -133,6 +133,10 @@ private:
+@@ -133,6 +133,12 @@ private:
      int streak{0};                                   // under vsync_mutex
      std::chrono::nanoseconds last_rate_check{0};     // under vsync_mutex
      void note_configured_period() const;
@@ -71,6 +96,8 @@ index 3b5c360..f7f4795 100644
 +    // compositor, so that a frame is composed even on a still screen.
 +    std::atomic<bool> redraw_requested{false};
 +    std::atomic<int64_t> last_refresh_ns{0};
++    // When the primary display's power mode last changed (redraw requests then are not answered)
++    std::atomic<int64_t> last_power_change_ns{0};
  };
  
  }

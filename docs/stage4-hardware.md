@@ -2663,6 +2663,127 @@ at 54.0 s and stayed connected each time; the maintainer: "Controller connection
 **Item 16 done.** (Boot clean: only `console-setup` failed, as at every boot; the HCI Reset timeout at
 9.1 s is item 2's, before the vendor's HAL is up.)
 
+## 17. Playback breaks up while the same program records (2026-11-28, UTDeck's port item P10)
+
+Found in UTDeck's stage 6.1 (its `docs/ut-deck/stage6.1-measuring.md`): Need for Speed Most Wanted plays
+one stream (Wine, `float32le 2ch 48000Hz`) and records one the whole time (`s16le 1ch 11025Hz`, its voice
+chat), and its sound broke up; with `pactl suspend-source source.primary_input 1` it played clean. The
+game's playback buffer in PulseAudio fell under 2 ms in 10 of 40 samples. UTDeck does not hide the
+microphone from games, so the fix has to be the port's.
+
+Setup: PulseAudio 16.1 with `module-droid-card-30` (`pulseaudio-modules-droid-30` 14.2.109) on the
+vendor's audio HAL (`android.hardware.audio@7.1`); the sink at `s16le 2ch 48000Hz`, 21 ms; the source
+`source.primary_input` at `s16le 2ch 44100Hz` (PulseAudio's default rate) with a 20 ms buffer.
+
+### Where it is lost
+
+Tests without a game, at a low volume (a 440 Hz tone at about -26 dBFS, the system's media volume as
+it was):
+
+- `pacat` playing and `parec` recording (11025 Hz mono, and 44.1 kHz stereo with 10 ms fragments), the
+  phone idle and with all 8 cores busy: the playing stream's buffer never under 12 ms. Wine's own
+  playback (UTDeck's `sndtest.exe`, winmm) next to `parec`: the same. So neither the two clock families
+  (44.1 and 48 kHz) nor the HAL running both directions breaks the output, and the message's first two
+  leads were not it.
+- The game's case is one program doing both. A new test does that:
+  [`duplex.exe`](../tools/phone-debug/audio-duplex/duplex.c) plays through DirectSound and records
+  through DirectSoundCapture (11025 Hz mono), and
+  [`duplex-test.sh`](../tools/phone-debug/audio-duplex/duplex-test.sh) runs it in a throwaway Wine
+  prefix and records the sink's monitor (what PulseAudio sends to the HAL) to count the gaps in the
+  tone. 12 s of tone each:
+
+| Case | Gaps of 2 ms or more | Silence in all |
+| --- | --- | --- |
+| Wine plays | 2 to 4 | 33 to 139 ms |
+| Wine plays and records | 223 to 230 | 5.4 to 5.6 s |
+| the same, the source suspended | 0 to 2 | up to 100 ms |
+| Wine plays, `parec` records 44.1 kHz stereo, 10 ms | 0 to 2 | up to 29 ms |
+| `pacat` plays, Wine records | 4 (at the start) | |
+
+- Why, from Wine's trace (`trace+pulse` with timestamps): winepulse runs a timer per stream every
+  10 ms, and each tick asks the server for the stream's timing (`pa_stream_update_timing_info`) and
+  waits for the answer. Playing alone, a tick took 2.1 ms longer than its sleep (median, 595 ticks in
+  6 s). Playing and recording: 11.2 ms (render, only 334 ticks) and 15.0 ms (capture), so the render
+  side fell behind and ran dry 65 times in 6 s (its restarts after an underrun; 2 playing alone).
+- The cause, in the droid source (`src/droid/droid-source.c`, `thread_func`): its IO thread reads the
+  HAL back to back. Each read blocks until a full 20 ms buffer has been recorded, and the thread answers
+  messages only in the moment between two reads. A record stream's latency query waits for that thread
+  in PulseAudio's main thread (`pa_source_output_get_latency` sends a synchronous message), so each of
+  Wine's capture ticks held the whole server for up to 20 ms, and the playback's requests waited with
+  it. `parec` does not query, so it did not show this.
+
+### A first fix: pacing the reads (2026-11-28, image `54d23395...`)
+
+The first patch kept the reads in the IO thread but let it sleep in `pa_rtpoll_run`, where messages are
+answered at once, until 2 ms before the next buffer was due. Live it fixed the playback (the gaps in 12 s
+of tone from about 225 to 0 to 2, Wine's ticks 2.3 ms over their sleep), and it went into image
+`54d23395...`. After that image's boot, a check of the recording itself
+([`rec-rate.py`](../tools/phone-debug/audio-duplex/rec-rate.py): samples a second, counted from the first
+sound, over 5 to 7 s) found it short: 85 to 87 % of the rate asked, at 44.1 kHz, 48 kHz
+and 11025 Hz alike, against 100.3 % with the packaged library bound back over it. A test of the recording
+belonged in the first round; the gap test only listened to the playback.
+
+Why, from `strace` on the source's thread: this HAL is reached through HIDL's message queues, and each
+read sends a request and waits for the HAL service's answer (12 to 15 ms of a 20 ms buffer with the
+packaged library, then 3 to 7 ms of the read's own work and the thread's). The HAL records only while a
+request is pending: any time between the end of one read and the next request is lost. The first
+patch counted its 18 ms from the end of the thread's work, so each cycle took about 24 ms for 20 ms of
+sound. Counted from when the read returned, with 4 ms to spare: 95 %, since the read itself costs this
+HAL about 5 ms even when the data is there. Counted from the request: 100.3 %, but the read then
+waited 12 ms in the HAL (median) and the playback gaps were back (223 to 231). With this HAL the reads
+have to follow each other at once, and a thread that waits in them cannot answer messages.
+
+### The fix: a reader thread
+
+[pulseaudio-modules-droid-0001](../tools/pulseaudio-modules-droid/pulseaudio-modules-droid-0001-droid-source-read-the-HAL-in-a-thread-of-its-own.patch):
+a reader thread (`droid-source-rd`, realtime as the IO thread) does the HAL's reads, back to back as the
+packaged library did, and hands each buffer to the IO thread as a message on its own queue (which
+takes several writers). The IO thread resamples and posts it as before and otherwise sleeps in
+`pa_rtpoll_run`, so latency queries are answered at once.
+
+- The IO thread starts the reader when the source opens, and stops it before the stream is suspended
+  (every reconfiguration suspends first) or unlinked. A mutex held around each read makes the stop wait
+  for the read in flight, so the stream is never suspended, reconfigured or closed while it is read.
+  The buffer is posted outside the mutex, and the IO thread never takes it for a buffer.
+- A buffer read before a stop is dropped by the IO thread: each carries the number of the reader's
+  start it comes from, so one from before a reconfiguration (another format) is never posted.
+- The silence posted while the stream is not valid, and a failed read, are paced by the buffer's length
+  instead of looping at once.
+- Timing only: rates, buffer sizes, volumes, gains and routes stay the vendor's.
+
+Built by [tools/pulseaudio-modules-droid/build.sh](../tools/pulseaudio-modules-droid/build.sh) as the
+package is (mer-hybris's tag 14.2.109 with UBports' `debian/patches` at `4ad1b20`, meson, Android API
+30), cross-built in Docker against UBports' PulseAudio 16.1 headers; only `libdroid-source-30.so` is
+taken, into [the overlay](../overlay/system/usr/lib/pulse-16.1+dfsg1/modules/). It links the same
+libraries with the same RUNPATH and exports the same symbols as the packaged one; it also uses
+PulseAudio's mutex, condition and sleep functions. SHA-256 `7131771e04d38075...`.
+
+Live (the library bound over the packaged one from `/run`, with `exec`, since `/run` is `noexec`;
+PulseAudio restarted; gone at reboot):
+
+| Test | Packaged | The first fix (`54d23395...`) | The reader thread |
+| --- | --- | --- | --- |
+| Recording rate, 44.1 / 48 / 11.025 kHz | 100.3 % | 85 to 87 % | 100.2 to 100.3 % (also over 20 s) |
+| Gaps in 12 s, Wine plays and records | 223 to 230 | 0 to 2 | 0 in 4 runs of 5, 2 in one |
+| Gaps in 12 s, Wine plays only | 2 to 4 | 0 to 2 | 0 to 4 |
+| Wine's ticks over their sleep, render / capture (median) | 11.2 / 15.0 ms | 2.3 / 2.0 ms | 2.4 / 2.0 ms, none over 10 ms |
+| Playback restarts after an underrun in 6 s | 65 | 1 | 1 |
+
+The playback buffer stays at 28 to 31 ms with the recording running, as playing alone. The few gaps
+left come as often with the playback alone and with `parec` recording: Wine's playback in this test,
+not the recording. Then 40 rounds of recordings started and stopped in 8 formats (8 to 48 kHz, mono and
+stereo), with a second recording at 48 kHz stereo joining (the source reconfigures) and forced
+suspends: PulseAudio kept running (the same process), nothing in its log, the source ended
+reconfigured to the last format, and the rate was 100.2 % after.
+
+Also seen, left as it is: about 20 % of a core goes into the source while anything records, before and
+after the fix, whatever the rate asked; most of it is the HAL's read itself (about 5 ms of each 20 ms
+read, through bionic's clock calls and the request), now in the reader thread.
+
+To check after the next image: the library from boot, the recording rate, a call (the voice call path
+does not use this source, but the microphone is the same), the Voice Recorder, and the game with its
+voice chat (the maintainer).
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -2831,3 +2952,12 @@ at 54.0 s and stayed connected each time; the maintainer: "Controller connection
   check before the key size is read; spacewar's issue); upstream's fix backported to the stock `bluetooth.ko`,
   built with the stock interface and bound over the system_dlkm one; image `85b43e63...`.
 - 2026-11-27: image `85b43e63...`: bonded controllers reconnect reliably (the maintainer); item 16 done.
+- 2026-11-28: item 17 (UTDeck's P10): playback broke up while the same program recorded (a game with
+  voice chat); the droid source's IO thread answered PulseAudio's latency queries only between blocking
+  HAL reads, which held the server for up to 20 ms each; patched to wait for the next buffer where it
+  answers messages. Live: gaps in 12 s of tone from about 225 to 0 to 2.
+- 2026-11-28: image `54d23395...` (item 17's first fix): boot clean, but the recording 13 to 15 % short
+  (this HAL records only while a read is pending); the fix redone as a reader thread: the rate 100.2 %,
+  the gaps 0 to 2, 40 rounds of format changes and suspends without a fault.
+- 2026-11-28: image `e527a0f0...`: item 17's reader thread from boot (`droid-source-rd`, realtime), boot
+  clean; the recording 100.0 to 100.4 % at 44.1 kHz, 48 kHz and 11025 Hz.

@@ -1,0 +1,9 @@
+[Unit]
+Description=UTDeck's CPU boost on a kernel that refuses it to normal users (io.github.alphaliu01.utdeck.Boost1)
+# See /usr/libexec/giuliac/boost-service.py: started by D-Bus on a game's first request, ends after
+# 5 minutes without one (docs/stage3-display-performance.md, item 12).
+
+[Service]
+Type=dbus
+BusName=io.github.alphaliu01.utdeck.Boost1
+ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/boost-service.py

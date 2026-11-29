@@ -188,6 +188,17 @@ BTKO=$GEN/usr/share/halium-overlay/android/system_dlkm/lib/modules/android16-6.1
 mkdir -p "$(dirname "$BTKO")"
 "$T/toolchain/clang-r563880c/bin/llvm-strip" --strip-debug -o "$BTKO" "$BB/bluetooth.ko"
 chmod 644 "$BTKO"
+# OnePlus's horae (the surface temperature estimate that OnePlus's charger, touch daemon and kernel
+# read: docs/stage3-display-performance.md, item 23): a system-side program that Halium's system image
+# lacks, from crDroid 12.12's own system_ext (tools/extract-crdroid-horae.sh, checked file by file),
+# merged into the container's /system_ext through the Halium overlay (bin, lib64 and etc have
+# .halium-overlay-dir; overlay/.../system_ext/etc/init/giuliac-horae.rc turns it on)
+sh "$ROOT/tools/extract-crdroid-horae.sh"
+HSE=$GEN/usr/share/halium-overlay/android/system/system_ext
+install -D -m 755 "$ROOT/out/crdroid-horae/bin/horae" "$HSE/bin/horae"
+for f in "$ROOT"/out/crdroid-horae/lib64/*.so; do install -D -m 644 "$f" "$HSE/lib64/$(basename "$f")"; done
+for f in "$ROOT"/out/crdroid-horae/etc/horae/*.conf; do install -D -m 644 "$f" "$HSE/etc/horae/$(basename "$f")"; done
+install -D -m 644 "$ROOT/out/crdroid-horae/etc/init/horae.rc" "$HSE/etc/init/horae.rc"
 
 # libgiuliac-hfd-feedback.so for hfd-service (LD_PRELOAD, zz-giuliac-haptics.conf): short
 # vibrations as the vibrator HAL's click effect (tools/hfd-feedback/hfd-feedback.c). For glibc,

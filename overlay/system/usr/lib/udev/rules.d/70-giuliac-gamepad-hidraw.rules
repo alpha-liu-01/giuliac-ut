@@ -1,0 +1,15 @@
+# Game controllers' raw HID nodes for the seat's user (docs/stage3-display-performance.md, item 12;
+# UTDeck's port item P8).
+# /dev/hidraw* is the controller's own HID reports, without a kernel driver's interpretation. Programs
+# with their own controller drivers read it: Wine's winebus (the only path on which a game with native
+# PlayStation or Switch support gets the real pad: touchpad, light bar, gyro), SDL's HIDAPI drivers, the
+# Steam client. Here the node stays root:root 0600 (Android's ueventd rule, 0660 system:system, is not
+# applied to it, and systemd's 70-uaccess.rules opens only audio production controllers), so phablet
+# could not open it.
+# The uaccess tag gives the user of the active seat an ACL on the node (73-seat-late.rules applies it,
+# so this has to come before). Only HID devices bound to a game controller driver: hid-sony (DualShock 3
+# and 4, clones), hid-playstation (DualSense), hid-nintendo (Switch Pro, Joy-Cons) and hid-steam (the
+# Steam Controller and Deck). Not hid-microsoft, which also drives keyboards and mice (an Xbox pad works
+# through SDL without its raw node), and not hid-generic, which drives every keyboard, mouse and security
+# key: their raw nodes would let a user program read keystrokes or talk to a key.
+SUBSYSTEM=="hidraw", SUBSYSTEMS=="hid", DRIVERS=="sony|playstation|nintendo|steam", TAG+="uaccess"

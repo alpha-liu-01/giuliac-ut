@@ -1,0 +1,6 @@
+# giuliac-ut: OnePlus's horae (/system_ext/bin/horae, from crDroid's system_ext through the Halium
+# overlay; docs/stage3-display-performance.md, item 23) is started by its own horae.rc when
+# persist.sys.horae.enable is 1, which crDroid's system_ext build.prop sets and Halium's system image
+# does not have. Set here at the same moment horae.rc looks at it.
+on property:sys.boot_completed=1
+    setprop persist.sys.horae.enable 1

@@ -1,6 +1,14 @@
 # Device name from ro.product.vendor.device=OP5D2BL1 (crDroid 12.12 vendor).
 # GridUnit: ro.sf.lcd_density=560 -> 560/160*8 = 28. Panel 1264x2780.
-# The display cutout and the panel height are set in stage 3.
+# The top panel and the camera cutout (docs/stage3-display-performance.md, item 4), in physical
+# pixels, from OnePlus's framework overlay (/odm/overlay/OPlusFrameworksResTarget.apk):
+# status_bar_height_portrait 40 dp (its sw360dp value; this panel is 361 dp wide at 3.5 px per dp)
+# = 140 px, which looked a bit too tall (the maintainer): 128 px; config_mainBuiltInDisplayCutout an ellipse 70 x 64 px centred at x 632, y 79 (so x 597
+# to 667, y 47 to 111); rounded_corner_radius 115 px. Collapsed cutouts: the camera with 6 px of room
+# on either side (stone's tighter cutout: a wider one let one wider indicator jump left of it), the
+# left corner about 35 px (r - sqrt(r^2 - (r - h/4)^2)), the right corner narrower as only the clock
+# sits there. The pulled-down panel is 7 grid units (196 px). Landscape is unchanged (Lomiri uses
+# neither the height nor the cutouts outside portrait).
 OP5D2BL1:
   Name: giuliac
   PrettyName: OnePlus Ace 5
@@ -14,3 +22,12 @@ OP5D2BL1:
     - InvertedLandscape
   PrimaryOrientation: Portrait
   OfonoPlugin: binder
+  CollapsedPanelHeight: 128
+  DisplayCutoutsCollapsed:
+    - 0 0 35 128
+    - 591 0 82 128
+    - 1240 0 24 128
+  DisplayCutoutsExpanded:
+    - 0 0 32 196
+    - 591 0 82 196
+    - 1232 0 32 196
