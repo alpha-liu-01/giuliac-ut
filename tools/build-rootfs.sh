@@ -152,6 +152,10 @@ strings "$VHCI" | grep -q "^vermagic=$KREL " ||
 mkdir -p "$GEN/usr/lib/modules/giuliac"
 "$T/toolchain/clang-r563880c/bin/llvm-strip" --strip-debug -o "$GEN/usr/lib/modules/giuliac/hci_vhci.ko" "$VHCI"
 chmod 644 "$GEN/usr/lib/modules/giuliac/hci_vhci.ko"
+# ntsync.ko, the driver behind /dev/ntsync (docs/stage3-display-performance.md, item 21): upstream's,
+# built and signed by tools/build-ntsync.sh against the same kernel build. Loaded at every boot by
+# giuliac-ntsync.service, once the session is up, with a guard against a boot loop.
+OUT="$GEN/usr/lib/modules/giuliac" sh "$ROOT/tools/build-ntsync.sh" >/dev/null
 # bluetooth.ko with kernel/bluetooth/*.patch (bonded game controllers no longer drop 5 s after
 # they reconnect: docs/stage4-hardware.md, item 16), in place of the stock system_dlkm one
 # through the Halium overlay (a file bind on /android/system_dlkm, which the container's

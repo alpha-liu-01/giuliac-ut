@@ -1,0 +1,14 @@
+# Loads ntsync.ko (/dev/ntsync for Wine, docs/stage3-display-performance.md, item 21) after the
+# session is up, with a guard that switches it off after a crash (/usr/libexec/giuliac/ntsync-load).
+# Enabled (a link in graphical.target.wants) since the module ran the maintainer's game tests.
+[Unit]
+Description=Load the NTSync driver (/dev/ntsync) once the session is up
+After=giuliac-boot-successful.service lightdm.service
+ConditionPathExists=/usr/lib/modules/giuliac/ntsync.ko
+
+[Service]
+Type=exec
+ExecStart=/bin/sh /usr/libexec/giuliac/ntsync-load
+
+[Install]
+WantedBy=graphical.target

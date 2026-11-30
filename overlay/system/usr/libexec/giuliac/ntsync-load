@@ -1,0 +1,42 @@
+#!/bin/sh
+# Loads ntsync.ko (/dev/ntsync, docs/stage3-display-performance.md, item 21) once the session is up,
+# never in early boot, with a guard against a boot loop: a marker is written before insmod and
+# removed after 60 s stable. A marker still there at the next boot means that load crashed the
+# phone (or it was restarted within that minute), so this boot skips the module and switches it
+# off until $OFF is removed. Both files are on Ubuntu Touch's persistent writable /var/lib/misc.
+# Run by giuliac-ntsync.service at every boot. To try again after a switch-off:
+# sudo rm /var/lib/misc/giuliac-ntsync-off
+KO=/usr/lib/modules/giuliac/ntsync.ko
+GUARD=/var/lib/misc/giuliac-ntsync-loading
+OFF=/var/lib/misc/giuliac-ntsync-off
+if [ -e "$OFF" ]; then
+	echo "switched off ($OFF there): not loading"
+	exit 0
+fi
+if [ -e "$GUARD" ]; then
+	rm -f "$GUARD"
+	touch "$OFF"
+	sync
+	echo "the last load was not 60 s stable (the phone restarted): switched off; remove $OFF to try again"
+	exit 0
+fi
+if [ -e /sys/module/ntsync ]; then
+	echo "already loaded"
+	exit 0
+fi
+sleep 15
+touch "$GUARD"
+sync
+if ! insmod "$KO"; then
+	rm -f "$GUARD"
+	sync
+	echo "insmod failed"
+	exit 1
+fi
+i=0
+while [ ! -e /dev/ntsync ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
+ls -l /dev/ntsync || echo "/dev/ntsync missing"
+sleep 60
+rm -f "$GUARD"
+sync
+echo "stable for 60 s"
