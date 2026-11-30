@@ -12,6 +12,15 @@ holding only the cap resources of the vendor's own "Performance mode" hint (0x10
 the rest of that hint (raised minimum clocks, LLCC, a uclamp boost) is left out. The HAL puts the
 vendor's values back when the lock is released.
 
+The lock's client: the HAL runs in Android's container, which has a pid namespace of its own, and every
+few seconds it drops a lock whose client process does not exist there ("Client %u does not exist,
+remove lock", libqti-perfd.so). This service's own pid is not in that namespace, so a lock asked with
+it was dropped after 6 to 10 s (found from UTDeck, 2026-11-30). Each lock is asked for a keeper
+instead: a cat inside the container, started with lxc-attach, reading a pipe from this service. The
+keeper's pid inside the container is the lock's client. When the lock is released, or this service
+ends in any way (a crash, SIGKILL), the pipe closes, the keeper ends, and the HAL drops the lock by
+itself at its next check.
+
 The thermal balance levels (UTDeck's stage 6.9): every level has the same two stages on the skin
 sensor (55 and 62 C, the maintainer's values) and only changes which device gives way first:
   1 cpu-max   the GPU, the A720s and the A520s at 55 C; the X4 at 62 C, never below 2.5 GHz (the
@@ -24,6 +33,18 @@ The levels' files are in /usr/share/giuliac/thermal-engine. A switch stops the v
 thermal-engine (Android init's service, through the container), binds the level's file over
 /vendor/etc/thermal-engine.conf (the bind of level 1 stays under it), sets the five devices it steers
 back to no limit (the engine does not release a device it stops controlling, item 23), and starts it.
+
+The bridge (UTDeck's follow-up on a level switch on a hot phone, 2026-11-30): when the engine starts, it
+sets every device it steers whose sensor is past the set point to no limit and steps it down again one
+step a sample (5 s), whatever state the device had (tested with probe rules). On a hot phone that left
+a device without its limit for up to about 75 s. So before a switch, each device the engine has
+throttled is held at the clock limit in force then, through the kernel's user limit, which is separate
+from the engine's (scaling_max_freq of the cluster's cpufreq policy; the GPU's devfreq max_freq), and the
+kernel applies the lower of the two, never below the new rule's floor for the device. A device's
+bridge ends, its user limit back to the top of its table, once the engine has stepped it back to the
+state it had (or further), once its sensor is below the clear point of the new level's rule for it (or
+the new level has no rule for it), or at the latest after the time the engine needs to step back that
+far ((state + 2) samples). Only values already in force are written, all from the vendor's tables.
 
 On the system bus as io.github.alphaliu01.utdeck.Performance1 (/io/github/alphaliu01/utdeck/Performance1),
 in UTDeck's namespace so that any port can offer it:
@@ -38,8 +59,8 @@ in UTDeck's namespace so that any port can offer it:
   method Release(u id)
   signal org.freedesktop.DBus.Properties.PropertiesChanged when Level or Boosting changes
 Started by D-Bus on the first call (giuliac-performance.service); it ends 5 minutes after the last
-hold. Its state is in /run/giuliac-performance.json, so that a restart (or ExecStopPost, with
---reset, after a crash) releases a lock and a level it left behind.
+hold, once no bridge is left. Its state is in /run/giuliac-performance.json, so that a restart (or
+ExecStopPost, with --reset, after a crash) releases a lock, a level and bridges it left behind.
 From a shell: busctl call io.github.alphaliu01.utdeck.Performance1 /io/github/alphaliu01/utdeck/Performance1
 io.github.alphaliu01.utdeck.Performance1 Hold uu 1 0 (held while busctl runs: use a pid instead).
 """
@@ -47,7 +68,6 @@ import json
 import os
 import subprocess
 import sys
-import threading
 import time
 
 BUS_NAME = "io.github.alphaliu01.utdeck.Performance1"
@@ -69,6 +89,16 @@ LEVEL_DIR = "/usr/share/giuliac/thermal-engine"
 ENGINE_CONF = "/android/vendor/etc/thermal-engine.conf"
 ENGINE_SERVICE = "thermal-engine"
 ENGINE_DEVICES = ("cpu-cluster0", "cpu-cluster1", "cpu-cluster2", "cpu-cluster3", "gpu")
+LEVEL1_FILE = "/usr/share/halium-overlay/vendor/etc/thermal-engine.conf"   # bound at boot
+# each device's user limit: (the limit file, the file with the top of its table)
+CPUFREQ = "/sys/devices/system/cpu/cpufreq/policy%d/"
+GPU_DEVFREQ = "/sys/class/kgsl/kgsl-3d0/devfreq/"
+USER_LIMIT = {"cpu-cluster0": (CPUFREQ % 0 + "scaling_max_freq", CPUFREQ % 0 + "cpuinfo_max_freq"),
+              "cpu-cluster1": (CPUFREQ % 2 + "scaling_max_freq", CPUFREQ % 2 + "cpuinfo_max_freq"),
+              "cpu-cluster2": (CPUFREQ % 5 + "scaling_max_freq", CPUFREQ % 5 + "cpuinfo_max_freq"),
+              "cpu-cluster3": (CPUFREQ % 7 + "scaling_max_freq", CPUFREQ % 7 + "cpuinfo_max_freq"),
+              "gpu": (GPU_DEVFREQ + "max_freq", GPU_DEVFREQ + "available_frequencies")}
+BRIDGE_CHECK_S = 1
 ANDROID = ["lxc-attach", "-n", "android", "--"]
 
 
@@ -77,8 +107,148 @@ def log(msg):
 
 
 def level_file(level):
+    if level == 1:
+        return LEVEL1_FILE
     name = dict(LEVELS)[level]
     return "%s/level%d-%s.conf" % (LEVEL_DIR, level, name)
+
+
+def read_text(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def write_text(path, value):
+    with open(path, "w") as f:
+        f.write("%s\n" % value)
+
+
+def rules_of(path):
+    """The rules of a thermal-engine file, per device: (sensor, set point, clear point (m°C), floor
+    (the device's unit, 0 for none), sampling (ms))."""
+    rules, cur = {}, {}
+
+    def end():
+        if "device" in cur and "set_point_clr" in cur:
+            dev = cur["device"]
+            rule = (cur.get("sensor", ""), int(cur.get("set_point", 0)), int(cur["set_point_clr"]),
+                    int(cur.get("device_perf_floor", 0)), int(cur.get("sampling", 5000)))
+            # two rules on one device: the stricter clear point governs the release
+            if dev not in rules or rule[2] < rules[dev][2]:
+                rules[dev] = rule
+    with open(path) as f:
+        for line in f:
+            line = line.split("#")[0].strip()
+            if line.startswith("["):
+                end()
+                cur = {}
+            elif line:
+                k, _, v = line.partition(" ")
+                cur[k] = v.strip()
+    end()
+    return rules
+
+
+def sensor_temp(name):
+    """A thermal zone's temperature by its type, in m°C (None if there is none)."""
+    for d in os.listdir("/sys/class/thermal"):
+        if d.startswith("thermal_zone"):
+            try:
+                if read_text("/sys/class/thermal/%s/type" % d) == name:
+                    return int(read_text("/sys/class/thermal/%s/temp" % d))
+            except (OSError, ValueError):
+                pass
+    return None
+
+
+def cooling_devices():
+    """The engine's devices: name -> cooling device directory."""
+    out = {}
+    for d in sorted(os.listdir("/sys/class/thermal")):
+        if d.startswith("cooling_device"):
+            base = "/sys/class/thermal/" + d
+            try:
+                kind = read_text(base + "/type")
+            except OSError:
+                continue
+            if kind in ENGINE_DEVICES:
+                out[kind] = base
+    return out
+
+
+def limit_top(dev):
+    limit, top = USER_LIMIT[dev]
+    return max(int(v) for v in read_text(top).split())
+
+
+def end_user_limits(devices):
+    """Put the user limit of these devices back to the top of their tables."""
+    for dev in devices:
+        try:
+            write_text(USER_LIMIT[dev][0], limit_top(dev))
+        except (OSError, KeyError, ValueError) as e:
+            log("user limit of %s not put back: %s" % (dev, e))
+
+
+class Bridge:
+    """Throttled devices held at their limit across a level switch (see the top)."""
+
+    def __init__(self):
+        self.held = {}      # device -> the engine's state it had at the switch
+        self.since = {}     # device -> when the switch was (monotonic s)
+        self.rules = {}
+
+    def begin(self, rules):
+        """Before the engine stops: hold every throttled device at the limit in force (rules: the new
+        level's)."""
+        self.rules = rules
+        for dev, base in cooling_devices().items():
+            try:
+                state = max(int(read_text(base + "/cur_state")), self.held.get(dev, 0))
+                if state <= 0:
+                    continue
+                limit = int(read_text(USER_LIMIT[dev][0]))   # the effective limit, the engine's included
+                if dev in rules:
+                    limit = max(limit, rules[dev][3])
+                write_text(USER_LIMIT[dev][0], limit)
+                self.since[dev] = time.monotonic()
+                if dev not in self.held:
+                    log("bridge: %s held at %d (state %d)" % (dev, limit, state))
+                self.held[dev] = state
+            except (OSError, ValueError) as e:
+                log("bridge: %s not held: %s" % (dev, e))
+
+    def check(self):
+        """End the bridges the engine has caught up with or the new rules release; True while any
+        is left."""
+        cooling = cooling_devices()
+        for dev, state in list(self.held.items()):
+            why = None
+            rule = self.rules.get(dev)
+            try:
+                engine = int(read_text(cooling[dev] + "/cur_state"))
+            except (OSError, KeyError, ValueError):
+                engine = None
+            if rule is None:
+                why = "no rule for it at this level"
+            elif engine is not None and engine >= state:
+                why = "the engine at state %d" % engine
+            elif time.monotonic() - self.since[dev] > (state + 2) * rule[4] / 1000:
+                why = "%d samples, the engine at state %s" % (state + 2, engine)
+            else:
+                temp = sensor_temp(rule[0])
+                if temp is None or temp < rule[2]:
+                    why = "%s below %d" % (rule[0], rule[2])
+            if why:
+                end_user_limits([dev])
+                del self.held[dev], self.since[dev]
+                log("bridge: %s ended (%s)" % (dev, why))
+        return bool(self.held)
+
+    def end_all(self):
+        end_user_limits(list(self.held))
+        self.held.clear()
+        self.since.clear()
 
 
 class PerfHal:
@@ -93,11 +263,12 @@ class PerfHal:
         self.client = gbinder.Client(remote, PERF_IFACE)
         self.sm, self.remote = sm, remote
 
-    def _reserved(self, req):
-        # what the vendor's own client (libqti-perfd-client.so) sends: the caller's tid and pid
+    def _reserved(self, req, client):
+        # what the vendor's own client (libqti-perfd-client.so) sends: the caller's tid and pid; here
+        # the keeper's pid inside Android's container for both (see the top)
         req.append_int32(2)
-        req.append_int32(threading.get_native_id())
-        req.append_int32(os.getpid())
+        req.append_int32(client)
+        req.append_int32(client)
 
     def _call(self, code, fill, want_int):
         req = self.client.new_request()
@@ -116,29 +287,55 @@ class PerfHal:
             return value
         return None
 
-    def lift_caps(self):
-        """perfLockAcquire(handle 0, duration 0 (until released), the cap resources) -> handle."""
+    def lift_caps(self, client):
+        """perfLockAcquire(handle 0, duration 0 (until released), the cap resources) -> handle, held
+        while process client (a pid inside Android's container) lives."""
         def fill(req):
             req.append_int32(0)
             req.append_int32(0)
             req.append_int32(len(CAP_RESOURCES))
             for v in CAP_RESOURCES:
                 req.append_int32(v)
-            self._reserved(req)
+            self._reserved(req, client)
         handle = self._call(PERF_LOCK_ACQUIRE, fill, True)
         if handle <= 0:
             raise RuntimeError("perf lock refused (%d)" % handle)
         return handle
 
-    def release(self, handle):
+    def release(self, handle, client):
         def fill(req):
             req.append_int32(handle)
-            self._reserved(req)
+            self._reserved(req, client)
         self._call(PERF_LOCK_RELEASE, fill, False)
 
 
 def android(*args):
     return subprocess.run(ANDROID + list(args), capture_output=True, text=True, timeout=10)
+
+
+class Keeper:
+    """A process inside Android's container that stands for one perf lock (see the top): its shell
+    prints its pid there, then becomes cat on a pipe from this service, so it ends with the pipe."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen(ANDROID + ["/system/bin/sh", "-c", "echo $$; exec /system/bin/cat"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL)
+        line = self.proc.stdout.readline()
+        try:
+            self.pid = int(line)
+        except ValueError:
+            self.stop()
+            raise RuntimeError("no keeper in Android's container (%r)" % line)
+
+    def stop(self):
+        self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc.stdout.close()
 
 
 def engine_state():
@@ -166,24 +363,20 @@ def binds_on(path):
 
 def reset_devices():
     done = []
-    for d in sorted(os.listdir("/sys/class/thermal")):
-        if not d.startswith("cooling_device"):
-            continue
-        base = "/sys/class/thermal/" + d
+    for kind, base in cooling_devices().items():
         try:
-            with open(base + "/type") as f:
-                kind = f.read().strip()
-            if kind in ENGINE_DEVICES:
-                with open(base + "/cur_state", "w") as f:
-                    f.write("0\n")
-                done.append(kind)
+            write_text(base + "/cur_state", 0)
+            done.append(kind)
         except OSError as e:
-            log("cooling device %s: %s" % (d, e))
+            log("cooling device %s: %s" % (kind, e))
     return done
 
 
-def set_level(level):
-    """Load the level's rules into the vendor's thermal-engine (see the top)."""
+def set_level(level, bridge=None):
+    """Load the level's rules into the vendor's thermal-engine (see the top); with a bridge, the
+    throttled devices are held across the switch, and the bridge's check() ends each hold."""
+    if bridge is not None:
+        bridge.begin(rules_of(level_file(level)))
     android("/system/bin/setprop", "ctl.stop", ENGINE_SERVICE)
     if not wait_engine("stopped"):
         log("thermal-engine did not stop; level %d not set" % level)
@@ -217,13 +410,17 @@ def reset(hal_factory=PerfHal):
         state = {}
     if state.get("handle"):
         try:
-            hal_factory().release(int(state["handle"]))
+            # its keeper ended with it, so the HAL drops the lock by itself too; this is sooner
+            hal_factory().release(int(state["handle"]), int(state.get("client", 1)))
             log("released the perf lock %d left by a previous run" % state["handle"])
         except Exception as e:  # the HAL may have restarted, which drops its locks anyway
             log("perf lock %s not released: %s" % (state["handle"], e))
     if state.get("level", 1) != 1 or binds_on(ENGINE_CONF) > 1:
         set_level(1)
         log("thermal level 1 put back after a previous run")
+    if state.get("bridged"):
+        end_user_limits(state["bridged"])
+        log("user limits put back after a previous run: %s" % " ".join(state["bridged"]))
     try:
         os.unlink(STATE)
     except OSError:
@@ -242,6 +439,9 @@ def main_service():
             self.bus, self.loop = bus, loop
             self.hal = None
             self.handle = 0
+            self.keeper = None
+            self.bridge = Bridge()
+            self.bridge_timer = None
             self.level = 1
             self.holds = {}          # id -> (level, unwatch)
             self.order = []          # ids, oldest first
@@ -254,7 +454,24 @@ def main_service():
                 GLib.source_remove(self.idle)
                 self.idle = None
             if not self.holds:
-                self.idle = GLib.timeout_add_seconds(IDLE_S, self.loop.quit)
+                self.idle = GLib.timeout_add_seconds(IDLE_S, self.idle_end)
+
+        def idle_end(self):
+            if self.bridge.held:
+                return True     # once the bridges are over
+            self.loop.quit()
+            return False
+
+        def save_state(self):
+            save({"handle": self.handle, "client": self.keeper.pid if self.keeper else 0,
+                  "level": self.level, "bridged": sorted(self.bridge.held)})
+
+        def check_bridge(self):
+            left = self.bridge.check()
+            self.save_state()
+            if not left:
+                self.bridge_timer = None
+            return left
 
         def props(self):
             return {"Version": dbus.UInt32(1),
@@ -270,19 +487,31 @@ def main_service():
             if self.order and not self.handle:
                 if self.hal is None:
                     self.hal = PerfHal()
-                self.handle = self.hal.lift_caps()
-                log("caps lifted (perf lock %d)" % self.handle)
+                keeper = Keeper()
+                try:
+                    self.handle = self.hal.lift_caps(keeper.pid)
+                except Exception:
+                    keeper.stop()
+                    raise
+                self.keeper = keeper
+                log("caps lifted (perf lock %d, client %d in Android's container)" % (self.handle, keeper.pid))
             if want != self.level:
-                set_level(want)
+                try:
+                    set_level(want, self.bridge)
+                finally:
+                    if self.bridge.held and self.bridge_timer is None:
+                        self.bridge_timer = GLib.timeout_add_seconds(BRIDGE_CHECK_S, self.check_bridge)
                 log("thermal level %d (%s)" % (want, dict(LEVELS)[want]))
                 self.level = want
             if not self.order and self.handle:
                 try:
-                    self.hal.release(self.handle)
+                    self.hal.release(self.handle, self.keeper.pid)
                     log("caps back (perf lock %d released)" % self.handle)
                 finally:
                     self.handle = 0
-            save({"handle": self.handle, "level": self.level})
+                    self.keeper.stop()
+                    self.keeper = None
+            self.save_state()
             now = (self.level, self.handle > 0)
             if now != before:
                 self.PropertiesChanged(INTERFACE, {"Level": dbus.UInt32(self.level),
@@ -389,11 +618,12 @@ def main_service():
     service = Performance(bus, loop)
     name = dbus.service.BusName(BUS_NAME, bus)  # noqa: F841 (held for the service's lifetime)
     loop.run()
-    # the idle timeout ends the loop only without holds, so the caps and level 1 are back already
+    # the idle timeout ends the loop only without holds or bridges, so the caps and level 1 are back
     if service.handle or service.level != 1:
         service.order.clear()
         service.holds.clear()
         service.apply()
+    service.bridge.end_all()
     try:
         os.unlink(STATE)
     except OSError:

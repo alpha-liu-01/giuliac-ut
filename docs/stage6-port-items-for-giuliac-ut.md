@@ -20,7 +20,7 @@ and cpu 7 at idle (`min_cpus` 0), the GPU's governor `msm-adreno-tz` with its ow
 | P8 a pad's raw node | done (`70-giuliac-gamepad-hidraw.rules`) | |
 | P10 playback while recording | done (`4f49be0`) | |
 | P11 a CPU floor in a user's cgroups | done (`5b4005f`) | |
-| **P1** "game in front" | **done** (2026-11-30, image `41880290...`; see P1 below), one follow-up: a level switch on a hot phone | used by UTDeck's 6.6 (the caps lifted during a game) and 6.9 (the levels) |
+| **P1** "game in front" | **done** (2026-11-30, image `41880290...`; see P1 below); both follow-ups fixed the same day (the perf lock's client, a bridge across a hot level switch), image `7c8a38d7...` | used by UTDeck's 6.6 (the caps lifted during a game) and 6.9 (the levels) |
 | P3 the GPU governor | **done, no change** (2026-11-30; see P3 below): in Stray the limit was the 55 °C rule, not the governor | for 6.6: a GPU-bound game needs P1's level 4 or 5, or the GPU ends at 231 MHz after about 2 minutes |
 | **P2** the system's work off the game's cores | open | before 6.6 (recommended): 6.6's first step moves UTDeck's helpers and Steam onto the A520s, where Lomiri's render thread, PulseAudio and most interrupts partly run today |
 | P4 the frame's way to the panel | open | later: large, and UTDeck's limiter adapts to the latency |
@@ -96,8 +96,59 @@ skin limit chosen in item 23. To try: reset only the devices the new level does 
 device both levels steer its earlier state back; first a test of what the engine does with a device
 already at a state when it starts (a switch with the skin above 56 °C, the states read every second).
 
+Done in the port (2026-11-30, giuliac-ut's `docs/stage3-display-performance.md`, item 12, "the perf
+lock's client and a level switch on a hot phone"; image `7c8a38d7...`). The test, with probe
+rules at 30 °C standing in for a hot skin: on a restart the engine itself sets every device it steers
+whose sensor is past the set point to no limit, then steps it again from 0. It leaves a device it steers
+but that is cool, and one it does not steer, at the state it had. So neither suggestion above can work
+inside the engine. Instead, the maintainer's choice, a bridge:
+- Before the switch, every throttled device is held at the clock limit in force then, through the
+  kernel's user limit (`scaling_max_freq` of the cluster's policy; the GPU's `devfreq/max_freq`), which
+  the kernel combines with the engine's (the lower wins). The held clock is never below the new rule's
+  floor.
+- A bridge ends when the engine has stepped the device back to its state, when the sensor is below the
+  new rule's clear point (or the new level has no rule for the device), or after (state + 2) samples.
+- Only values already in force are written.
+
+Live, from state 7: the GPU (still hot) was held at 500 MHz while the engine stepped back, then went on
+down from 422 MHz with no jump. The X4 (with a floor) was held at its floor. The devices cool under the
+new rules or not steered by them were released at once. Afterwards, every user limit was back at the
+top. On a phone in use, a hot switch now keeps each device's limit.
+
+**A second follow-up, found from UTDeck (2026-11-30): the perf lock is dropped after 6-10 s.** In
+UTDeck's first game with the hold (Stray, level 4; UTDeck's `stage6.9-thermal-levels.md`), the level
+worked but `sched_fmax_cap` read the vendor's values throughout, with the service still holding its
+lock. A hold from a shell (level 1, no engine restart) lifted the caps at once, and they came back after
+6.2 s and 9.4 s. The cause: Android's container has a pid namespace of its own (`NSpid` of the perf HAL:
+3453 outside, 839 inside; Android's init 1856 and 1), and `PerfHal._reserved()` passes the service's own
+tid and pid (48611), which do not exist inside it. The HAL checks its clients through
+`/proc/<pid>/status` (`libqti-perfd.so`: "Client %u does not exist, remove lock (handle=%d) associated
+with client") and removes the lock at its next check. Ways to fix it (the port's choice):
+- a keeper process inside the container for each hold (started with `lxc-attach`, its inside pid read
+  from `NSpid` in `/proc/<outside pid>/status`), passed as the client and ended at the release; the HAL
+  then also drops the lock by itself if the keeper dies;
+- or a long-lived process inside the container (its init, 1) as the client, with the release left to
+  the service and its crash clean-up (`--reset`, `ExecStopPost`), as today.
+To check after it: a hold of 90 s or more with `sched_fmax_cap` read every second (the earlier tests
+read within the first 10-15 s, before or near the HAL's check).
+
+Done in the port (2026-11-30, the same section; image `7c8a38d7...`): the first way. For each
+lock the service starts a keeper inside the container: `lxc-attach` runs a shell that prints its own pid
+there (`echo $$`, so no `NSpid` lookup) and becomes `cat` on a pipe from the service. That pid is passed
+as both tid and pid. The release ends the keeper, and if the service ends in any other way, the pipe
+closes and the keeper with it, so the HAL drops the lock by itself. The HAL's check runs at irregular
+times: with the old client, the lock went after 17 s in one test and outlived 30 s in another. Live:
+- a lock for a keeper held for 95 s, then for 240 s (`sched_fmax_cap` read every second);
+- a keeper ended with no release: the caps were back 14 s later;
+- through D-Bus, `Hold(4, a 110 s process)` as phablet: the caps lifted the whole time, then level 1 and
+  the vendor's caps.
+
+On image `7c8a38d7...`, `Hold(4, a 70 s process)` as phablet kept the caps lifted for all 70 s, then
+level 1 and the vendor's caps came back. 6.9's measurements can use it.
+
 UTDeck's part: `game-run.sh` holds `Performance1` with the game's level and process when the service
-exists (as it holds `RequestCap`); a per-game level in the app comes with 6.9.
+exists (as it holds `RequestCap`); done 2026-11-30 (6.9's first step), a per-game level in the app comes
+with 6.9.
 
 ## P2. The system's own work off the cores a game needs
 

@@ -1290,6 +1290,75 @@ inactive and activatable. With the maintainer's OK, as phablet, `Hold(2, a 10 s 
 the service, the caps lifted (perf lock 18) and level 2 loaded; when the process ended, level 1 and the
 vendor's caps came back. A game's run at each level waits for UTDeck's `game-run.sh`.
 
+### Item 12: the perf lock's client and a level switch on a hot phone (2026-11-30, UTDeck's P1 follow-ups)
+
+UTDeck's first game with a hold (Stray at level 4, UTDeck's `stage6.9-thermal-levels.md`) found the
+level working but the caps not lifted: `sched_fmax_cap` read the vendor's values throughout. Its port
+items document also asked about a level switch on a hot phone, which left devices without their limit
+for up to about 75 s.
+
+**The perf lock was dropped.** The perf HAL runs in Android's container, which has a pid namespace of its
+own (the HAL is 3453 outside, 839 inside). The service passed its own thread and process id as the
+lock's client, as the vendor's client library does. That id does not exist inside the container, and
+the HAL drops a lock whose client is gone ("Client %u does not exist, remove lock", `libqti-perfd.so`).
+It checks at irregular times: with the old client, the lock went after 6.2 and 9.4 s in UTDeck's tests,
+held at least 30 s in one of mine and went after 17 s in another. The earlier tests here (15 s and 10 s)
+read the caps before that check.
+
+The fix: for each lock, the service starts a keeper inside the container (`lxc-attach`, a shell that
+prints its pid there and becomes `cat` on a pipe from the service). The keeper's pid inside is the
+client, for the thread id too. The release ends the keeper. If the service ends in any other way (a
+crash, SIGKILL), the pipe closes, the keeper ends, and the HAL drops the lock by itself.
+
+**What the engine does on a restart.** Probe rules on the skin at 30 °C (the phone at 35 to 36 °C, so
+"hot"), sampled every second, stepped all five devices to state 7. Then the engine was restarted with
+other rules and no reset (`tools/phone-debug/thermal-switch-test.py`):
+
+| Device | Under the new rules | What the engine did |
+| --- | --- | --- |
+| the GPU | still at 30 °C (hot) | set it to 0 itself on its first sample, then stepped 1, 2, ... a sample |
+| the X4 | at 45 °C (cool) | left it at 7 |
+| the A520s and A720s | not steered | left them at 7 |
+
+So skipping the reset for a device the new level steers would not help: the engine itself starts a hot
+device from no limit. Its binary has no setting for a starting state.
+
+**The bridge** (the maintainer's choice). Before the switch, every device the engine has throttled is
+held at the clock limit in force then, through the kernel's user limit:
+- `scaling_max_freq` of the cluster's cpufreq policy for a CPU cluster;
+- `devfreq/max_freq` for the GPU.
+
+That user limit is separate from the engine's, and the kernel applies the lower of the two. The held
+clock is never below the new rule's floor for the device. A device's bridge ends, with its user limit
+back at the top of its table, at the first of:
+- the engine has stepped the device back to the state it had;
+- the device's sensor is below the clear point of the new level's rule for it, or the new level has no
+  rule for it;
+- the time the engine needs to step back that far has passed, (state + 2) samples (a floor can stop the
+  engine short of the old state).
+
+The values written are the ones already in force, all from the vendor's tables. The X4's states do not
+match its listed table one to one (35 states, 31 frequencies listed without its top ones), so the bridge
+reads the limit in force rather than converting a state. The service checks its bridges every second,
+keeps running until they are over, and keeps them in `/run/giuliac-performance.json`, so that `--reset`
+after a crash puts the user limits back.
+
+**Live** (2026-11-30, the maintainer's OK; skin 35 to 38 °C; files in `/run`, put back after):
+
+| Test | Result |
+| --- | --- |
+| a lock for a keeper, 95 s, then 240 s, the caps read every second (`tools/phone-debug/perf-lock-test.py`) | lifted from 0 s to the end both times; released: the vendor's values |
+| the keeper ended with no release | the caps back 14 s later, the HAL's own drop |
+| a lock for the service's own pid, as before | dropped after 17 s in one run, held 30 s in another |
+| the bridge: probe rules A (all at 30 °C) to state 7, then rules C through the service's own switch | the GPU (still hot) held at 500 MHz while the engine stepped back 0 to 7, released at 7, then on down from 422 MHz with no jump; the X4 (hot, floor 2995.2 MHz) held at the floor instead of 2880, the engine stopping at the floor (state 5), released after 9 samples; cpu2-4 (cool under C) and cpu0-1 and cpu5-6 (not steered) released at once; level 1 after: every user limit at the top of its table |
+| the service over D-Bus (its new file bound over the installed one), `Hold(4, a 110 s process)` as phablet | the caps lifted for all 110 s, client 4989 in the container; when the process ended: level 1, the vendor's caps, the lock released |
+
+Image `7c8a38d7...` (2026-11-30): the boot log as before (`console-setup` fails on the read-only root as
+on the last boot), the vendor's caps, level 1 and every user limit at the top at boot. With the
+maintainer's OK, as phablet, `Hold(4, a 70 s process)`: D-Bus started the service, `Level` 4 and
+`Boosting` true, the caps lifted for all 70 s (client 2849 in the container); when the process ended,
+level 1 and the vendor's caps came back and the lock was released.
+
 ### 13. UTDeck's runtime and app
 
 Goal: UTDeck installed as on the other phones: the runtime (Wine, FEX, Box64, DXVK, VKD3D-Proton),
@@ -2133,6 +2202,13 @@ Android build.
   already reaches 903 MHz. In Stray, 100 against 200 made no difference: the GPU sat at the maximum that
   stage 1 allowed, which fell from 903 to 231 MHz in a minute after 55 °C (75 fps down to 14). No change.
   The A/B on a cool phone was skipped (the maintainer: 903 MHz lasts only seconds under the current rules).
+- 2026-11-30: item 12 (UTDeck's P1 follow-ups): the perf HAL dropped the service's lock after 6 to 17 s,
+  since its client pid did not exist in Android's pid namespace; now a keeper process inside the container
+  is the client (caps held 240 s). A level switch on a hot phone: the engine restarts a hot device from
+  no limit, so a bridge holds each throttled device at its limit through the kernel's user limit until
+  the engine is back there.
+- 2026-11-30: image `7c8a38d7...`: boot clean; `Hold(4)` from the image kept the caps lifted for 70 s, then
+  level 1 and the vendor's caps.
 
 ## Sources
 
