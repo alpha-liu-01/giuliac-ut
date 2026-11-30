@@ -1124,6 +1124,111 @@ Image `36966149...` (2026-11-29): the boot log as before (no new errors). The dr
 PulseAudio kept `effective uclamp.min 0`. A test scope with a floor of 50 %: 0 with `app.slice` at 0,
 512 with `app.slice` at `max` (written as phablet), 0 again after (put back).
 
+### Item 12: a "game in front" interface (2026-11-30, UTDeck's port item P1)
+
+What Android's performance HAL does for a game and nothing did here (see "Stray held at 24 to 30
+fps" above): the vendor's clock caps (`/proc/sys/walt/sched_fmax_cap` `1804800 2707200 2707200
+2147483647`, the A520s at 1.8 of 2.27 GHz and both A720 clusters at 2.7 of 3.15 and 2.96 GHz) stay
+until a hint lifts them, and one thermal order cannot suit every game. UTDeck's baseline (in its
+repository): Stray ends held by the GPU, Tales of Arise by the X4 alone, Ys IX by the GPU and the A720s
+at 499 MHz. UTDeck asks for both through one interface in its namespace,
+`io.github.alphaliu01.utdeck.Performance1`: one call when a game comes to the front, with one of five
+thermal balance levels chosen per game in UTDeck, and the end of it when the game leaves or its
+process ends.
+
+**The vendor's hints** (read-only, 2026-11-30). The perf HAL is `vendor.qti.hardware.perf2-hal-service`,
+an AIDL service (`vendor.qti.hardware.perf2.IPerf/default`, version 1). Its hints are in
+`/vendor/etc/perf/perfboostsconfig.xml`, 22 of them: app launch (`0x1081`, its types 6 and 9 the game
+launch boosts, 2 s), scroll, drag, rotation, the frame rate's scheduler settings (`0x1094`, `0x109B`)
+and the early wakeups (`0x1098` to `0x109A`) are all boosts of at most a few seconds or tunings for a
+frame rate. Only one is sustained and lifts the caps: "Performance mode" (`0x1091`, no timeout, held
+until released). It sets `MPCTLV3_SCHED_FMAX_CAP` for the four clusters and
+`MPCTLV3_SCHED_MAX_FREQ_PARTIAL_HALT` (a cap WALT applies while cores are partly halted, 1190400 here)
+to `0x7FFFFFFF` (none), but also raises the minimum clocks to 1785, 800, 1670 and 1785 MHz and adds a
+uclamp boost, an LLCC (the system cache's bandwidth) vote and an idle bias, for as long as it is held.
+
+**The maintainer's choice** (2026-11-30): the caps only. A perf lock through the vendor's HAL with
+exactly the cap resources of Performance mode at its values, and nothing else from it: no raised
+minimum clocks, and the cores still parked at idle. The HAL puts the vendor's values back when the
+lock is released.
+
+**Reaching the HAL from Ubuntu Touch.** Through libgbinder's Python binding (`python3-gbinder`, as the
+display service reaches its HAL). The interface is not published; its methods were read from the
+vendor's own client library (`/vendor/lib64/vendor.qti.hardware.perf2-V1-ndk.so`: the C++ signatures
+of `BpPerf`, and each method's transaction code where it calls `AIBinder_transact`). They are numbered
+in alphabetical order: `perfHint` 7, `perfLockAcquire(int handle, int duration, int[] resources,
+int[] reserved) -> int` 11, `perfLockRelease(int handle, int[] reserved)` 13. What the vendor's own
+client (`libqti-perfd-client.so`) sends in `reserved`: the caller's thread id and process id; it takes
+1 to 64 values and refuses a negative duration. Duration 0 holds the lock until it is released.
+
+**The thermal balance levels** (the maintainer: all five now). Every level keeps the two stages of
+item 23 on `skin-msm-therm`, 55 °C (released below 53 °C) and 62 °C (below 59 °C), and the vendor's
+own limits above them; a level only changes which device gives way at which stage, and how far. "A
+middle step" is the middle entry of the device's own frequency table: 2188.8 MHz for cpu2-4 (32
+steps), 2035.2 MHz for cpu5-6 (29) and 2112.0 MHz for cpu7 (31).
+
+| Level | At 55 °C | At 62 °C |
+| --- | --- | --- |
+| 1 cpu-max (as before, the boot's rules) | the GPU, the A720s, the A520s | the X4, never below 2.5 GHz |
+| 2 cpu | the GPU, the A520s | the A720s and the X4, each down to its middle step |
+| 3 balanced | every device | |
+| 4 gpu | the A520s, the A720s; the X4 down to its middle step | the GPU |
+| 5 gpu-max | the X4, the A720s, the A520s | the GPU, never below 680 MHz |
+
+Level 5 is level 1 mirrored: 680 MHz is 75 % of the GPU's 903, as level 1's 2.5 GHz floor is of the
+X4's 3.3 GHz.
+
+**How a level is switched.** thermal-engine reads its rules only when it starts, and item 23 found that
+it does not release a device it stops controlling. So a switch, about 0.1 to 0.2 s:
+- stops the engine (Android init's `ctl.stop thermal-engine`, with the container's `setprop` through
+  `lxc-attach`, as `mark-boot-successful` runs `bootctl`);
+- binds the level's file (`/usr/share/giuliac/thermal-engine/levelN-name.conf`) over
+  `/android/vendor/etc/thermal-engine.conf`, on top of the Halium overlay's level 1, which stays
+  under it (the two paths of the vendor's directory are one shared peer group, so the container sees
+  it); level 1 is that bind taken away;
+- sets the five devices it steers (`cpu-cluster0` to `cpu-cluster3`, `gpu`) back to no limit;
+- starts the engine again, which steps them down again from there if the skin is past a set point.
+
+**The interface**, [performance-service.py](../overlay/system/usr/libexec/giuliac/performance-service.py)
+(`giuliac-performance.service`, started by D-Bus on the first call, as `Boost1`; its policy lets any
+local user call it, as `DisplayTiming1`'s does):
+- `Hold(u level, u pid) -> (u id)`: lifts the caps and sets the level (0: the port's default, 1) until
+  process `pid` ends (pid 0: until the caller leaves the bus) or `Release(id)`. As with `RequestCap`,
+  the newest hold's level wins; after the last one, the caps and level 1 come back.
+- `Release(u id)`.
+- Properties `Version` (1), `Levels` (`a(us)`: the five as number and name), `Level`, `Boosting`, with
+  `PropertiesChanged` when the last two change.
+- It ends 5 minutes after the last hold. Its state (the lock's handle, the level) is kept in
+  `/run/giuliac-performance.json`, so that its next start, or `ExecStopPost` after a crash, releases a
+  lock and a level it left behind.
+
+**Live** (2026-11-30, the maintainer's OK; skin 33.6 to 35.7 °C, so no rule acted; everything from
+`/run` and bind mounts, put back after):
+
+| Test | Result |
+| --- | --- |
+| the perf lock alone, 15 s | `sched_fmax_cap` `2147483647` on all four and the partial halt cap too, from 1 s to 15 s; `policy2`'s maximum 3148.8 MHz; released: `1804800 2707200 2707200 2147483647` and 1190400 again |
+| levels 2, 3, 4, 5, then 1 | each in 0.1 to 0.2 s; the engine running; its active settings (`thermal-engine-v2 -o` in the container) exactly the level's rules, floors included; all five devices at 0; level 1 with only the overlay's bind left |
+| the GPU floor's unit (a probe rule on the GPU alone at 30 °C, floor 680000000, sampled every second) | the GPU's maximum 903, 834, 770, 720, then 680 MHz, held there for 16 s: the floor is in Hz; level 1 again: 903 MHz, state 0 |
+| the service over D-Bus (its policy bound at runtime) | `Hold(4, a process's pid)` as phablet: Level 4, Boosting, the caps lifted; level 7 refused ("no level 7 (1 to 5)"); `Hold(5, 0)` from a bus client: level 5 while it ran, level 4 back when it left; the process ended: level 1 and the vendor's caps back, the lock released |
+| a crash (`kill -9` of the service while holding level 3) | the caps and level 3 left behind, as expected; `--reset` released the lock (handle 87) and put level 1 back |
+
+Hardware safety: the caps lifted are the vendor's own resource values from its own Performance mode,
+set and put back by the vendor's HAL; the levels use only the vendor's frequency tables, and the skin
+set points and the vendor's own limits are the same at every level.
+
+UTDeck's part (in its repository): `game-run.sh` calls `Hold` with the game's level and process when the
+service exists, as it calls `RequestCap`.
+
+To check after the next image: the service started by D-Bus on the first call, and a game's run
+through UTDeck at each level.
+
+Image `41880290...` (2026-11-30): the boot log as before (no new errors; the BlueZ start race of item 21's
+last image did not come back), the vendor's caps and level 1 at boot, `giuliac-performance.service`
+inactive and activatable. With the maintainer's OK, as phablet, `Hold(2, a 10 s process)`: D-Bus started
+the service, the caps lifted (perf lock 18) and level 2 loaded; when the process ended, level 1 and the
+vendor's caps came back. A game's run at each level waits for UTDeck's `game-run.sh`.
+
 ### 13. UTDeck's runtime and app
 
 Goal: UTDeck installed as on the other phones: the runtime (Wine, FEX, Box64, DXVK, VKD3D-Proton),
@@ -1957,6 +2062,12 @@ Android build.
 - 2026-11-29: item 21: the NTSync module loaded at every boot (the maintainer, after game tests), by
   `giuliac-ntsync.service` with its crash guard.
 - 2026-11-29: image `e664a2cd...`: NTSync loaded at boot (24 s), 60 s stable, the test 14 of 14 as phablet.
+- 2026-11-30: item 12 (UTDeck's P1): `io.github.alphaliu01.utdeck.Performance1`: while a game holds it, the
+  vendor's clock caps lifted through its perf HAL (only the cap resources of its Performance mode, the
+  maintainer's choice) and one of five thermal balance levels (the same 55/62 °C stages, a different
+  order per level); live: caps lifted and put back, the five levels switched in 0.2 s, the GPU floor in Hz.
+- 2026-11-30: image `41880290...`: boot clean; `Performance1` started by D-Bus on a first hold, the caps and
+  level 2 for its process, put back when it ended.
 
 ## Sources
 

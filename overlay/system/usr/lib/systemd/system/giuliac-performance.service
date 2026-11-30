@@ -1,0 +1,12 @@
+[Unit]
+Description=UTDeck's "game in front" interface: the vendor's clock caps lifted and a thermal level (io.github.alphaliu01.utdeck.Performance1)
+# See /usr/libexec/giuliac/performance-service.py: started by D-Bus on a game's first hold, ends
+# 5 minutes after the last one (docs/stage3-display-performance.md, item 12, UTDeck's port item P1).
+# After a crash, ExecStopPost releases the perf lock and puts thermal level 1 back.
+After=lxc-android-config.service
+
+[Service]
+Type=dbus
+BusName=io.github.alphaliu01.utdeck.Performance1
+ExecStart=/usr/bin/python3 -I /usr/libexec/giuliac/performance-service.py
+ExecStopPost=/usr/bin/python3 -I /usr/libexec/giuliac/performance-service.py --reset
