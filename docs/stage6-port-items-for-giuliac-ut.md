@@ -10,10 +10,9 @@ values. UTDeck asks for them through interfaces in its own namespace and never n
 
 ## Status and order (2026-11-30)
 
-UTDeck's stages 6.1 to 6.5 are done (P1's row and section updated the same day in giuliac-ut).
-Read on the phone that day: `sched_fmax_cap` still
-`1804800 2707200 2707200 2147483647`, `core_ctl` still parks cpu 5-6 and cpu 7 at idle (`min_cpus` 0),
-the GPU's governor `msm-adreno-tz` with its own tunables.
+UTDeck's stages 6.1 to 6.5 are done, 6.7 on the Ace 5 too. Read on the phone that day: `sched_fmax_cap`
+`1804800 2707200 2707200 2147483647` at idle (lifted only while a game holds P1), `core_ctl` parks cpu 5-6
+and cpu 7 at idle (`min_cpus` 0), the GPU's governor `msm-adreno-tz` with its own tunables.
 
 | Item | State | Needed for |
 |---|---|---|
@@ -21,8 +20,8 @@ the GPU's governor `msm-adreno-tz` with its own tunables.
 | P8 a pad's raw node | done (`70-giuliac-gamepad-hidraw.rules`) | |
 | P10 playback while recording | done (`4f49be0`) | |
 | P11 a CPU floor in a user's cgroups | done (`5b4005f`) | |
-| P1 "game in front" | done in the port (2026-11-30, uncommitted, in the next image): `Performance1`, the caps lifted and five thermal levels | UTDeck's 6.6 and 6.9 can start once the image is in and `game-run.sh` calls `Hold` |
-| **P3** the GPU governor | open | before 6.6 (recommended): in 6.3 to 6.5 the GPU sat 80-93 % busy at 310-578 of 903 MHz (Goat Simulator at 720p: 500 MHz), so every GPU-bound game loses frames to it, and a higher clock changes the heat 6.6's 10-minute runs measure |
+| **P1** "game in front" | **done** (2026-11-30, image `41880290...`; see P1 below), one follow-up: a level switch on a hot phone | used by UTDeck's 6.6 (the caps lifted during a game) and 6.9 (the levels) |
+| P3 the GPU governor | **done, no change** (2026-11-30; see P3 below): in Stray the limit was the 55 °C rule, not the governor | for 6.6: a GPU-bound game needs P1's level 4 or 5, or the GPU ends at 231 MHz after about 2 minutes |
 | **P2** the system's work off the game's cores | open | before 6.6 (recommended): 6.6's first step moves UTDeck's helpers and Steam onto the A520s, where Lomiri's render thread, PulseAudio and most interrupts partly run today |
 | P4 the frame's way to the panel | open | later: large, and UTDeck's limiter adapts to the latency |
 | P6 Q-Sync for power | open | later: only if it measures lower power |
@@ -57,50 +56,48 @@ own limits stay the same at every level (a level only changes which device gives
 UTDeck's baseline Stray ends held by the GPU, Tales of Arise by the X4 alone, Ys IX by the GPU and the
 A720s at 499 MHz, so one order cannot suit all three.
 
-Done in the port (2026-11-30, giuliac-ut's `docs/stage3-display-performance.md`, item 12, "a 'game in
-front' interface"; not committed yet, in the next image):
-- **The interface**, on the system bus as `io.github.alphaliu01.utdeck.Performance1`
-  (`/io/github/alphaliu01/utdeck/Performance1`), started by D-Bus on the first call, open to any local
-  user:
-  - `Hold(u level, u pid) -> (u id)`: the caps lifted and the level set until process `pid` ends
-    (pid 0: until the caller leaves the bus) or `Release(id)`; level 0 means the port's default (1).
-    As with `RequestCap`, the newest hold's level wins, and after the last one the caps and level 1
-    come back.
-  - `Release(u id)`.
-  - Properties `Version` (1), `Levels` (`a(us)`), `Level`, `Boosting`, with `PropertiesChanged`.
-  - A profile is a level number, from 1 to 5, not a name: `Levels` gives each one's name.
-- **The hint.** The vendor's only sustained hint that lifts `sched_fmax_cap` is its "Performance mode"
-  (`0x1091`), which also raises the minimum clocks to 1785, 800, 1670 and 1785 MHz and adds a uclamp
-  boost and an LLCC vote while held. The maintainer chose the caps only: a perf lock through the
-  vendor's HAL (`vendor.qti.hardware.perf2.IPerf/default`, AIDL) with just that hint's cap resources at
-  its values. All four clusters are uncapped (the A720s reach 3148.8 and 2956.8 MHz, the A520s 2265.6)
-  and WALT's partial halt cap is lifted too. The minimum clocks stay the vendor's, and the cores still
-  park at idle (`core_ctl` unchanged).
-- **The levels**, the maintainer's choice to do all five now. Every level keeps the two skin stages,
-  55 °C (released below 53) and 62 °C (below 59), and the vendor's own limits. A middle step is the
-  middle entry of the device's frequency table: 2188.8 MHz for cpu2-4, 2035.2 for cpu5-6, 2112.0 for
-  cpu7.
+### Done in the port (2026-11-30)
 
-  | Level | At 55 °C | At 62 °C |
-  | --- | --- | --- |
-  | 1 cpu-max (the rules at boot, as before) | the GPU, the A720s, the A520s | the X4, never below 2.5 GHz |
-  | 2 cpu | the GPU, the A520s | the A720s and the X4, each down to its middle step |
-  | 3 balanced | every device | |
-  | 4 gpu | the A520s, the A720s; the X4 down to its middle step | the GPU |
-  | 5 gpu-max | the X4, the A720s, the A520s | the GPU, never below 680 MHz (75 % of its top, as level 1's floor is of the X4's) |
+giuliac-ut's `docs/stage3-display-performance.md`, item 12, "a 'game in front' interface"; image
+`41880290...`. Checked from UTDeck the same day (read-only):
 
-  A switch takes 0.1 to 0.2 s. thermal-engine is restarted with the level's rules, and the five devices
-  it steers start again from no limit, so a game that switches levels hot gets a few seconds unlimited
-  before the rules step it down again.
-- **Live**, without a game (skin 34 to 36 °C):
-  - the caps were lifted for 15 s and put back exactly;
-  - each level's rules were what thermal-engine loaded;
-  - the GPU floor held at 680 MHz under a probe rule;
-  - holds were ended by a process exiting and by a bus client leaving;
-  - a crash of the service was cleaned up by its `ExecStopPost`.
-- **For UTDeck:** `game-run.sh` calls `Hold(level, game pid)` when the name is activatable, and needs
-  no `Release` when the game's process ends. Then its 6.6 measures against the lifted caps, and its
-  6.9 picks the level per game.
+- `io.github.alphaliu01.utdeck.Performance1` (`/io/github/alphaliu01/utdeck/Performance1`, D-Bus
+  activated, ends 5 minutes after the last hold): `Hold(u level, u pid) -> (u id)` (level 0 is the
+  port's default, 1), `Release(u id)`; properties `Version` 1, `Levels`
+  (`1 cpu-max, 2 cpu, 3 balanced, 4 gpu, 5 gpu-max`), `Level`, `Boosting`. As `RequestCap`: held until
+  the process ends, the newest hold wins, level 1 and the vendor's caps after the last.
+- The caps: a perf lock through the vendor's perf HAL with exactly the cap resources of its
+  "Performance mode" (`sched_fmax_cap` for the four clusters and the partial halt cap to none), put back
+  by the HAL. The maintainer's choice: the caps only, not that mode's raised minimum clocks, uclamp
+  boost, cache vote or idle bias; `core_ctl` still parks the fast cores at idle (to be judged in 6.6).
+  At idle: `1804800 2707200 2707200 2147483647` and 1190400, the vendor's.
+- The levels, one rule file each (level 1 is the boot's), all at the same skin set points (55 °C,
+  released below 53; 62 °C, below 59) and the vendor's own limits above them; each floor an entry of
+  its device's table (cpu2-4 2188.8 MHz, the upper of its two middle steps of 32; cpu5-6 2035.2; cpu7
+  2112.0, at level 1 2496.0; the GPU 680 MHz):
+
+| Level | At 55 °C | At 62 °C |
+| --- | --- | --- |
+| 1 cpu-max | the GPU, the A720s, the A520s | the X4, not below 2496 MHz |
+| 2 cpu | the GPU, the A520s | the A720s and the X4, down to their middle steps |
+| 3 balanced | every device | |
+| 4 gpu | the A520s, the A720s, the X4 down to its middle step | the GPU |
+| 5 gpu-max | the X4, the A720s, the A520s | the GPU, not below 680 MHz |
+
+**A follow-up for the port: a level switch on a hot phone.** `set_level()` stops thermal-engine, sets
+all five devices it steers to state 0 (no limit) and starts it again (the engine does not release a
+device it stops controlling, so the reset is needed), and the engine steps each device down one level
+per 5 s sample. With the skin already past a set point, the devices run without their limit until
+stepped back: up to about 75 s for the X4 (15 steps were seen at level 1), 45 s for the GPU (9), and
+with the caps lifted. It happens when a game starts on a phone still hot from the last one with
+another level (and at the last release, on an idle phone). The vendor's own limits stay (cpufreq at 90
+°C, the GPU at 95 °C, core pauses at 108 and 110 °C), so it is no damage risk, but it overshoots the
+skin limit chosen in item 23. To try: reset only the devices the new level does not steer, or give a
+device both levels steer its earlier state back; first a test of what the engine does with a device
+already at a state when it starts (a switch with the skin above 56 °C, the states read every second).
+
+UTDeck's part: `game-run.sh` holds `Performance1` with the game's level and process when the service
+exists (as it holds `RequestCap`); a per-game level in the app comes with 6.9.
 
 ## P2. The system's own work off the cores a game needs
 
@@ -116,6 +113,35 @@ that tuning measures.
 
 Port item 6, measured in item 23's run: `msm-adreno-tz` holds 310 to 578 MHz at 70 to 83 % busy with
 all 12 levels allowed. Its own tunables only (as stone's `mod_percent`), never the frequency table.
+
+### Measured in the port (2026-11-30)
+
+giuliac-ut's `docs/stage3-display-performance.md`, item 6, "the governor in a game". Nothing changed in
+the image.
+
+- **The tunable works.** `devfreq/mod_percent` (the vendor's 100) is honoured. The other tunables,
+  `dcvs_tuning_*`, are undocumented and stay at 0.
+- **The governor already reaches the top.** With a synthetic GPU-bound load through the vendor's GL
+  driver, 100 already reached 903 MHz (90 fps, 903 MHz 81 % of the time); 150, 200 and 300 gave nothing
+  more. Where the panel caps the frame rate, a higher value only raises the clock (300: 903 MHz at 35 %
+  busy against 500 MHz at 62 %), which costs power and heat.
+- **In Stray, the thermal rule set the clock.** The game ran at 720p, standing still, at level 1
+  (no hold), the phone charging:
+  - On a cool phone the GPU was at 903 of 903 MHz at 77 to 89 % busy.
+  - From a 55 °C skin, stage 1 stepped its maximum down one step every 5 s: 903 to 231 MHz in about a
+    minute. It then stayed at 231 to 366 MHz while the skin sat at 55 to 56 °C, because it steps back
+    up only below 53 °C.
+  - Stray went from 75 fps (36 s in) to 41 (56 s) and then 14 to 21 fps (from 107 s).
+  - Alternating 100 and 200 every 20 s in that state changed nothing: the GPU was at its allowed
+    maximum in every sample, 87 to 97 % busy.
+- **For UTDeck:** the clocks UTDeck read as the governor's (6.3 to 6.5) need the GPU's allowed maximum
+  beside them (`/sys/class/kgsl/kgsl-3d0/devfreq/max_freq`, or the `.sensors` log's "cur/max"). Where
+  the two are equal, the thermal rule set the clock. For a GPU-bound game, P1's level 4 (the GPU's
+  rule at 62 °C) or level 5 (floor 680 MHz) is what keeps the GPU up.
+- **Skipped:** item 23's run (310 to 422 MHz at 73 to 83 % busy, nothing throttled) is not explained by
+  Stray's. An A/B on a cool phone could test `mod_percent` there, but the maintainer skipped it: under
+  the current thermal rules the GPU holds 903 MHz for only a few seconds, too short to measure.
+  `mod_percent` stays at the vendor's 100.
 
 ## P4. The frame's way to the panel
 

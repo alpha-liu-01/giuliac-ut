@@ -556,6 +556,67 @@ What is known: on stone, `msm-adreno-tz` saw about 60 % busy for serialized fram
 Planned steps: measure under item 2's scrolling and item 14's game; change only the governor's
 own tunables, never the frequency table.
 
+### Item 6: the governor in a game (2026-11-30, UTDeck's port item P3)
+
+UTDeck's port item P3 reads two observations as `msm-adreno-tz` holding a GPU-bound game back: item 23's
+run (310 to 422 MHz at 73 to 83 % busy, all levels allowed) and UTDeck's stages 6.3 to 6.5 (310 to 578 of
+903 MHz at 80 to 93 % busy). It asks for the governor's own tunables, as stone's `mod_percent`.
+
+**What there is to tune.** `msm-adreno-tz` is the only GPU governor in this kernel. Its tunable is
+`devfreq/mod_percent` (the vendor's 100): the governor scales the busy time it sees by it, so at 200 a GPU
+50 % busy looks full. Next to it, `dcvs_tuning_mingap`, `dcvs_tuning_numbusy` and `dcvs_tuning_penalty`
+(all 0) are, by their names, tunables of the GMU's own clock scaling (the GMU is the GPU's management
+microcontroller). Nothing documents them, so they stay at 0.
+
+**A synthetic load** (`tools/phone-debug/gpu-load.qml` with `gpu-governor-test.sh`, the maintainer's OK,
+the screen on): a full-screen shader through the vendor's GL driver, whose loop count sets the GPU's work
+per frame. `mod_percent` was put back to 100 after each run.
+
+| Shader loop | `mod_percent` 100 | higher |
+| --- | --- | --- |
+| 48 (120 fps either way) | 460 to 514 MHz, 61 to 64 % busy | 300: 903 MHz 85 % of the time, 34 to 36 % busy |
+| 256 (held by the GPU) | 90 fps, 903 MHz 81 % of the time | 150, 200, 300: 82 to 83 fps each, the phone warming (skin up to 48 °C) |
+| 384 | 56 fps at 839 to 903 MHz | |
+
+So this kernel honours `mod_percent`, and at 100 a steady GPU-bound load already climbs to the top step.
+A higher value only raises the clock where the panel caps the frame rate, which spends power for nothing.
+
+**Stray, A/B** (`tools/phone-debug/gpu-governor-ab.py`, the maintainer's OK): Stray at 720p through UTDeck
+and Turnip, standing still, the phone charging. No `Performance1` hold, so level 1's rules applied.
+Windows of 20 s, with `mod_percent` put back to 100 after:
+
+| `mod_percent` | fps | GPU MHz (allowed) | GPU busy | X4 busy | skin °C |
+| --- | --- | --- | --- | --- | --- |
+| 100 | 35.4 | 700 (629 to 770) | 87 % | 87 % | 55.6 to 56.2 |
+| 200 | 32.2 | 466 (366 to 578) | 94 % | 80 % | 56.3 to 57.8 |
+| 100 | 15.9 | 270 (231 to 310) | 95 % | 78 % | 54.6 to 56.2 |
+| 200 | 21.1 | 366 (310 to 422) | 95 % | 73 % | 54.6 to 55.3 |
+| 100 | 19.7 | 332 (231 to 422) | 96 % | 71 % | 54.6 to 55.5 |
+| 200 | 16.9 | 288 (231 to 366) | 96 % | 68 % | 55.0 to 55.8 |
+
+The skin was at 54.6 °C when the run began, so stage 1 (55 °C, item 23) moved the GPU's allowed maximum
+throughout. The frame rate followed that maximum, not `mod_percent`. Right after the run, at 100, the GPU
+was at its allowed maximum in all 80 samples (every 0.25 s for 20 s, 97 % busy). That maximum was 231
+MHz, the lowest step, with the GPU's cooling device at state 11.
+
+**The same game from its start**, from UTDeck's `.sensors` log (every 2 s) and `.frames` log:
+
+- At launch the skin was 39 °C. In the game, the GPU ran at 903 of 903 MHz at 77 % and 89 % busy
+  (08:39:44 and 08:39:57), with the skin at 49 then 54 °C.
+- From 55 °C, the GPU's maximum fell one step every 5 s (the rule's sampling): 903 to 231 MHz in about a
+  minute (08:39:57 to 08:40:58). It then stayed between 231 and 366 MHz while the skin sat at 55 to 56 °C,
+  because stage 1 steps back up only below 53 °C.
+- The A520s and A720s were stepped down the same way (at 08:43: 364 and 1190 MHz).
+- The frame rate: 75 fps at 36 s, 41 at 56 s, 31 at 87 s, and 14 to 21 fps from 107 s on.
+
+**Where that leaves item 6.** In Stray the governor took the GPU to the top step on a cool phone, and to
+whatever the rules allowed after. What held the game at 14 fps was stage 1 at level 1, and `mod_percent`
+cannot move a clock past that. Charging adds its own heat, so an unplugged phone gets further before 55 °C.
+This run does not explain item 23's low clocks (310 to 422 MHz at 73 to 83 % busy, nothing throttled).
+Whether `mod_percent` helps there would need the same A/B on a cool phone, before 55 °C. The maintainer
+skipped it: under the current rules the GPU holds 903 MHz for only a few seconds, too short to measure.
+Item 6 is closed with no change: `mod_percent` stays at the vendor's 100.
+
 ### 7. Thermal profiles
 
 Goal: the vendor's thermal profiles readable and selectable from the Ubuntu side, as UTDeck uses
@@ -2068,6 +2129,10 @@ Android build.
   order per level); live: caps lifted and put back, the five levels switched in 0.2 s, the GPU floor in Hz.
 - 2026-11-30: image `41880290...`: boot clean; `Performance1` started by D-Bus on a first hold, the caps and
   level 2 for its process, put back when it ended.
+- 2026-11-30: item 6 (UTDeck's port item P3): `mod_percent` is honoured, and at 100 a GPU-bound load
+  already reaches 903 MHz. In Stray, 100 against 200 made no difference: the GPU sat at the maximum that
+  stage 1 allowed, which fell from 903 to 231 MHz in a minute after 55 °C (75 fps down to 14). No change.
+  The A/B on a cool phone was skipped (the maintainer: 903 MHz lasts only seconds under the current rules).
 
 ## Sources
 
