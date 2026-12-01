@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <44378856-alpha-liu-01@users.noreply.gitlab.com>
+Date: Mon, 30 Nov 2026 20:45:03 -0500
+Subject: [PATCH 2/2] Application: don't rebind the previous texture after
+ reading a buffer's id
+
+MirGlBufferTexture::updateTextureId() bound the buffer to read its
+texture id and then bound the texture found bound before again. That is
+usually the texture of the surface's previous Wayland buffer, which Mir
+deletes on its Wayland thread, in a context sharing this one's names, as
+soon as the buffer is released - a fraction of a millisecond earlier.
+GL_TEXTURE_BINDING_2D still reports the name, and binding it again
+creates a new, empty texture under a name the other thread treats as
+free. With a game committing every frame (Wine, measured with an
+LD_PRELOAD tracker: about 33 such binds a second, all from this line,
+each 0.2-5 ms after the delete) that leaks a driver object per frame
+(Lomiri's heap grows by about 1.7 MB a minute) and corrupts the driver's
+texture table within minutes: Lomiri crashes with SIGSEGV in a later
+glBindTexture() of one of its own textures (QSGPlainTexture::bind()).
+
+Leave the buffer's texture bound instead. Qt binds a texture before each
+draw that needs one, except when the previous material's textureId()
+equals the new one's (QSGOpaqueTextureMaterialShader::updateState()), and
+then it is this texture that is bound.
+---
+ .../QtMir/Application/mirbuffersgtexture.cpp        | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/src/modules/QtMir/Application/mirbuffersgtexture.cpp b/src/modules/QtMir/Application/mirbuffersgtexture.cpp
+index 86350351..227d074f 100644
+--- a/src/modules/QtMir/Application/mirbuffersgtexture.cpp
++++ b/src/modules/QtMir/Application/mirbuffersgtexture.cpp
+@@ -111,11 +111,18 @@ public:
+ 
+         auto f = cc->functions();
+ 
+-        GLint current_binding;
+-        f->glGetIntegerv(GL_TEXTURE_BINDING_2D, &current_binding);
++        // The buffer's texture stays bound: the binding found before may be a name
++        // Mir has deleted meanwhile. Mir deletes the texture of a released Wayland
++        // buffer on its Wayland thread, in a context sharing this one's names, while
++        // this context still reports it as bound; binding that name again creates a
++        // new, empty texture under a name the other thread treats as free, which
++        // leaks a driver object per frame and eventually corrupts the driver's
++        // texture table (Lomiri crashes in a later glBindTexture of its own).
++        // Qt binds a texture before each draw that needs one; QSGOpaqueTexture-
++        // MaterialShader::updateState() skips that only when the previous material's
++        // textureId() is the same as the new one's, and then this one is bound.
+         m_texBuf->bind();
+         f->glGetIntegerv(GL_TEXTURE_BINDING_2D, (GLint*) &m_textureId);
+-        f->glBindTexture(GL_TEXTURE_2D, (GLint) current_binding);
+     }
+ 
+     void bindTexture() override {
+-- 
+2.53.0
+

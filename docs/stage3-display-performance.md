@@ -963,6 +963,63 @@ touch through `wl_touch` (Wine's first finger as the mouse, patches 0002 and 002
 buttons (lost inside Lomiri on the Nothing Phone (1) although the kernel sees `BTN_SIDE` and
 `BTN_EXTRA`).
 
+### Item 11: Lomiri with Wine's windows, qtmir's textures (2026-11-30, from stone-ut)
+
+Reported from UTDeck's stage 6 (its item S1) on stone and on this phone:
+- After about 20 minutes of a Wine game, the screen flashes to Lomiri's wallpaper whenever something
+  moves. The flashing spreads to every window, the shell's icons draw corrupted, and Lomiri dies.
+- Lomiri's memory grows by about 1.7 MB a minute while a Wine game runs. Lomiri also died outright,
+  without the flashing.
+
+Found and fixed on stone first (`stone-ut/docs/roadmap-release.md`, item 20, commit `26564e65`). Both
+bugs are in qtmir, the Qt layer Lomiri draws client windows through (`MirGlBufferTexture`, the wrapper
+for a client's buffer). A **texture** is a GL image with a numeric name. **Binding** one makes it the
+one GL draws with, and **deleting** one frees its name for the next texture made.
+1. qtmir deleted textures that belong to Mir. Mir binds the same name again for the buffer's next
+   frame, so a window drew nothing (the wallpaper showed) or, once the name was reused, one of the
+   shell's own textures (its icons, a framebuffer's image), which the next deletion freed in turn.
+2. qtmir bound the previous frame's texture again after reading a buffer's name. Mir's Wayland thread
+   had deleted that texture a few milliseconds earlier, so the bind made a new, empty texture that
+   nobody ever freed: about 33 a second with a Wine game, the driver objects piling up in Lomiri. It
+   also left the GPU driver's table inconsistent, which crashed Lomiri inside the driver.
+
+**The same here.** This phone runs the same package, `qml-module-qtmir0.1`
+0.7.2+0~20260902145802.6+ubports24.04.2~1.gbp418ba7, and its plugin is the same file as stone's (SHA256
+`0bca91be…`, on the phone and in the root filesystem tarball). Read on the phone (2026-11-30, image
+`23d2818b...`): this boot's Lomiri logged `MirGlBuffer::~MirGlBuffer: no context` at each game start
+(the first sign on stone) and held 358 MB at 21:35 (started 17:28, with UTDeck's runs since).
+
+**The fix, copied from stone with paths changed:**
+- `tools/qtmir/`: stone's two patches unchanged, and its build (qtmir at the package's own commit
+  `418ba723`, cross-built in Docker with Debian's flags). The build here gives the same file as
+  stone's, SHA256 `9f37c44d…`.
+- The plugin is in the overlay at the packaged path,
+  `/usr/lib/aarch64-linux-gnu/qt5/qml/QtMir.0.1/Application/libqtmirapplicationplugin.so`, as the
+  other rebuilt libraries are here. stone bind-mounts it at boot instead, because stone's root is
+  upgraded with dpkg; this phone's root filesystem is rebuilt and flashed.
+- `tools/build-rootfs.sh` stops if the tarball's packaged plugin is not `0bca91be…`, so a newer qtmir
+  is never mixed with this build. After a qtmir update the patches are rebuilt on the new commit.
+- Test tools from stone: `tools/phone-debug/qtmir-texture-test.sh` (install the plugin into `/run` for
+  a live test, and a status: which plugin Lomiri loaded, its warnings, GPU faults, Lomiri's memory),
+  `gltrack/` (an `LD_PRELOAD` texture tracker for Lomiri), `core-backtrace.py` and `vtable-count.py`.
+  stone counted the leaked driver objects by two offsets in its own Adreno driver. This phone's
+  driver is a different build, so the status counts them only when its offsets are given.
+
+stone's live result with both fixes (wiliwili, 26 minutes): no flashing, no crash, no GPU fault,
+Lomiri's memory flat (315 to 318 MB). Not measured here yet.
+
+Image `a57e3a86...` (2026-11-30): `23d2818b...` plus the patched plugin; the build's own check found
+the packaged plugin `0bca91be…` in the tarball and the patched one in `ubuntu.img`. Installed and
+booted the same day: the boot log as before (`console-setup` fails on the read-only root as on earlier
+boots; ofono's "no battery detected" when it starts before UPower, as on boots -4 and -5). Every
+`giuliac-*` service up, `/dev/ntsync` present, the vendor's caps. `qtmir-texture-test.sh status` (run
+over ssh, nothing copied to the phone): the plugin on disk is `9f37c44d…` and the running Lomiri has
+loaded it; no "no context", no "Framebuffer incomplete", no buffer type switch, no GPU fault; Lomiri
+at 341 MB just after its start.
+
+Next: a Wine game for 30 minutes or more through UTDeck: no flashing, no "no context" warning, and
+Lomiri's memory flat (`qtmir-texture-test.sh status` before and after).
+
 ### 12. Device access, memory and per-phone names
 
 Goal: UTDeck's runtime starts here without workarounds.
@@ -2289,6 +2346,10 @@ Android build.
   limits as the bridge; live: all five rule files active as written, a profile set, held and put back.
 - 2026-11-30: image `23d2818b...`: boot clean; the engine running the new level 1 (62/66 °C and the
   battery guard) from boot.
+- 2026-11-30: item 11: stone's qtmir fix (Lomiri flashing to the wallpaper and crashing with Wine's
+  windows) copied: the same package and plugin here, the patched plugin rebuilt byte-identical to
+  stone's and put in the overlay; the rootfs build checks the packaged plugin. Image `a57e3a86...`:
+  boot clean, Lomiri running the patched plugin.
 
 ## Sources
 

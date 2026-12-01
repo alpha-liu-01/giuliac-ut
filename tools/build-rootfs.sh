@@ -127,6 +127,15 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$LSSBRIGHT" >"$OUT/PageComponent.qml"
 patch --fuzz=0 -s -o "$GEN/$LSSBRIGHT" "$OUT/PageComponent.qml" "$ROOT"/patches/lomiri-system-settings/0001-*.patch
 chmod 644 "$GEN/$LSSBRIGHT"
 rm -f "$OUT/PageComponent.qml"
+# Lomiri's QtMir.Application plugin: the overlay's copy (tools/qtmir/build.sh, two patches: Lomiri
+# no longer deletes or rebinds textures Mir owns; docs/stage3-display-performance.md, item 11)
+# replaces the packaged one. It was built from the package's own qtmir commit, so a different
+# package stops the build instead of mixing two qtmir builds in Lomiri.
+QTMIR=usr/lib/aarch64-linux-gnu/qt5/qml/QtMir.0.1/Application/libqtmirapplicationplugin.so
+QTMIR_STOCK_SHA=0bca91be435c6fb754ceeea0dfc59f5c12cc1878367261c76c7d803891074516
+got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTMIR" | sha256sum | cut -d' ' -f1)
+[ "$got" = "$QTMIR_STOCK_SHA" ] ||
+	{ echo "the root filesystem's $QTMIR is $got, not the build tools/qtmir's patches were made for" >&2; exit 1; }
 # hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
 # built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
 # symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock
