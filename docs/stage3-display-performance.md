@@ -1359,6 +1359,80 @@ maintainer's OK, as phablet, `Hold(4, a 70 s process)`: D-Bus started the servic
 `Boosting` true, the caps lifted for all 70 s (client 2849 in the container); when the process ended,
 level 1 and the vendor's caps came back and the lock was released.
 
+### Items 23 and 12: the skin stages at 62/66 °C, a battery guard and clock ceilings (2026-11-30, UTDeck's 6.9)
+
+UTDeck's 6.9 measured Stray and Tales of Arise at several levels on image `7c8a38d7...`. At a skin
+stage the phone can spend about a fixed power, and the engine's stepping decides the mix, not the game.
+The maintainer then allowed higher skin stages: only the device's safety limits them, since the phone is
+held in a controller. UTDeck asked for three things; the third (floors set per level) only if the
+second is not enough, so it is not done.
+
+**1. The skin stages at 62 and 66 °C, with a battery guard.** `skin-msm-therm` reads hotter than the
+surface (horae's estimate is about 11 °C below it). A higher skin stage moves the battery up too, so a
+guard on the battery keeps it inside the vendor's own limits, read from the device tree (`oplus,comm`):
+
+| Vendor value | °C |
+| --- | --- |
+| the charger's regions (`batt-them-thr`) | -10, 0, 5, 12, 16, 35, 45, 53 (above 53 °C most likely no charging) |
+| power off (`poweroff_high_batt_temp`, `poweroff_emergency_batt_temp`) | 72, 77 |
+
+The maintainer's values: stage 1 at 62 °C (released below 60 °C), stage 2 at 66 °C (released below
+63 °C), the same gaps as before; and the guard at 50 °C on the battery (released below 48 °C), 3 °C
+under the vendor's 53 °C. Each level keeps its order and floors. The guard is five more rules in every
+level's file, one per device, on the kernel's `battery` zone (the battery's own temperature).
+
+Checked first with probe rules (the maintainer's OK):
+- the engine takes `battery` as a sensor;
+- with two rules on one device, the stricter one wins: the GPU with a hot skin rule and a cool battery
+  rule stepped down, and so did the X4 with a cool skin rule and a hot battery rule.
+
+All five files loaded into the engine in turn: 10 sections each, all active as written.
+
+**2. Clock ceilings in a hold.** `Performance1` version 2:
+
+| Member | What it does |
+| --- | --- |
+| `HoldProfile(u level, a(su) ceilings, u pid) -> (u id, a(su) set)` | `Hold` with a ceiling per device, each (device, kHz; 0 for none); returns the ceilings as set |
+| property `Tables` (`a(sau)`) | each device's clocks, kHz, lowest first |
+| property `Ceilings` (`a(su)`) | the ceilings in force now, empty without one; in `PropertiesChanged` |
+
+- **Devices** by their cpufreq policy (`policy0` the A520s, `policy2` cpu2-4, `policy5` cpu5-6,
+  `policy7` the X4) and `gpu`, so UTDeck names no phone. The clocks are in kHz for every device.
+- **The X4's table** is its listed clocks plus its four boost clocks (3110.4 to 3302.4 MHz, listed
+  apart in `scaling_boost_frequencies`), 35 entries, one per cooling state.
+- **A ceiling** is rounded down to an entry of the device's own table (below the lowest, the lowest),
+  so it never goes above the top and only lowers a clock. The newest hold's ceilings win, as its level
+  does; a plain `Hold` has none.
+- **How it is set:** through the same user limits as the bridge (`scaling_max_freq`, the GPU's
+  `devfreq/max_freq`). Each user limit is now the lower of the device's ceiling and its bridge, or the
+  top of its table with neither. The kernel applies the lower of that and the engine's limit, so the
+  thermal rules stay underneath.
+- **A hold's ceilings are set before its level switch,** so that a bridge holds what is in force with
+  them.
+- **Put back** at the release, and by `--reset` after a crash (the state file lists the devices).
+
+The bridge takes the new two rules per device into account. A device's bridge ends early only once
+every sensor that steers it is below its clear point. It is held at no lower than the floor of the
+rules that are hot at the switch, since a rule without a floor (the guard) can go lower.
+
+**Live** (2026-11-30, the maintainer's OK; skin 33 to 34 °C; files in `/run` and bind mounts, put back
+after):
+
+| Test | Result |
+| --- | --- |
+| the five new rule files, each loaded into the engine | every section active as written, 10 each |
+| the bridge test again, with the new code (from state 8) | as before: the GPU held at 422 MHz until the engine was back at 8, the X4 held at its floor until the time bound, the cool and unsteered devices released at once |
+| `HoldProfile(4, policy7 2.5 GHz, policy2 2.0 GHz, gpu 500 MHz, a 40 s process)` as phablet, the new service and level files bound over the installed ones | returned `policy2` 1920000, `policy7` 2496000, `gpu` 500000 (rounded down to entries); `Version` 2, `Level` 4, `Boosting` true, `Ceilings` the three; the user limits at those values for all 40 s, the caps lifted; when the process ended, every user limit at the top of its table, `Ceilings` empty, level 1 and the vendor's caps |
+| `HoldProfile` with `policy9` | refused: "no device policy9 (policy0, policy2, policy5, policy7, gpu)" |
+
+The phone was idle during the profile test, so it showed the limits, not a clock held below a ceiling
+under load. That needs a game, which UTDeck's `.sensors` log records as current/allowed.
+
+Image `23d2818b...` (2026-11-30): the boot log as before (no new errors; `console-setup` fails on the
+read-only root as on earlier boots). The engine's active settings at boot are the new level 1: the four
+62 °C rules, the X4's 66 °C rule and the five battery rules. The vendor's caps and every user limit at
+the top; `giuliac-performance.service` inactive and activatable.
+
 ### 13. UTDeck's runtime and app
 
 Goal: UTDeck installed as on the other phones: the runtime (Wine, FEX, Box64, DXVK, VKD3D-Proton),
@@ -2209,6 +2283,12 @@ Android build.
   the engine is back there.
 - 2026-11-30: image `7c8a38d7...`: boot clean; `Hold(4)` from the image kept the caps lifted for 70 s, then
   level 1 and the vendor's caps.
+- 2026-11-30: items 23 and 12 (UTDeck's 6.9): the skin stages at 62/66 °C (released below 60/63 °C) and a
+  battery guard at 50 °C (below 48 °C) on every device at every level (the maintainer's values);
+  `Performance1` version 2 with clock ceilings (`HoldProfile`, `Tables`, `Ceilings`) through the same user
+  limits as the bridge; live: all five rule files active as written, a profile set, held and put back.
+- 2026-11-30: image `23d2818b...`: boot clean; the engine running the new level 1 (62/66 °C and the
+  battery guard) from boot.
 
 ## Sources
 

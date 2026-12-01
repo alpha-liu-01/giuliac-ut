@@ -20,7 +20,7 @@ and cpu 7 at idle (`min_cpus` 0), the GPU's governor `msm-adreno-tz` with its ow
 | P8 a pad's raw node | done (`70-giuliac-gamepad-hidraw.rules`) | |
 | P10 playback while recording | done (`4f49be0`) | |
 | P11 a CPU floor in a user's cgroups | done (`5b4005f`) | |
-| **P1** "game in front" | **done** (2026-11-30, image `41880290...`; see P1 below); both follow-ups fixed the same day (the perf lock's client, a bridge across a hot level switch), image `7c8a38d7...` | used by UTDeck's 6.6 (the caps lifted during a game) and 6.9 (the levels) |
+| **P1** "game in front" | **done** (2026-11-30, image `41880290...`; see P1 below); both follow-ups fixed the same day (the perf lock's client, a bridge across a hot level switch), image `7c8a38d7...`; asked next from 6.9's measurements and done the same day: the skin stages at 62/66 °C with a battery guard, and clock ceilings in a hold (`HoldProfile`, version 2), image `23d2818b...`; floors not done (only if the ceilings are not enough) | used by UTDeck's 6.6 (the caps lifted during a game) and 6.9 (the levels, then the profiles) |
 | P3 the GPU governor | **done, no change** (2026-11-30; see P3 below): in Stray the limit was the 55 °C rule, not the governor | for 6.6: a GPU-bound game needs P1's level 4 or 5, or the GPU ends at 231 MHz after about 2 minutes |
 | **P2** the system's work off the game's cores | open | before 6.6 (recommended): 6.6's first step moves UTDeck's helpers and Steam onto the A520s, where Lomiri's render thread, PulseAudio and most interrupts partly run today |
 | P4 the frame's way to the panel | open | later: large, and UTDeck's limiter adapts to the latency |
@@ -149,6 +149,97 @@ level 1 and the vendor's caps came back. 6.9's measurements can use it.
 UTDeck's part: `game-run.sh` holds `Performance1` with the game's level and process when the service
 exists (as it holds `RequestCap`); done 2026-11-30 (6.9's first step), a per-game level in the app comes
 with 6.9.
+
+### Asked from UTDeck's 6.9 measurements (2026-11-30)
+
+UTDeck measured Stray at levels 1, 3 and 4 and Tales of Arise at levels 1 and 2, 10 minutes each on
+image `7c8a38d7...` (UTDeck's `stage6.9-thermal-levels.md`). The caps stayed lifted in every run. What
+the runs showed:
+- At a skin stage the phone can spend about a fixed power; a level only decides who loses it. The engine
+  steps each device once per 5 s from the top, and the GPU has 12 steps where the CPUs have about 30, so
+  the mix it lands on follows the step counts and the order, not the game: Stray at level 4 ended with
+  the X4 at its 2112 MHz floor and the A720s at 499 MHz (their lowest) while the GPU had room (23.4 fps);
+  at level 3 the GPU fell to about 300 MHz in 2 minutes (17.9 fps); at level 1 to 231 MHz (13.8 fps).
+  Tales of Arise at level 1 ran the X4 at 3.3 GHz and the A720s at 499 MHz while two of its threads
+  needed fast cores (47.5 fps); at level 2, which keeps the A720s until 62 °C, it held its 60 fps cap.
+- Both games use 2-2.5 cores in all, no thread a full one: the mix that suits them is a big core and
+  three medium cores at reasonable clocks, with the GPU at a reasonable clock.
+- Where every device a 55 °C rule steers reached its lowest or its floor, the skin settled at 58-59 °C,
+  between the stages; at level 2 it sat at 62 °C. The battery reached 46-47 °C (the phone on a PC's port
+  at 500 mA, discharging about 850 mA during the games).
+
+The maintainer's answers the same day: only the device's safety limits the temperatures (the phone is
+held in a controller), so the skin stages may go to 62/66 °C; and the mix should be chosen rather than
+left to the throttling, with frame caps first. Asked from the port:
+
+1. **The skin stages at 62 and 66 °C, with a guard on the battery.** `skin-msm-therm` reads hotter than
+   the surface (horae's estimate is about 11 °C below it), so 62/66 °C there is not 62/66 °C on the
+   phone. What the device needs stays the vendor's: read from the device tree (`oplus,comm`): the
+   battery's charging thresholds `batt-them-thr` -10, 0, 5, 12, 16, 35, 45, 53 °C (the regions the
+   vendor's charger switches at; above 53 °C it most likely stops charging, to be confirmed in the
+   charger's code or by its log), power off at 72 °C (`poweroff_high_batt_temp`) and 77 °C
+   (`poweroff_emergency_batt_temp`); the CPUs' own limits at 90 °C and the GPU's at 95 °C. A higher skin
+   stage moves the battery up too, so a rule on the battery's sensor (every device stepped down when it
+   passes a set point below 53 °C, with a margin) keeps the charger in its normal regions whatever the
+   skin stage is.
+2. **A clock profile in `Hold`.** Optional ceilings with the level, for example `HoldProfile(u level, a(su)
+   ceilings, u pid)` or a dictionary, whichever the port prefers: a maximum clock for each CPU policy
+   and for the GPU, set through the kernel's user limits (`scaling_max_freq` of the policy, the GPU's
+   `devfreq/max_freq`) for as long as the hold lasts, and put back at the release and by `--reset` after
+   a crash. These are the files the level-switch bridge already writes, and the kernel applies the lower
+   of the user limit and the engine's, so the thermal rules stay underneath as the safety net. Each
+   ceiling a value of the device's own table (the service rounds a request down to the nearest entry and
+   reports what it set), never above the table's top: a ceiling only lowers a clock. Why: with the
+   ceilings at a mix the phone can hold (for example the X4 2.5 GHz, cpu2-4 2.0 GHz, the GPU 500 MHz) and
+   a frame cap, the phone should settle there instead of throttling into a worse mix; the Steam Deck does
+   the same with its power and GPU clock limits. A property listing each device's table (`a(sau)` by
+   policy name, and the GPU's) lets UTDeck offer only real values without naming a phone. The newest
+   hold's profile wins, as its level does.
+3. **Floors, if the profile is not enough:** the levels' floors set so that the order of the cut no longer
+   matters as much (the A520s and cpu5-6 first, then the X4, cpu2-4 and the GPU each down to a floor).
+   Second to 2, since floors that together need more than a stage allows move the skin up to the next
+   stage.
+
+UTDeck's side meanwhile: a power reading (the USB input and the battery), and frame caps with smaller
+boosts at the current levels (Stray 30 fps at level 4, Tales of Arise 45 fps at level 2), so the profile
+can be judged against them.
+
+#### Done in the port (2026-11-30)
+
+giuliac-ut's `docs/stage3-display-performance.md`, "Items 23 and 12: the skin stages at 62/66 °C, a
+battery guard and clock ceilings"; image `23d2818b...`, which boots with the new level 1 rules
+active.
+
+1. **The stages and the guard.** The maintainer's values:
+   - stage 1 at 62 °C, released below 60 °C;
+   - stage 2 at 66 °C, released below 63 °C;
+   - the battery guard at 50 °C, released below 48 °C. That is 3 °C under the vendor's 53 °C region
+     boundary (`batt-them-thr` confirmed on the phone: -10, 0, 5, 12, 16, 35, 45, 53 °C; power off at 72
+     and 77 °C).
+
+   Every level keeps its order and floors and gets five more rules, one per device, on the kernel's
+   `battery` zone. Tested first with probe rules: the engine takes `battery` as a sensor, and of two
+   rules on one device the stricter wins. All five level files load with every section active as
+   written. Level 1 (the boot's rules) changes the same way, so a phone without a game also runs at
+   62/66 °C.
+2. **Clock ceilings.** `Performance1` version 2 (`Hold` and the rest unchanged):
+   - `HoldProfile(u level, a(su) ceilings, u pid) -> (u id, a(su) set)`: each ceiling is (device, kHz),
+     0 for none. The devices are `policy0`, `policy2`, `policy5`, `policy7` and `gpu`, with every clock
+     in kHz, the GPU's too. Each ceiling is rounded down to an entry of the device's table (below the
+     lowest, the lowest), and the call returns what was set.
+   - Property `Tables` (`a(sau)`): each device's clocks in kHz, lowest first. The X4's includes its four
+     boost clocks up to 3302.4 MHz, which its cpufreq lists apart.
+   - Property `Ceilings` (`a(su)`): the ceilings in force now; it is in `PropertiesChanged`.
+   - The newest hold's ceilings win, as its level does; a plain `Hold` has none.
+   - They are set through the kernel's user limits, shared with the level-switch bridge (each limit the
+     lower of the two). The thermal rules stay underneath.
+   - They are put back at the release, and by `--reset` after a crash.
+
+   Live as phablet: `HoldProfile(4, policy7 2500000, policy2 2000000, gpu 500000, a 40 s process)`
+   returned `policy2` 1920000, `policy7` 2496000, `gpu` 500000. The user limits held those for all 40 s,
+   then every limit was back at the top. An unknown device name is refused with the list of names. The
+   phone was idle, so a clock held under a ceiling in a game is still to be seen in UTDeck's `.sensors`.
+3. **Floors:** not done, as asked: only if the ceilings are not enough.
 
 ## P2. The system's own work off the cores a game needs
 

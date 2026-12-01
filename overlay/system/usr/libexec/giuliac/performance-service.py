@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
-"""The "game in front" interface: the vendor's clock caps lifted and a thermal balance level, for as
-long as a game runs (UTDeck's port item P1; docs/stage3-display-performance.md, item 12).
+"""The "game in front" interface: the vendor's clock caps lifted, a thermal balance level and optional
+clock ceilings, for as long as a game runs (UTDeck's port item P1; docs/stage3-display-performance.md,
+item 12).
 
 What Android's performance HAL does for a game and nothing did here: the vendor caps the clocks until
 a hint lifts them (/proc/sys/walt/sched_fmax_cap 1804800 2707200 2707200 2147483647: the A520s at 1.8
@@ -22,13 +23,15 @@ ends in any way (a crash, SIGKILL), the pipe closes, the keeper ends, and the HA
 itself at its next check.
 
 The thermal balance levels (UTDeck's stage 6.9): every level has the same two stages on the skin
-sensor (55 and 62 C, the maintainer's values) and only changes which device gives way first:
-  1 cpu-max   the GPU, the A720s and the A520s at 55 C; the X4 at 62 C, never below 2.5 GHz (the
+sensor (62 and 66 C, the maintainer's values since 2026-11-30, 55 and 62 C before) and the same battery
+guard (every device stepped down while the battery is above 50 C), and only changes which device gives
+way first:
+  1 cpu-max   the GPU, the A720s and the A520s at 62 C; the X4 at 66 C, never below 2.5 GHz (the
               rules at boot, the vendor path's own file from the Halium overlay)
-  2 cpu       the GPU and the A520s at 55 C; the A720s and the X4 at 62 C, down to a middle step
-  3 balanced  every device at 55 C
-  4 gpu       the A520s and the A720s at 55 C, the X4 too down to a middle step; the GPU at 62 C
-  5 gpu-max   the X4, the A720s and the A520s at 55 C; the GPU at 62 C, never below 680 MHz
+  2 cpu       the GPU and the A520s at 62 C; the A720s and the X4 at 66 C, down to a middle step
+  3 balanced  every device at 62 C
+  4 gpu       the A520s and the A720s at 62 C, the X4 too down to a middle step; the GPU at 66 C
+  5 gpu-max   the X4, the A720s and the A520s at 62 C; the GPU at 66 C, never below 680 MHz
 The levels' files are in /usr/share/giuliac/thermal-engine. A switch stops the vendor's
 thermal-engine (Android init's service, through the container), binds the level's file over
 /vendor/etc/thermal-engine.conf (the bind of level 1 stays under it), sets the five devices it steers
@@ -40,27 +43,40 @@ step a sample (5 s), whatever state the device had (tested with probe rules). On
 a device without its limit for up to about 75 s. So before a switch, each device the engine has
 throttled is held at the clock limit in force then, through the kernel's user limit, which is separate
 from the engine's (scaling_max_freq of the cluster's cpufreq policy; the GPU's devfreq max_freq), and the
-kernel applies the lower of the two, never below the new rule's floor for the device. A device's
-bridge ends, its user limit back to the top of its table, once the engine has stepped it back to the
-state it had (or further), once its sensor is below the clear point of the new level's rule for it (or
-the new level has no rule for it), or at the latest after the time the engine needs to step back that
-far ((state + 2) samples). Only values already in force are written, all from the vendor's tables.
+kernel applies the lower of the two, never below the floor of the new level's hot rules for the
+device. A device's bridge ends once the engine has stepped it back to the state it had (or further),
+once every sensor that steers it is below the clear point of the new level's rule (or the new level has
+no rule for it), or at the latest after the time the engine needs to step back that far ((state + 2)
+samples). Only values already in force are written, all from the vendor's tables.
+
+The clock ceilings (UTDeck's 6.9, 2026-11-30): a hold may carry a ceiling per device, a maximum clock
+set through the same user limits for as long as the hold is the newest. The kernel applies the lower of
+a ceiling and the engine's limit, so the thermal rules stay underneath. A ceiling is always an entry of
+the device's own table (a request is rounded down to one; below the lowest, the lowest) and never above
+its top: it only lowers a clock. Each user limit is the lower of its device's ceiling and bridge, or
+the top of its table when it has neither. Devices by their cpufreq policy (policy0 the A520s, policy2
+cpu2-4, policy5 cpu5-6, policy7 the X4) and gpu; clocks in kHz for every device.
 
 On the system bus as io.github.alphaliu01.utdeck.Performance1 (/io/github/alphaliu01/utdeck/Performance1),
 in UTDeck's namespace so that any port can offer it:
-  property Version (u): 1
+  property Version (u): 2 (1 had no ceilings)
   property Levels (a(us)): each level as (number, name), as above
   property Level (u): the level in force now (1 without a game)
   property Boosting (b): whether the caps are lifted now
+  property Tables (a(sau)): each device's clocks, kHz, lowest first
+  property Ceilings (a(su)): the ceilings in force now (empty without one)
   method Hold(u level, u pid) -> (u id): a game comes to the front, with its level (0: the port's
     default, 1). The caps are lifted and the level set until process pid exits (pid 0: until the
     caller leaves the bus) or Release(id); the newest hold's level wins, and after the last one the
     caps and level 1 come back
+  method HoldProfile(u level, a(su) ceilings, u pid) -> (u id, a(su) set): Hold with ceilings, each
+    (device, kHz; 0 for none); returns the ceilings as set. The newest hold's ceilings win, as its
+    level does (a Hold has none)
   method Release(u id)
-  signal org.freedesktop.DBus.Properties.PropertiesChanged when Level or Boosting changes
+  signal org.freedesktop.DBus.Properties.PropertiesChanged when Level, Boosting or Ceilings changes
 Started by D-Bus on the first call (giuliac-performance.service); it ends 5 minutes after the last
 hold, once no bridge is left. Its state is in /run/giuliac-performance.json, so that a restart (or
-ExecStopPost, with --reset, after a crash) releases a lock, a level and bridges it left behind.
+ExecStopPost, with --reset, after a crash) releases a lock, a level and user limits it left behind.
 From a shell: busctl call io.github.alphaliu01.utdeck.Performance1 /io/github/alphaliu01/utdeck/Performance1
 io.github.alphaliu01.utdeck.Performance1 Hold uu 1 0 (held while busctl runs: use a pid instead).
 """
@@ -90,14 +106,15 @@ ENGINE_CONF = "/android/vendor/etc/thermal-engine.conf"
 ENGINE_SERVICE = "thermal-engine"
 ENGINE_DEVICES = ("cpu-cluster0", "cpu-cluster1", "cpu-cluster2", "cpu-cluster3", "gpu")
 LEVEL1_FILE = "/usr/share/halium-overlay/vendor/etc/thermal-engine.conf"   # bound at boot
-# each device's user limit: (the limit file, the file with the top of its table)
+# each engine device: its name in the interface, its user limit file and that file's unit (in kHz)
 CPUFREQ = "/sys/devices/system/cpu/cpufreq/policy%d/"
 GPU_DEVFREQ = "/sys/class/kgsl/kgsl-3d0/devfreq/"
-USER_LIMIT = {"cpu-cluster0": (CPUFREQ % 0 + "scaling_max_freq", CPUFREQ % 0 + "cpuinfo_max_freq"),
-              "cpu-cluster1": (CPUFREQ % 2 + "scaling_max_freq", CPUFREQ % 2 + "cpuinfo_max_freq"),
-              "cpu-cluster2": (CPUFREQ % 5 + "scaling_max_freq", CPUFREQ % 5 + "cpuinfo_max_freq"),
-              "cpu-cluster3": (CPUFREQ % 7 + "scaling_max_freq", CPUFREQ % 7 + "cpuinfo_max_freq"),
-              "gpu": (GPU_DEVFREQ + "max_freq", GPU_DEVFREQ + "available_frequencies")}
+DEVICES = {"cpu-cluster0": ("policy0", CPUFREQ % 0 + "scaling_max_freq", 1),
+           "cpu-cluster1": ("policy2", CPUFREQ % 2 + "scaling_max_freq", 1),
+           "cpu-cluster2": ("policy5", CPUFREQ % 5 + "scaling_max_freq", 1),
+           "cpu-cluster3": ("policy7", CPUFREQ % 7 + "scaling_max_freq", 1),
+           "gpu": ("gpu", GPU_DEVFREQ + "max_freq", 1000)}
+BY_NAME = {v[0]: k for k, v in DEVICES.items()}
 BRIDGE_CHECK_S = 1
 ANDROID = ["lxc-attach", "-n", "android", "--"]
 
@@ -124,18 +141,16 @@ def write_text(path, value):
 
 
 def rules_of(path):
-    """The rules of a thermal-engine file, per device: (sensor, set point, clear point (m°C), floor
-    (the device's unit, 0 for none), sampling (ms))."""
+    """The rules of a thermal-engine file, per device a list of (sensor, set point, clear point
+    (m°C), floor (the device's unit, 0 for none), sampling (ms)). Of two rules on one device, the
+    stricter one wins (tested 2026-11-30)."""
     rules, cur = {}, {}
 
     def end():
         if "device" in cur and "set_point_clr" in cur:
-            dev = cur["device"]
-            rule = (cur.get("sensor", ""), int(cur.get("set_point", 0)), int(cur["set_point_clr"]),
-                    int(cur.get("device_perf_floor", 0)), int(cur.get("sampling", 5000)))
-            # two rules on one device: the stricter clear point governs the release
-            if dev not in rules or rule[2] < rules[dev][2]:
-                rules[dev] = rule
+            rules.setdefault(cur["device"], []).append(
+                (cur.get("sensor", ""), int(cur.get("set_point", 0)), int(cur["set_point_clr"]),
+                 int(cur.get("device_perf_floor", 0)), int(cur.get("sampling", 5000))))
     with open(path) as f:
         for line in f:
             line = line.split("#")[0].strip()
@@ -176,16 +191,70 @@ def cooling_devices():
     return out
 
 
-def limit_top(dev):
-    limit, top = USER_LIMIT[dev]
-    return max(int(v) for v in read_text(top).split())
+def table(dev):
+    """A device's clocks in kHz, lowest first (a CPU's boost clocks are listed apart)."""
+    if dev == "gpu":
+        return sorted(int(v) // 1000 for v in read_text(GPU_DEVFREQ + "available_frequencies").split())
+    base = os.path.dirname(DEVICES[dev][1]) + "/"
+    values = set(int(v) for v in read_text(base + "scaling_available_frequencies").split())
+    try:
+        values |= set(int(v) for v in read_text(base + "scaling_boost_frequencies").split())
+    except OSError:
+        pass
+    return sorted(values)
+
+
+def round_down(dev, khz):
+    """The table entry at or below khz (below the lowest: the lowest)."""
+    t = table(dev)
+    below = [v for v in t if v <= khz]
+    return below[-1] if below else t[0]
+
+
+class Limits:
+    """The kernel's user limits of the five devices: each the lower of its ceiling (the newest
+    hold's profile) and its bridge, or the top of its table with neither (see the top)."""
+
+    def __init__(self):
+        self.ceiling = {}   # device -> kHz
+        self.bridge = {}    # device -> kHz
+
+    def touched(self):
+        return sorted(set(self.ceiling) | set(self.bridge))
+
+    def effective(self, dev):
+        """The limit in force now (the engine's included), in kHz."""
+        return int(read_text(DEVICES[dev][1])) // DEVICES[dev][2]
+
+    def write(self, dev):
+        want = [v for v in (self.ceiling.get(dev), self.bridge.get(dev)) if v]
+        khz = min(want) if want else table(dev)[-1]
+        try:
+            write_text(DEVICES[dev][1], khz * DEVICES[dev][2])
+        except OSError as e:
+            log("user limit of %s not set to %d kHz: %s" % (dev, khz, e))
+
+    def set_ceilings(self, ceilings):
+        """ceilings: device -> kHz (already table entries); the others have none."""
+        before = dict(self.ceiling)
+        self.ceiling = dict(ceilings)
+        for dev in set(before) | set(ceilings):
+            if before.get(dev) != ceilings.get(dev):
+                self.write(dev)
+
+    def end_all(self):
+        devs = self.touched()
+        self.ceiling.clear()
+        self.bridge.clear()
+        for dev in devs:
+            self.write(dev)
 
 
 def end_user_limits(devices):
-    """Put the user limit of these devices back to the top of their tables."""
+    """Put the user limit of these devices back to the top of their tables (after a crash)."""
     for dev in devices:
         try:
-            write_text(USER_LIMIT[dev][0], limit_top(dev))
+            write_text(DEVICES[dev][1], table(dev)[-1] * DEVICES[dev][2])
         except (OSError, KeyError, ValueError) as e:
             log("user limit of %s not put back: %s" % (dev, e))
 
@@ -193,7 +262,8 @@ def end_user_limits(devices):
 class Bridge:
     """Throttled devices held at their limit across a level switch (see the top)."""
 
-    def __init__(self):
+    def __init__(self, limits):
+        self.limits = limits
         self.held = {}      # device -> the engine's state it had at the switch
         self.since = {}     # device -> when the switch was (monotonic s)
         self.rules = {}
@@ -207,13 +277,16 @@ class Bridge:
                 state = max(int(read_text(base + "/cur_state")), self.held.get(dev, 0))
                 if state <= 0:
                     continue
-                limit = int(read_text(USER_LIMIT[dev][0]))   # the effective limit, the engine's included
-                if dev in rules:
-                    limit = max(limit, rules[dev][3])
-                write_text(USER_LIMIT[dev][0], limit)
+                khz = self.limits.effective(dev)
+                # not below the floor of the rules that will throttle it (a rule without one: none)
+                hot = [r for r in rules.get(dev, []) if (sensor_temp(r[0]) or 0) >= r[2]]
+                if hot:
+                    khz = max(khz, min(r[3] for r in hot) // DEVICES[dev][2])
+                self.limits.bridge[dev] = khz
+                self.limits.write(dev)
                 self.since[dev] = time.monotonic()
                 if dev not in self.held:
-                    log("bridge: %s held at %d (state %d)" % (dev, limit, state))
+                    log("bridge: %s held at %d kHz (state %d)" % (dev, khz, state))
                 self.held[dev] = state
             except (OSError, ValueError) as e:
                 log("bridge: %s not held: %s" % (dev, e))
@@ -224,29 +297,29 @@ class Bridge:
         cooling = cooling_devices()
         for dev, state in list(self.held.items()):
             why = None
-            rule = self.rules.get(dev)
+            rules = self.rules.get(dev, [])
             try:
                 engine = int(read_text(cooling[dev] + "/cur_state"))
             except (OSError, KeyError, ValueError):
                 engine = None
-            if rule is None:
+            if not rules:
                 why = "no rule for it at this level"
             elif engine is not None and engine >= state:
                 why = "the engine at state %d" % engine
-            elif time.monotonic() - self.since[dev] > (state + 2) * rule[4] / 1000:
+            elif time.monotonic() - self.since[dev] > (state + 2) * max(r[4] for r in rules) / 1000:
                 why = "%d samples, the engine at state %s" % (state + 2, engine)
-            else:
-                temp = sensor_temp(rule[0])
-                if temp is None or temp < rule[2]:
-                    why = "%s below %d" % (rule[0], rule[2])
+            elif all((sensor_temp(r[0]) if sensor_temp(r[0]) is not None else -1) < r[2] for r in rules):
+                why = "every sensor below its clear point"
             if why:
-                end_user_limits([dev])
-                del self.held[dev], self.since[dev]
+                del self.held[dev], self.since[dev], self.limits.bridge[dev]
+                self.limits.write(dev)
                 log("bridge: %s ended (%s)" % (dev, why))
         return bool(self.held)
 
     def end_all(self):
-        end_user_limits(list(self.held))
+        for dev in list(self.held):
+            self.limits.bridge.pop(dev, None)
+            self.limits.write(dev)
         self.held.clear()
         self.since.clear()
 
@@ -418,9 +491,9 @@ def reset(hal_factory=PerfHal):
     if state.get("level", 1) != 1 or binds_on(ENGINE_CONF) > 1:
         set_level(1)
         log("thermal level 1 put back after a previous run")
-    if state.get("bridged"):
-        end_user_limits(state["bridged"])
-        log("user limits put back after a previous run: %s" % " ".join(state["bridged"]))
+    if state.get("limited"):
+        end_user_limits(state["limited"])
+        log("user limits put back after a previous run: %s" % " ".join(state["limited"]))
     try:
         os.unlink(STATE)
     except OSError:
@@ -440,10 +513,11 @@ def main_service():
             self.hal = None
             self.handle = 0
             self.keeper = None
-            self.bridge = Bridge()
+            self.limits = Limits()
+            self.bridge = Bridge(self.limits)
             self.bridge_timer = None
             self.level = 1
-            self.holds = {}          # id -> (level, unwatch)
+            self.holds = {}          # id -> (level, ceilings, unwatch)
             self.order = []          # ids, oldest first
             self.next_id = 1
             self.idle = None
@@ -464,7 +538,7 @@ def main_service():
 
         def save_state(self):
             save({"handle": self.handle, "client": self.keeper.pid if self.keeper else 0,
-                  "level": self.level, "bridged": sorted(self.bridge.held)})
+                  "level": self.level, "limited": self.limits.touched()})
 
         def check_bridge(self):
             left = self.bridge.check()
@@ -473,17 +547,28 @@ def main_service():
                 self.bridge_timer = None
             return left
 
+        def ceilings_prop(self):
+            return dbus.Array([dbus.Struct((dbus.String(DEVICES[d][0]), dbus.UInt32(v)), signature="su")
+                               for d, v in sorted(self.limits.ceiling.items())], signature="(su)")
+
         def props(self):
-            return {"Version": dbus.UInt32(1),
+            return {"Version": dbus.UInt32(2),
                     "Levels": dbus.Array([dbus.Struct((dbus.UInt32(n), dbus.String(s)), signature="us")
                                           for n, s in LEVELS], signature="(us)"),
                     "Level": dbus.UInt32(self.level),
-                    "Boosting": dbus.Boolean(self.handle > 0)}
+                    "Boosting": dbus.Boolean(self.handle > 0),
+                    "Tables": dbus.Array([dbus.Struct((dbus.String(DEVICES[d][0]),
+                                                       dbus.Array([dbus.UInt32(v) for v in table(d)],
+                                                                  signature="u")), signature="sau")
+                                          for d in ENGINE_DEVICES], signature="(sau)"),
+                    "Ceilings": self.ceilings_prop()}
 
         def apply(self):
-            """Make the caps and the level match the holds."""
-            before = (self.level, self.handle > 0)
+            """Make the caps, the ceilings and the level match the holds."""
+            before = (self.level, self.handle > 0, dict(self.limits.ceiling))
             want = self.holds[self.order[-1]][0] if self.order else 1
+            # the ceilings before a level switch, so that a bridge holds what is in force with them
+            self.limits.set_ceilings(self.holds[self.order[-1]][1] if self.order else {})
             if self.order and not self.handle:
                 if self.hal is None:
                     self.hal = PerfHal()
@@ -512,17 +597,18 @@ def main_service():
                     self.keeper.stop()
                     self.keeper = None
             self.save_state()
-            now = (self.level, self.handle > 0)
+            now = (self.level, self.handle > 0, dict(self.limits.ceiling))
             if now != before:
                 self.PropertiesChanged(INTERFACE, {"Level": dbus.UInt32(self.level),
-                                                   "Boosting": dbus.Boolean(self.handle > 0)}, [])
+                                                   "Boosting": dbus.Boolean(self.handle > 0),
+                                                   "Ceilings": self.ceilings_prop()}, [])
 
         def release_hold(self, hid, why):
             entry = self.holds.pop(hid, None)
             if entry is None:
                 return False
             self.order.remove(hid)
-            entry[1]()
+            entry[2]()
             log("hold %d ended: %s" % (hid, why))
             try:
                 self.apply()
@@ -533,6 +619,25 @@ def main_service():
 
         @dbus.service.method(INTERFACE, in_signature="uu", out_signature="u", sender_keyword="sender")
         def Hold(self, level, pid, sender=None):
+            return dbus.UInt32(self.hold(level, {}, pid, sender))
+
+        @dbus.service.method(INTERFACE, in_signature="ua(su)u", out_signature="ua(su)", sender_keyword="sender")
+        def HoldProfile(self, level, ceilings, pid, sender=None):
+            want = {}
+            for name, khz in ceilings:
+                dev = BY_NAME.get(str(name))
+                if dev is None:
+                    raise dbus.exceptions.DBusException(
+                        "no device %s (%s)" % (name, ", ".join(DEVICES[d][0] for d in ENGINE_DEVICES)),
+                        name=INTERFACE + ".Error.InvalidDevice")
+                if int(khz):
+                    want[dev] = round_down(dev, int(khz))
+            hid = self.hold(level, want, pid, sender)
+            return (dbus.UInt32(hid),
+                    dbus.Array([dbus.Struct((dbus.String(DEVICES[d][0]), dbus.UInt32(v)), signature="su")
+                                for d, v in sorted(want.items())], signature="(su)"))
+
+        def hold(self, level, ceilings, pid, sender):
             level, pid = int(level) or 1, int(pid)
             if level not in dict(LEVELS):
                 raise dbus.exceptions.DBusException("no level %d (1 to %d)" % (level, len(LEVELS)),
@@ -555,9 +660,11 @@ def main_service():
                     sender, lambda owner: owner or self.release_hold(hid, "%s left the bus" % sender))
                 unwatch = match.cancel
             self.next_id += 1
-            self.holds[hid] = (level, unwatch)
+            self.holds[hid] = (level, ceilings, unwatch)
             self.order.append(hid)
-            log("hold %d: level %d for %s" % (hid, level, "process %d" % pid if pid > 0 else sender))
+            log("hold %d: level %d%s for %s" % (
+                hid, level, "".join(", %s %d kHz" % (DEVICES[d][0], v) for d, v in sorted(ceilings.items())),
+                "process %d" % pid if pid > 0 else sender))
             try:
                 self.apply()
             except Exception as e:
@@ -570,7 +677,7 @@ def main_service():
                     log("after a failed hold: %s" % e2)
                 raise dbus.exceptions.DBusException(str(e), name=INTERFACE + ".Error.Failed")
             self.rearm()
-            return dbus.UInt32(hid)
+            return hid
 
         @dbus.service.method(INTERFACE, in_signature="u", out_signature="")
         def Release(self, hid):
@@ -598,11 +705,14 @@ def main_service():
             return """<node>
   <interface name="%s">
     <method name="Hold"><arg name="level" type="u" direction="in"/><arg name="pid" type="u" direction="in"/><arg name="id" type="u" direction="out"/></method>
+    <method name="HoldProfile"><arg name="level" type="u" direction="in"/><arg name="ceilings" type="a(su)" direction="in"/><arg name="pid" type="u" direction="in"/><arg name="id" type="u" direction="out"/><arg name="set" type="a(su)" direction="out"/></method>
     <method name="Release"><arg name="id" type="u" direction="in"/></method>
     <property name="Version" type="u" access="read"/>
     <property name="Levels" type="a(us)" access="read"/>
     <property name="Level" type="u" access="read"/>
     <property name="Boosting" type="b" access="read"/>
+    <property name="Tables" type="a(sau)" access="read"/>
+    <property name="Ceilings" type="a(su)" access="read"/>
   </interface>
   <interface name="org.freedesktop.DBus.Properties">
     <method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
@@ -624,6 +734,7 @@ def main_service():
         service.holds.clear()
         service.apply()
     service.bridge.end_all()
+    service.limits.end_all()
     try:
         os.unlink(STATE)
     except OSError:
