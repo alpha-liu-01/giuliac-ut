@@ -2218,7 +2218,8 @@ UTDeck's side.
 
 The maintainer chose proposal 1 with the pitch check. `tools/xwayland/` builds Ubuntu's Xwayland
 (2:23.2.6-1ubuntu0.8, the installed package's own source from Launchpad, Ubuntu's 29 patches applied)
-with two patches of ours, cross-built for arm64 in Docker like Mir and qtmir. The result goes into the
+with two patches of ours (a third came later the same day: opaque depth-24 windows, below),
+cross-built for arm64 in Docker like Mir and qtmir. The result goes into the
 overlay at `/usr/bin/Xwayland`, and `build-rootfs.sh` stops if the tarball's Xwayland is not the packaged one
 it was made for (`1fd212e3...`). The overlay's deviceinfo sets `XwaylandShm: false`, so UBports' wrapper no
 longer adds `-shm`.
@@ -2300,6 +2301,84 @@ restart or a reboot. The live test restarted Lomiri for that.
   a FIFO game could show frames not yet finished; MAILBOX is the safe setting.
 - Cost: the `glFinish` per commit, and one gralloc allocation per window buffer, with ordinary X11
   programs (Steam's client is on Xvfb, not here).
+
+### Items 19 and 20: opaque depth-24 windows (2026-12-02)
+
+Asked from UTDeck's step 3 (`stage6-port-items-for-giuliac-ut.md`, P7). x86-64 `vkcube` under FEX
+clears with alpha 0.2 in an opaque window, and Lomiri showed the wallpaper through it. A depth-24 X11
+window has no alpha: its fourth byte is undefined, and a desktop Xwayland sends such a window as
+`XRGB8888`, which a compositor never blends. `xwayland-0002` sent every buffer as `BGRA_8888`.
+
+**Why Lomiri blends.** Lomiri does not look at the Android format itself. For a buffer from
+`android_wlegl`, Mir asks libhybris for its texture format (`eglQueryWaylandBufferWL`), and libhybris
+answers RGBA for `RGBA_8888` and `BGRA_8888` and "external" for every other format. Mir also treats
+"external" as having alpha (`graphic_buffer_allocator.cpp` in the Android platform). So Lomiri blends
+every X11 window, and what decides the result is the alpha the vendor's driver samples. That is also
+why UTDeck's Wayland fix works (an opaque swapchain as `RGBX_8888`): the driver samples alpha 1 for it.
+
+**Read on the phone** (`gralloc-import-probe.py opaque`, the maintainer's OK each time, nothing
+installed, no GPU fault). Each format was allocated, imported the way Lomiri imports it, and sampled
+in a shader:
+
+| Format | Sampled alpha of bytes `10 20 30 33` | Colours | GPU clear in memory | glamor's `GL_BGRA_EXT` upload | `GL_BGRA_EXT` readback |
+| --- | --- | --- | --- | --- | --- |
+| `BGRA_8888` (today's) | 33: blended | right | `bf 80 40` (B G R) | works | works |
+| `RGBX_8888` | ff: opaque | red and blue swapped for B G R bytes | `40 80 bf` (R G B), sampled right | `GL_INVALID_OPERATION` | works |
+| QTI `BGRX_8888` (0x112) | not allocated: gralloc refuses it | | | | |
+
+Gralloc refuses `0x112` for any usage, so UTDeck's first idea (a Qualcomm opaque BGRX) is out.
+`RGBX_8888` is opaque, and GPU drawing into it comes out right. It cannot take glamor's uploads
+(`PutImage` and every CPU fallback), and its bytes are in the other order from a DRI3 client's.
+
+**The fix: `xwayland-0003`**, opaque window buffers for depth-24 windows:
+- In 23.2.6 the buffer Lomiri gets for a window is never the window's own pixmap. It is one of the
+  window buffers (`xwayland-window-buffers.c`), which glamor fills only by GPU copies from the
+  window's pixmap. So only those buffers, for depth-24 windows, are now `RGBX_8888`. The copy
+  converts the byte order and drops the alpha. Every pixmap a program draws into stays `BGRA_8888`, so
+  uploads keep working.
+- A depth-24 DRI3 buffer keeps the client's byte order (`BGRA_8888`), so it is not flipped
+  (`check_flip`). Present copies it into the window like any other frame.
+- `BuffersFromPixmap` refuses an `RGBX_8888` buffer, which a client would read with red and blue
+  swapped. Clients cannot name window buffers, so this is only a guard.
+- Depth-32 windows (programs that want transparency) are unchanged, flips included.
+
+What it costs: a depth-24 client buffer the size of its window could be flipped before (no copy, but
+blended); now it is copied twice, by Present into the window's pixmap, then into a window buffer.
+These are GPU copies, about 3.7 MB read and written each for a 1280x720 frame.
+
+**Live test** (`xwayland-hybris-test.sh`, which now also accepts image `612d5204`'s Xwayland as a
+starting point and skips the deviceinfo mount when the image already sets `XwaylandShm: false`; the
+maintainer's OK; removed after). `xwayland-dri3-probe.py --opaque` reproduces vkcube's case: four
+stripes in a client DRI3 buffer with alpha 0x33, in a depth-24 window, copied (`CopyArea`) or
+presented (`PresentPixmap`; `present` for only that). The maintainer's screenshots, read pixel by
+pixel, first in windowed mode (`gsettings` `com.lomiri.Shell usage-mode`, set back to `'Staged'`
+after), then in phone (staged) mode, presented:
+
+| Stripe | Today's image, windowed | Fixed, windowed, copied | Fixed, windowed, presented | Today's image, phone | Fixed, phone |
+| --- | --- | --- | --- | --- | --- |
+| red | 255, 32, 50 | 255, 0, 0 | 255, 0, 0 | 255, 37, 70 | 255, 0, 0 |
+| green | 85, 255, 50 | 0, 255, 0 | 0, 255, 0 | 111, 255, 70 | 0, 255, 0 |
+| blue | 86, 31, 255 | 0, 0, 255 | 0, 0, 255 | 111, 37, 255 | 0, 0, 255 |
+| white | 255, 255, 255 | 255, 255, 255 | 255, 255, 255 | 255, 255, 255 | 255, 255, 255 |
+
+Today's values are each stripe plus 0.8 times the wallpaper behind it: Lomiri blends with
+premultiplied alpha (colour plus (1 minus alpha) times what is behind). The wallpaper is behind an
+X11 window in both modes; in phone mode the window fills the screen, and the rest of it (the
+window's black background, drawn by the server with alpha 1) hides the wallpaper, so only the
+stripes show it, and looked only "a bit odd" by eye. The first look in phone mode was taken for
+solid; the screenshots settled it. The DRI3 probe gave the same results as before (the good buffer
+4000/4000 both ways, the three bad ones refused), with no GPU fault.
+
+**Found on the way: Lomiri aborts when an X11 client dies at its first window.** A probe run with a
+Python error mapped its window and exited at once. When Lomiri's session check ran, the process was
+gone ("ApplicationManager REJECTED connection from app with pid ... as unable to read the process
+command line"), Mir's X11 support refused it ("X11 session not authorized for PID ..., rejecting!"),
+and Mir aborted ("Mir fatal error: surface observer should have been deleted, but was not (use
+count 2)"). systemd restarted Lomiri, so the session's apps closed and the phone locked. The new Lomiri
+found `:0`'s socket still there and took `:1`, so a client fixed on `:0` fails until the next reboot.
+This is in Mir 1.8.3's X11 code (`libmir1server`), not in Xwayland: the same would happen with the
+image's Xwayland or the packaged one. A game that crashes at its first window would do the same. Not
+fixed: Mir's sources are in `tools/mir1/` if it is worth a patch.
 
 ## Part F: new ideas
 
@@ -2678,6 +2757,16 @@ Android build.
   probe gave the live test's results, and the two refusals with a pitch or a size now leave their line
   on Xwayland's standard error (the UBWC one is refused before the template, without a line); no GPU
   fault.
+- 2026-12-02: items 19 and 20, opaque depth-24 windows (asked from UTDeck): Lomiri blends every
+  `android_wlegl` buffer by the sampled alpha; on the phone `RGBX_8888` samples opaque but takes no
+  glamor upload, and gralloc refuses QTI's `BGRX_8888`. `xwayland-0003`: window buffers of depth-24
+  windows are `RGBX_8888`, depth-24 DRI3 buffers are copied rather than flipped. Xwayland `9c7cc4f5...`
+  in the overlay. Live test in windowed and phone mode (bind mount, removed after): a client buffer
+  with alpha 0.2 showed the wallpaper on today's image and pure colours with the fix, copied and
+  presented; no GPU fault. Found: Lomiri aborts when an X11 client dies at its first window (Mir 1.8.3).
+- 2026-12-02: image `3f6be1ed...` (`ubuntu.img`): the `612d5204...` image's contents with Xwayland
+  `9c7cc4f5...` (patches 0001 to 0003, root's, mode 755); Mir `5a26e728...` and the deviceinfo's
+  `XwaylandShm: false` unchanged. Not installed yet.
 
 ## Sources
 

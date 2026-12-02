@@ -16,6 +16,13 @@ android_wlegl path). Look at the screen (on and unlocked): the colours should be
 order. Errors on that path are in Xwayland's log ("Error getting buffer", "Failed to post
 damage"; xwayland-hybris-test.sh status shows them).
 
+--opaque [SECONDS] (added 2026-12-02, UTDeck's "opaque windows are blended"): the same window and
+stripes, but drawn by the client into a DRI3 buffer whose alpha bytes are 0x33 (vkcube's case: an
+opaque window, a frame cleared with alpha 0.2). Half the time the server copies it into the window
+(CopyArea), the other half it is presented (PresentPixmap, which Xwayland may flip). The window is
+depth 24, so the alpha must not show: the stripes should be solid, with nothing of the wallpaper
+through them, in both halves. "--opaque SECONDS present" presents it the whole time instead.
+
 It prints:
 - the extensions (DRI3, Present, MIT-SHM, GLX, XWAYLAND) and DRI3's version;
 - DRI3Open's answer (the hybris backend has no DRM device to give: an error is expected), and
@@ -123,12 +130,22 @@ def heap_alloc(size):
     return struct.unpack("<QIIQ", data)[1]
 
 
+def sync(fd, flags):
+    fcntl.ioctl(fd, DMA_BUF_IOCTL_SYNC, struct.pack("<Q", flags))
+
+
 argv = sys.argv[1:]
-window_secs = None
-if "--window" in argv:
-    i = argv.index("--window")
-    window_secs = float(argv[i + 1]) if len(argv) > i + 1 else 10.0
-    del argv[i:i + 2]
+window_secs, opaque = None, False
+present_only = "present" in argv
+if present_only:
+    argv.remove("present")
+for opt in ("--window", "--opaque"):
+    if opt in argv:
+        i = argv.index(opt)
+        n = 2 if len(argv) > i + 1 and argv[i + 1].replace(".", "", 1).isdigit() else 1
+        window_secs = float(argv[i + 1]) if n == 2 else 10.0
+        opaque = opt == "--opaque"
+        del argv[i:i + n]
 display = (argv[0] if argv else os.environ.get("DISPLAY", ":0")).encode()
 c = connect(display, None)
 if has_error(c):
@@ -155,6 +172,54 @@ if window_secs is not None:
     gc = gen_id(c)
     request_check(c, create_gc(c, gc, win, GC_FOREGROUND, (u32 * 1)(0)))
     change_gc = proto(xcb, "xcb_change_gc", Cookie, vp, u32, u32, C.POINTER(u32))
+    if opaque:
+        copy_area = proto(xcb, "xcb_copy_area_checked", Cookie, vp, u32, u32, u32, i16, i16, i16, i16, u16, u16)
+        try:
+            present = C.CDLL("libxcb-present.so.0")
+            present_pixmap = proto(present, "xcb_present_pixmap_checked", Cookie, vp, u32, u32, u32, u32, u32,
+                                   i16, i16, u32, u32, u32, u32, u64, u64, u64, u32, vp)
+        except OSError:
+            present_pixmap = None
+        # The client's frame: gralloc's pitch for 600 px (640 px), the stripes with alpha 0x33.
+        pitch = 640 * 4
+        fsize = (pitch * WH + 4095) & ~4095
+        ffd = heap_alloc(fsize)
+        fm = mmap.mmap(ffd, fsize, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        sync(ffd, SYNC_WRITE)
+        for k, colour in enumerate((0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF)):
+            row = bytes((colour & 255, colour >> 8 & 255, colour >> 16 & 255, 0x33)) * 640
+            for y in range(k * (WH // 4), (k + 1) * (WH // 4)):
+                fm[y * pitch:(y + 1) * pitch] = row
+        sync(ffd, SYNC_WRITE | SYNC_END)
+        frame = gen_id(c)
+        fe = request_check(c, dri3_from_buffers(c, frame, win, 1, WW, WH, pitch, 0, 0, 0, 0, 0, 0, 0,
+                                                24, 32, MOD_LINEAR, (C.c_int32 * 1)(os.dup(ffd))))
+        print(f"the client's frame {WW}x{WH} with alpha 0x33: PixmapFromBuffers {err_text(fe)}; " +
+              ("" if present_only else f"copied for {window_secs / 2:g} s, then ") +
+              (f"presented for {window_secs / (1 if present_only else 2):g} s" if present_pixmap
+               else "presented: no libxcb-present, copied"))
+        start = time.time()
+        serial = 0
+        while time.time() < start + window_secs:
+            if present_pixmap and (present_only or time.time() >= start + window_secs / 2):
+                serial += 1
+                pe = request_check(c, present_pixmap(c, win, frame, serial, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None))
+                if pe:
+                    print(f"PresentPixmap: {err_text(pe)}")
+                    present_pixmap = None
+            else:
+                copy_area(c, frame, win, gc, 0, 0, 0, 0, WW, WH)
+            flush(c)
+            time.sleep(0.5)
+        destroy_window(c, win)
+        free_pixmap(c, frame)
+        free_gc(c, gc)
+        flush(c)
+        fm.close()
+        os.close(ffd)
+        print(f"window shown for {window_secs:g} s and destroyed")
+        disconnect(c)
+        sys.exit(0)
     end = time.time() + window_secs
     while time.time() < end:
         # Redrawn every half second: the window may be mapped, resized or exposed by Lomiri.
@@ -222,10 +287,6 @@ def image(drawable, w, h):
     data = C.string_at(get_image_data(r), get_image_len(r))
     cfree(r)
     return data, None
-
-
-def sync(fd, flags):
-    fcntl.ioctl(fd, DMA_BUF_IOCTL_SYNC, struct.pack("<Q", flags))
 
 
 # The accepted case: gralloc's pitch for 300 px (320 px, 1280 bytes) and gralloc's size.

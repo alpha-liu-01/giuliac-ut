@@ -23,6 +23,19 @@ compiler):
           For each that imports, it makes an EGLImage and a GL texture from it, writes a
           pattern with the CPU and reads it back with the GPU, then clears with the GPU and reads
           that with the CPU.
+  opaque  (added 2026-12-02, UTDeck's "opaque windows are blended") which gralloc format makes a
+          depth-24 X11 window opaque in Lomiri. libhybris tells Lomiri only RGBA_8888 and
+          BGRA_8888 have alpha and calls every other format "external", which Mir also treats as
+          having alpha, so Lomiri blends every buffer by the alpha the driver samples. For
+          BGRA_8888 (today's), RGBX_8888 and QTI's private BGRX_8888 (0x112): the handle gralloc
+          makes (with Xwayland's usage too, for the DRI3 template), then the CPU writes B G R A
+          bytes 10 20 30 33, the buffer is imported as Lomiri imports it (the serialized handle
+          through eglHybrisCreateRemoteBuffer) and sampled in a shader: an opaque format reads
+          alpha ff, and one that keeps the client's byte order reads red 30, blue 10. Then the GPU
+          clears it to (0.25, 0.5, 0.75, 0.2) and the CPU reads the bytes: the order glamor's
+          drawing leaves in memory, which a DRI3 client reading the pixmap gets. Last, glamor's
+          upload and readback (PutImage, GetImage): glTexSubImage2D and glReadPixels with
+          GL_BGRA_EXT, which glamor uses for depth 24 whatever the image's own format.
 
 Run as phablet over ssh, nothing is copied to the phone. libhybris is loaded after Python has
 started, so it needs Lomiri's loader settings (without them: "cannot allocate memory in static
@@ -30,6 +43,7 @@ TLS block"):
   E="GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096 LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libtls-padding.so"
   ssh ... "$E python3 -I - layout" < tools/phone-debug/gralloc-import-probe.py
   ssh ... "$E python3 -I - import" < tools/phone-debug/gralloc-import-probe.py
+  ssh ... "$E python3 -I - opaque" < tools/phone-debug/gralloc-import-probe.py
 
 No root, no system file is changed, the screen is not used (EGL_PLATFORM=null, no surface).
 Everything it allocates is freed when it exits. It prints sizes, flags and pixel match counts.
@@ -43,8 +57,9 @@ import sys
 
 os.environ.setdefault("EGL_PLATFORM", "null")  # read by libhybris when it loads its platform
 
-# Android HAL formats and gralloc usage bits (libhybris hybris_nativebufferext.h)
-RGBA_8888, BGRA_8888 = 1, 5
+# Android HAL formats and gralloc usage bits (libhybris hybris_nativebufferext.h); BGRX_8888 is
+# QTI's private one (gralloc_priv.h)
+RGBA_8888, RGBX_8888, BGRA_8888, BGRX_8888 = 1, 2, 5, 0x112
 SW_READ_OFTEN, SW_WRITE_OFTEN, HW_TEXTURE, HW_RENDER = 0x3, 0x30, 0x100, 0x200
 EGL_NATIVE_BUFFER_HYBRIS = 0x3140
 # EGL and GLES
@@ -94,6 +109,28 @@ glClearColor = proto(gl, "glClearColor", None, C.c_float, C.c_float, C.c_float, 
 glClear = proto(gl, "glClear", None, u32)
 glFinish = proto(gl, "glFinish", None)
 glReadPixels = proto(gl, "glReadPixels", None, i32, i32, i32, i32, u32, u32, vp)
+glTexImage2D = proto(gl, "glTexImage2D", None, u32, i32, i32, i32, i32, i32, u32, u32, vp)
+glTexParameteri = proto(gl, "glTexParameteri", None, u32, u32, i32)
+glTexSubImage2D = proto(gl, "glTexSubImage2D", None, u32, i32, i32, i32, i32, i32, u32, u32, C.c_char_p)
+GL_BGRA_EXT = 0x80E1
+glViewport = proto(gl, "glViewport", None, i32, i32, i32, i32)
+glCreateShader = proto(gl, "glCreateShader", u32, u32)
+glShaderSource = proto(gl, "glShaderSource", None, u32, i32, C.POINTER(C.c_char_p), pi32)
+glCompileShader = proto(gl, "glCompileShader", None, u32)
+glCreateProgram = proto(gl, "glCreateProgram", u32)
+glAttachShader = proto(gl, "glAttachShader", None, u32, u32)
+glBindAttribLocation = proto(gl, "glBindAttribLocation", None, u32, u32, C.c_char_p)
+glLinkProgram = proto(gl, "glLinkProgram", None, u32)
+glGetProgramiv = proto(gl, "glGetProgramiv", None, u32, u32, pi32)
+glUseProgram = proto(gl, "glUseProgram", None, u32)
+glDeleteProgram = proto(gl, "glDeleteProgram", None, u32)
+glGetUniformLocation = proto(gl, "glGetUniformLocation", i32, u32, C.c_char_p)
+glUniform1i = proto(gl, "glUniform1i", None, i32, i32)
+glVertexAttribPointer = proto(gl, "glVertexAttribPointer", None, u32, i32, u32, C.c_ubyte, i32, vp)
+glEnableVertexAttribArray = proto(gl, "glEnableVertexAttribArray", None, u32)
+glDrawArrays = proto(gl, "glDrawArrays", None, u32, i32, i32)
+GL_VERTEX_SHADER, GL_FRAGMENT_SHADER, GL_LINK_STATUS, GL_FLOAT, GL_TRIANGLE_STRIP = 0x8B31, 0x8B30, 0x8B82, 0x1406, 5
+GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_NEAREST = 0x2801, 0x2800, 0x2600
 
 
 def ext(name, res, *args):
@@ -325,4 +362,179 @@ def import_test():
     Release(a)
 
 
-{"layout": layout, "import": import_test}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()
+def sampler():
+    """A program that copies a texture to the framebuffer, as a compositor draws a window."""
+    def shader(kind, src):
+        s = glCreateShader(kind)
+        glShaderSource(s, 1, (C.c_char_p * 1)(src), None)
+        glCompileShader(s)
+        return s
+    prog = glCreateProgram()
+    glAttachShader(prog, shader(GL_VERTEX_SHADER, b"attribute vec2 pos; varying vec2 uv;"
+                                b"void main() { uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }"))
+    glAttachShader(prog, shader(GL_FRAGMENT_SHADER, b"precision mediump float; uniform sampler2D t; varying vec2 uv;"
+                                b"void main() { gl_FragColor = texture2D(t, uv); }"))
+    glBindAttribLocation(prog, 0, b"pos")
+    glLinkProgram(prog)
+    ok = i32()
+    glGetProgramiv(prog, GL_LINK_STATUS, C.byref(ok))
+    if not ok.value:
+        sys.exit("the sampling shader did not link")
+    return prog
+
+
+def opaque_test():
+    CreateImage = ext("eglCreateImageKHR", vp, vp, vp, u32, vp, pi32)
+    DestroyImage = ext("eglDestroyImageKHR", u32, vp, vp)
+    TargetTexture = ext("glEGLImageTargetTexture2DOES", None, u32, vp)
+    w, h, tw = 300, 200, 16
+    prog = sampler()
+    quad = (C.c_float * 8)(-1, -1, 1, -1, -1, 1, 1, 1)
+    # The compositor's side: a plain RGBA texture to draw the window into, then read back.
+    target, tfbo = u32(), u32()
+    glGenTextures(1, C.byref(target))
+    glBindTexture(GL_TEXTURE_2D, target)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, tw, 0, GL_RGBA, GL_UNSIGNED_BYTE, None)
+    glGenFramebuffers(1, C.byref(tfbo))
+    glBindFramebuffer(GL_FRAMEBUFFER, tfbo)
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.value, 0)
+    if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE:
+        sys.exit("the RGBA target framebuffer is incomplete")
+
+    def texture_of(buf):
+        img = CreateImage(dpy, None, EGL_NATIVE_BUFFER_HYBRIS, buf, (i32 * 3)(EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE))
+        if not img:
+            return None, None, f"eglCreateImageKHR failed, EGL error 0x{eglGetError():x}"
+        tex = u32()
+        glGenTextures(1, C.byref(tex))
+        glBindTexture(GL_TEXTURE_2D, tex)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+        TargetTexture(GL_TEXTURE_2D, img)
+        err = glGetError()
+        if err:
+            return tex, img, f"glEGLImageTargetTexture2DOES gave GL error 0x{err:x}"
+        return tex, img, None
+
+    def sample(tex, at=None):
+        """The texture drawn over the target; the target's middle pixel, or with at=0 the one
+        showing the buffer's first pixel (the target covers the whole buffer, GL's rows bottom
+        first, so the buffer's first row lands on the target's row 0)."""
+        glBindFramebuffer(GL_FRAMEBUFFER, tfbo)
+        glViewport(0, 0, tw, tw)
+        glUseProgram(prog)
+        glUniform1i(glGetUniformLocation(prog, b"t"), 0)
+        glBindTexture(GL_TEXTURE_2D, tex)
+        glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, quad)
+        glEnableVertexAttribArray(0)
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
+        px = (C.c_ubyte * 4)()
+        p = tw // 2 if at is None else 0
+        glReadPixels(p, p, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px)
+        e = glGetError()
+        return "RGBA " + " ".join(f"{b:02x}" for b in px) + (f" (GL error 0x{e:x})" if e else "")
+
+    def drop(tex, img):
+        if tex:
+            glDeleteTextures(1, C.byref(tex))
+        if img:
+            DestroyImage(dpy, img)
+
+    for fmt, fname in ((BGRA_8888, "BGRA_8888 (today's)"), (RGBX_8888, "RGBX_8888"), (BGRX_8888, "QTI BGRX_8888 (0x112)")):
+        print(f"{fname}:")
+        sizes = []
+        for usage in (HW_TEXTURE | HW_RENDER, HW_TEXTURE | HW_RENDER | SW_READ_OFTEN | SW_WRITE_OFTEN):
+            stride, buf = i32(), vp()
+            if not CreateNative(w, h, usage, fmt, C.byref(stride), C.byref(buf)) or not buf:
+                sizes.append(None)
+                print(f"  usage 0x{usage:x}: gralloc refused it, EGL error 0x{eglGetError():x}")
+                continue
+            n_ints, n_fds = i32(), i32()
+            GetInfo(buf, C.byref(n_ints), C.byref(n_fds))
+            ints, fds = (i32 * n_ints.value)(), (i32 * n_fds.value)()
+            Serialize(buf, ints, fds)
+            ints, fds = list(ints), list(fds)
+            fmt_int = f", handle format {ints[6] & 0xffffffff:#x}" if ints and ints[0] & 0xffffffff == 0x676D736D else ""
+            sizes.append((stride.value, fd_info(fds[0])[0]))
+            print(f"  usage 0x{usage:x}: stride {stride.value} px, pixels {sizes[-1][1]} bytes{fmt_int}")
+            if usage & SW_WRITE_OFTEN == 0:
+                Release(buf)
+                continue
+            # The CPU writes B G R A = 10 20 30 33 (red 30, green 20, blue 10, alpha 0.2).
+            mv = Mapped(fds[0], sizes[-1][1])
+            mv.sync(SYNC_WRITE)
+            mv.m[:stride.value * h * 4] = bytes((0x10, 0x20, 0x30, 0x33)) * (stride.value * h)
+            mv.sync(SYNC_WRITE | SYNC_END)
+            # Lomiri's import: the serialized handle through the mapper.
+            rbuf = vp()
+            arr = (i32 * len(fds))(*[os.dup(f) for f in fds])
+            if not CreateRemote(w, h, HW_TEXTURE, fmt, stride.value, len(ints), (i32 * len(ints))(*ints), len(fds), arr, C.byref(rbuf)):
+                print("  Lomiri's import: eglHybrisCreateRemoteBuffer refused it")
+                rbuf = None
+            rtex = rimg = None
+            if rbuf:
+                rtex, rimg, err = texture_of(rbuf)
+                print(f"  sampled as Lomiri would, the CPU's 10 20 30 33: {err or sample(rtex)}")
+            # Glamor's side: draw into the buffer, read the bytes with the CPU.
+            tex, img, err = texture_of(buf)
+            if err:
+                print(f"  drawing into it: {err}")
+            else:
+                fbo = u32()
+                glGenFramebuffers(1, C.byref(fbo))
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex.value, 0)
+                status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
+                if status != GL_FRAMEBUFFER_COMPLETE:
+                    print(f"  drawing into it: framebuffer {status:#x}")
+                else:
+                    glViewport(0, 0, w, h)
+                    glClearColor(0.25, 0.5, 0.75, 0.2)
+                    glClear(GL_COLOR_BUFFER_BIT)
+                    glFinish()
+                    mv.sync(SYNC_READ)
+                    got = {bytes(mv.m[o:o + 4]) for o in (0, (h // 2 * stride.value + w // 2) * 4, ((h - 1) * stride.value + w - 1) * 4)}
+                    mv.sync(SYNC_READ | SYNC_END)
+                    print("  the GPU cleared it to (0.25, 0.5, 0.75, 0.2); bytes in memory: " +
+                          ", ".join(" ".join(f"{b:02x}" for b in g) for g in sorted(got)) +
+                          " (B G R order: bf 80 40, R G B: 40 80 bf)")
+                    if rtex:
+                        print(f"  that clear sampled as Lomiri would: {sample(rtex)}")
+                    # Glamor's PutImage and GetImage on a depth-24 pixmap: glTexSubImage2D and
+                    # glReadPixels with GL_BGRA_EXT, whatever the image's own format is.
+                    glGetError()
+                    glBindTexture(GL_TEXTURE_2D, tex)
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, GL_BGRA_EXT, GL_UNSIGNED_BYTE,
+                                    bytes((0x10, 0x20, 0x30, 0x33)) * 256)
+                    up_err = glGetError()
+                    glFinish()
+                    mv.sync(SYNC_READ)
+                    mem = bytes(mv.m[0:4])
+                    mv.sync(SYNC_READ | SYNC_END)
+                    px = (C.c_ubyte * 4)()
+                    glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+                    glReadPixels(0, 0, 1, 1, GL_BGRA_EXT, GL_UNSIGNED_BYTE, px)
+                    rd_err = glGetError()
+                    print(f"  glamor's upload of B G R A 10 20 30 33: GL error 0x{up_err:x}, bytes in memory "
+                          + " ".join(f"{b:02x}" for b in mem)
+                          + f"; read back as GL_BGRA_EXT: GL error 0x{rd_err:x}, "
+                          + " ".join(f"{b:02x}" for b in px))
+                    if rtex:
+                        print(f"  sampled as Lomiri would, at that corner: {sample(rtex, 0)}")
+                glBindFramebuffer(GL_FRAMEBUFFER, 0)
+                glDeleteFramebuffers(1, C.byref(fbo))
+            drop(tex, img)
+            drop(rtex, rimg)
+            if rbuf:
+                Release(rbuf)
+            mv.close()
+            Release(buf)
+        if len(sizes) == 2 and None not in sizes and sizes[0] != sizes[1]:
+            print("  note: the two usages give different layouts")
+    glBindFramebuffer(GL_FRAMEBUFFER, 0)
+    glDeleteFramebuffers(1, C.byref(tfbo))
+    glDeleteTextures(1, C.byref(target))
+    glDeleteProgram(prog)
+
+
+{"layout": layout, "import": import_test, "opaque": opaque_test}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: sys.exit(__doc__))()

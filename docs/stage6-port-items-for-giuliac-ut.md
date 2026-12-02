@@ -8,7 +8,7 @@ Each item is something only the port can do: vendor services, the kernel, Mir an
 values. UTDeck asks for them through interfaces in its own namespace and never names a phone, as with
 `DisplayTiming1` and `Boost1`.
 
-## Status and order (2026-11-30, P7 updated and P12 added 2026-12-02)
+## Status and order (2026-11-30, P7 updated and done, P12 added 2026-12-02)
 
 UTDeck's stages 6.1 to 6.5 are done, 6.7 on the Ace 5 too. Read on the phone that day: `sched_fmax_cap`
 `1804800 2707200 2707200 2147483647` at idle (lifted only while a game holds P1), `core_ctl` parks cpu 5-6
@@ -25,7 +25,7 @@ and cpu 7 at idle (`min_cpus` 0), the GPU's governor `msm-adreno-tz` with its ow
 | **P2** the system's work off the game's cores | open | before 6.6 (recommended): 6.6's first step moves UTDeck's helpers and Steam onto the A520s, where Lomiri's render thread, PulseAudio and most interrupts partly run today |
 | P4 the frame's way to the panel | open | later: large, and UTDeck's limiter adapts to the latency |
 | P6 Q-Sync for power | open | later: only if it measures lower power |
-| P7 X11 with the GPU | open; started by the maintainer 2026-12-02 | x86-64 Linux games that present only through X11 (UTDeck's stage 7.3: Aperture Desk Job), and hidden Steam's interface; see P7's update of 2026-12-02 |
+| **P7** X11 with the GPU | **done in the port** (2026-12-02, giuliac-ut `c761e81`, `tools/xwayland/`: Xwayland with a libhybris glamor backend and DRI3, `XwaylandShm: false`); in image `612d5204...`, installed on the Ace 5 and read there the same day (the image's Xwayland on `:0` without `-shm`, on the GPU). One correction from UTDeck: MAILBOX is not safe either (see "Checked in UTDeck" under P7) | x86-64 Linux games that present only through X11 (UTDeck's stage 7.3: Aperture Desk Job), OpenGL (GLX) games, and possibly Steam's own interface; UTDeck's side is [x11-with-the-gpu.md](x11-with-the-gpu.md). **Asked 2026-12-02:** opaque (depth-24) windows reach Lomiri as `BGRA_8888` and are blended with what is behind them (see P7, "Asked from UTDeck's step 3"); **fixed in the port the same day** (`xwayland-0003`, Xwayland `9c7cc4f5...`, in image `3f6be1ed...`) |
 | P9 smaller items | open | only if a measurement asks |
 | **P12** Mir's warning on every game frame | **done** (2026-12-02, `tools/mir1/`; Lomiri logged 0 lines in 20 s of Celeste, 1200 before); installed on the Ace 5 by the maintainer the same day (the packaged path holds `5a26e728…`, no bind mount, after a boot at 10:50) | every game: Lomiri logs one line per frame (3600 a minute at 60 fps); see P12 |
 
@@ -516,6 +516,89 @@ DRI3". In the overlay for the next image:
     KGSL may not give implicit sync.
   - Xwayland runs until Lomiri stops, so a changed Xwayland takes effect only after a Lomiri restart
     or a reboot.
+
+### Checked in UTDeck (2026-12-02)
+
+Read on the Ace 5 (read only, image `612d5204...`): `/usr/bin/Xwayland` is `6fe3d315...`, running as
+`Xwayland :0 -rootless -listen ... -wm ... -terminate` without `-shm`, with 40 KGSL mappings; the
+deviceinfo has `XwaylandShm: false`. Read in UTDeck's Mesa (26.3.1 with its patches):
+- **The client side fits.** Turnip on KGSL allocates its shareable images from `/dev/dma_heap/system`
+  and exports them as dma-bufs (`tu_knl_kgsl.cc`), the buffers the port's probe tested. With DRI3 1.2
+  the X11 swapchain asks for modifiers, gets LINEAR, and uses Turnip's default 64-pixel rule. A failed
+  `DRI3Open` makes it assume the same GPU (`wsi_x11_check_dri3_compatible`).
+- **A correction: MAILBOX is not safe either.** In 26.3, `x11_needs_wait_for_fences` returns false for
+  any Xwayland server, in every present mode (upstream code, not a UTDeck patch): on Xwayland, Mesa
+  never waits for a frame's fence and relies on implicit sync, which KGSL does not give. UTDeck's Mesa
+  now carries patch 0009 (2026-12-02): on KGSL its X11 swapchain waits for each frame on its own present
+  thread, in every mode, before the frame goes to Xwayland. Compiled on the PC, not run on the phone
+  yet (UTDeck's Mesa is still built for Wayland only).
+  The port's `docs/stage3-display-performance.md` ("Still open", pacing) says MAILBOX is safe and could
+  take the same correction.
+- **Flips look possible.** The backend sets no `check_flip` and can make an `android_wlegl` buffer of a
+  DRI3 pixmap, so Xwayland's own rules decide (`xwl_present_check_flip`: the image exactly the window's
+  size). A fullscreen X11 game could then reach Lomiri with no copy at all, one GPU copy fewer than a
+  Wayland game today. That is exactly where the fence wait matters most: Lomiri reads the game's own
+  buffer. Not measured yet; a way to see flips (a counter or a log line in the backend) would help.
+- **Asked next, only if Desk Job shows it:** the rootless X screen is portrait (1080x2400, as Lomiri
+  reports the panel), so a game taking the desktop resolution may pick it, and touches past the
+  screen's width are cut off (UTDeck's stage 3S, M11). Now that the port builds Xwayland, a fix could
+  live there.
+
+### Asked from UTDeck's step 3 (2026-12-02): opaque windows are blended
+
+UTDeck's Mesa now has X11 (Vulkan surfaces, EGL, GLX; patches 0009-0011, `docs/ut-deck/x11-with-the-gpu.md`).
+On the Ace 5, x86-64 `vkcube`, `glxgears` and `es2gears_x11` under FEX on `:0` all drew on the GPU and
+showed on Lomiri (glxgears at 120 fps, in step with the panel), with no GPU fault. One problem, on the
+port's side:
+- `vkcube` clears with alpha 0.2 in an **opaque** window (depth 24, `VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR`),
+  and Lomiri showed the wallpaper through it, lightened.
+- `xwayland-0002` hands every window and DRI3 buffer to Lomiri as `HYBRIS_PIXEL_FORMAT_BGRA_8888`,
+  depth 24 and 32 alike, so Lomiri blends by an alpha that X11 says to ignore. On a desktop, Xwayland
+  sends a depth-24 window as `XRGB8888`, which the compositor never blends.
+- Android has no standard `BGRX` format. UTDeck's Wayland path met the same gap (Unreal games were
+  see-through) and solved it on the client side (Mesa patch 0005: an opaque swapchain is `RGBX_8888`);
+  on X11 the server picks the format, so the fix is the port's.
+
+What would fix it, for the port to judge (none tested):
+1. A Qualcomm-private opaque `BGRX` gralloc format, if the vendor's gralloc and Lomiri's EGL import
+   accept it (the port's `gralloc-import-probe.py` could check, as for the dma-buf import). Depth-24
+   windows and DRI3 buffers would then go to Lomiri as that, flips included, with no copy.
+2. Otherwise depth-24 windows not flipped, and glamor's copy into the window buffer writing alpha 1:
+   one GPU copy, as UTDeck's Wayland path has anyway.
+3. Or depth-24 windows as `RGBX_8888`, with red and blue swapped in that copy.
+
+Depth-32 windows (programs that really want transparency) keep `BGRA_8888`.
+
+#### Done in the port (2026-12-02)
+
+giuliac-ut's `docs/stage3-display-performance.md`, "Items 19 and 20: opaque depth-24 windows";
+`tools/xwayland/xwayland-0003`, Xwayland `9c7cc4f5...` in the overlay for the next image.
+- **Why Lomiri blends:** libhybris reports `BGRA_8888` as RGBA and every other format as "external",
+  which Mir also takes for alpha. So Lomiri blends every X11 window, and the alpha the driver samples
+  decides the result.
+- **Read on the phone:**
+  - Gralloc refuses QTI's `BGRX_8888` (0x112), so idea 1 is out.
+  - `RGBX_8888` samples alpha 1, and GPU drawing into it comes out right.
+  - It refuses glamor's `GL_BGRA_EXT` uploads, though, so idea 3 (every depth-24 pixmap as
+    `RGBX_8888`) would break `PutImage`.
+- **Done: idea 2, with one copy more than hoped.**
+  - Only the window buffers of depth-24 windows are `RGBX_8888`. Those are the buffers Lomiri gets,
+    and glamor fills them only by GPU copies, which drop the alpha.
+  - A depth-24 DRI3 buffer stays `BGRA_8888` and is no longer flipped. Present copies it into the
+    window, then the window is copied into a window buffer: two GPU copies per frame.
+  - No red and blue swap is needed: GL converts the byte order in the copy.
+  - Depth 32 is unchanged, flips included.
+- **Live, in windowed and phone mode:** a client buffer with alpha 0x33 in a depth-24 window.
+  - On image `612d5204`: each stripe plus 0.8 times the wallpaper behind it, in both modes (red read
+    255, 32, 50 windowed and 255, 37, 70 in phone mode, from screenshots; by eye only "a bit odd").
+  - With the fix: pure colours in both modes, copied and presented.
+  - No GPU fault; the DRI3 checks unchanged.
+- **For UTDeck:** `vkcube` should now show solid on the next image. A fullscreen depth-24 game costs
+  two GPU copies per frame where a flip would have cost none. The flip only comes back if the
+  client draws into an opaque format itself, which X11's DRI3 has no way to say.
+- **Found on the way:** Lomiri aborts (Mir 1.8.3: "surface observer should have been deleted, but was
+  not") when an X11 client exits before Lomiri has checked its first window, and comes back on `:1`. A
+  game that crashes at its first window would do the same.
 
 ## P8. Pads
 
