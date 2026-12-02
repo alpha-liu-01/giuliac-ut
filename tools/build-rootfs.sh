@@ -146,6 +146,17 @@ MIR1_STOCK_SHA=86fec11056878dfac0e04d69fc0b256d5e5148392cfa82f564fe53b056ffe863
 got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$MIR1" | sha256sum | cut -d' ' -f1)
 [ "$got" = "$MIR1_STOCK_SHA" ] ||
 	{ echo "the root filesystem's $MIR1 is $got, not the build tools/mir1's patch was made for" >&2; exit 1; }
+# Xwayland: the overlay's copy (tools/xwayland/build.sh, two patches: a glamor backend for
+# libhybris with DRI3, so X11 programs draw on the GPU and GPU clients' buffers are taken without
+# a copy; docs/stage3-display-performance.md, items 19 and 20) replaces the packaged one. It is
+# used because the overlay's deviceinfo sets XwaylandShm: false (UBports' wrapper adds -shm
+# otherwise). It was built from the package's own source (2:23.2.6-1ubuntu0.8), so a different
+# package stops the build instead of replacing a newer Xwayland with an older one.
+XWAYLAND=usr/bin/Xwayland
+XWAYLAND_STOCK_SHA=1fd212e3350847b6672ecf12da035df434566a78c4b50096fb233b19324152ab
+got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$XWAYLAND" | sha256sum | cut -d' ' -f1)
+[ "$got" = "$XWAYLAND_STOCK_SHA" ] ||
+	{ echo "the root filesystem's $XWAYLAND is $got, not the build tools/xwayland's patches were made for" >&2; exit 1; }
 # hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
 # built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
 # symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock

@@ -2079,6 +2079,228 @@ Two ways, both open (stage6-new-phone.md section 2):
 
 Planned steps: the ANGLE way first (no new Mesa code); the GBM way only if the copy costs too much.
 
+### Items 19 and 20, read first (2026-12-02, UTDeck's port item P7)
+
+UTDeck's P7 update (its stage 7.3) changes who needs X11 most: x86-64 Linux games under FEX that
+present only through X11 (Aperture Desk Job's Vulkan renderer calls `vkCreateXcbSurfaceKHR`), drawing
+with UTDeck's x86-64 Mesa (Turnip). An x86 program cannot load libhybris, so a libhybris GL inside X11
+programs does not help them. What they need from the X server is **DRI3** (the client hands its GPU
+buffers to the server as pixmaps, by dma-buf) and **Present** (the server shows a pixmap in a window).
+A **dma-buf** is a kernel handle to a buffer that one process or driver can pass to another; **gralloc**
+is Android's buffer allocator, and its buffers are dma-bufs plus metadata. Everything below was read
+without changing the phone (files, package data, process lists, logs) or on the PC.
+
+**What runs today:**
+- `xwayland` 2:23.2.6-1ubuntu0.8, Ubuntu's own package (not UBports'), unchanged in the root filesystem
+  tarball. It is built with glamor (X11 drawing with OpenGL) and DRI3, both through GBM: glamor needs
+  the compositor's `wl_drm` or `zwp_linux_dmabuf_v1` and a GBM device ("Failed to get wl_drm, disabling
+  Glamor and DRI3").
+- Lomiri starts it through UBports' wrapper `/usr/libexec/Xwayland.lomiri` (`MIR_SERVER_XWAYLAND_PATH`,
+  `MIR_SERVER_ENABLE_X11=1`). On a hybris device the wrapper sets `EGL_PLATFORM=wayland` and adds `-shm`
+  unless `device-info get XwaylandShm` says otherwise; this port sets nothing ("Unknown prop"), so it is
+  `-shm`: every window's contents go to Lomiri as shared memory, drawn by the CPU.
+- **Starting it:** Lomiri itself listens on `:0` (`/tmp/.X11-unix/X0` and its abstract socket, held by
+  `lomiri`), and Mir 1.8.3 (`xwayland_server.cpp`) forks Xwayland when the first client connects, with
+  `-rootless -listen ... -wm ... -terminate`. With `-terminate` it exits after its last client, and the
+  next connection starts it again. So a game only has to connect to `:0`; nothing has to be started
+  before it. UTDeck's test started it on 2026-12-01 at 19:12 ("Starting Xwayland", "XServer is running").
+- **Lomiri's buffer protocols:** Mir 1.8.3 has no `zwp_linux_dmabuf_v1` and no `wl_drm` anywhere in its
+  source. A client's GPU buffers reach it only through `eglBindWaylandDisplayWL`, which libhybris answers
+  with its own protocol, `android_wlegl` (gralloc buffers passed as native handles). So Xwayland's
+  windows, to be on the GPU, have to reach Lomiri as `android_wlegl` buffers.
+- **The vendor's EGL** (`eglSubDriverAndroid.so`, `libGLESv2_adreno.so`): no
+  `EGL_EXT_image_dma_buf_import`; it makes images from Android buffers only
+  (`EGL_ANDROID_image_native_buffer`). libhybris adds `EGL_HYBRIS_native_buffer2` (make, serialize and
+  import gralloc buffers) and `EGL_WL_bind_wayland_display`.
+- **The buffers:** gralloc is the vendor's mapper 4.0 (`android.hardware.graphics.mapper@4.0-impl-qti-display.so`)
+  with the QTI allocator service. Turnip on KGSL allocates its shareable buffers from
+  `/dev/dma_heap/system` and imports dma-bufs into KGSL (`IOCTL_KGSL_GPUOBJ_IMPORT`). `/dev/dri` has only
+  the display controller (`msm_drm`, `card0` and `renderD128`), so Mesa's GBM has no GPU device here.
+
+**Which way buffers can go.** UTDeck's Wayland presenting (its Mesa patch, after Droidian's) already
+shows one direction works: Lomiri allocates a gralloc buffer (`android_wlegl`'s
+`get_server_buffer_handle`), and Turnip imports its pixel dma-buf and blits into it. The other direction,
+a buffer Turnip made taken in by the vendor's EGL, has no extension for it. Unmodified Mesa (26.3's
+`wsi_common_x11.c`) uses that other direction: when the server offers DRI3 it allocates its own images and
+sends them with `PixmapFromBuffers`. If `DRI3Open` returns no device it assumes the server is on the same
+GPU, so the missing DRM device does not stop it. Also: with DRI3 and Present offered, Mesa's CPU path
+(`MESA_VK_WSI_DEBUG=sw`) uses MIT-SHM instead of sending each frame through the socket.
+
+**Earlier work.** UBports had a hybris backend for Xwayland's glamor, on its `xwayland-hybris` focal
+branch only (Xwayland 21.1.4, Alfred Neumayer, 2023, MIT like the X server). Its 24.04 branches are
+plain Debian 24.1.4, and the phone runs Ubuntu's 23.2.6 anyway. The backend:
+- makes every window pixmap a gralloc buffer (`eglHybrisCreateNativeBuffer`), which glamor draws into
+  through an `EGLImage`;
+- hands it to the compositor as an `android_wlegl` buffer, the kind Lomiri takes;
+- offers clients `drihybris`, a hybris-only extension for libhybris' own X11 EGL, not DRI3.
+Xwayland 23.2.6 still has the backend layer it plugs into (`struct xwl_egl_backend`, beside the GBM
+and EGLStream backends); 24.1 removed it. Droidian's `glamor-hybris` is the same idea for Xorg, not
+Xwayland.
+
+**Proposed** (to be decided with the maintainer, nothing changed yet):
+1. Xwayland 23.2.6, the installed package's own source, rebuilt with a hybris backend ported from the
+   focal patches, offering standard DRI3 instead of `drihybris`, in the overlay at `/usr/bin/Xwayland`,
+   with `build-rootfs.sh` checking the packaged file as for qtmir and Mir. The wrapper's `-shm` turned off
+   through the port's device-info (`XwaylandShm: false`). X11's own drawing (Steam's window, 2D programs)
+   then runs on the GPU, and a fullscreen window can go to Lomiri without a copy.
+2. DRI3's `BuffersFromPixmap` (the server's gralloc pixmap given to the client): the direction that
+   works today.
+3. DRI3's `PixmapFromBuffers` (the client's buffer given to the server), what unmodified Mesa uses. To
+   find out first: whether the vendor's mapper accepts a gralloc handle built around a dma-buf from
+   `/dev/dma_heap/system` (Turnip's heap). If it does, Turnip's frames go to glamor and Lomiri with no
+   copy. If not, either a CPU copy into a gralloc pixmap in Xwayland, or a change in UTDeck's Mesa so its
+   X11 swapchain uses server pixmaps (`BuffersFromPixmap`) and blits into them, as its Wayland swapchain
+   does. A buffer the server cannot take is refused at `PixmapFromBuffers`.
+
+The first steps that run something on the phone (test programs in a scratch folder; no system file
+changed): a gralloc buffer made through libhybris, its handle's layout (numbers of fds and ints, the
+pixel dma-buf's size); then the import test of point 3.
+
+### Items 19 and 20: the first phone tests (2026-12-02)
+
+With the maintainer's OK: `tools/phone-debug/gralloc-import-probe.py`, plain Python (the phone has no
+compiler), run as phablet over ssh from standard input, so nothing was copied to the phone. It uses the
+same EGL and GLES an X server's glamor would use: libhybris through glvnd, the vendor's Adreno driver, with no
+window (`EGL_PLATFORM=null`, a context with no surface). No root, no system file changed. Two things it
+needs, both worth knowing for an Xwayland build:
+- Lomiri's loader settings. libhybris is loaded after Python has started, and without
+  `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096` and `LD_PRELOAD=.../libtls-padding.so` it stops at
+  "cannot allocate memory in static TLS block" (static TLS: per-thread variables the C library reserves
+  at start). Xwayland links libEGL from the start, as Lomiri does, but the wrapper should set them anyway.
+- A current context before the `eglHybris*` calls. Through glvnd, the dispatcher for libraries with
+  more than one EGL vendor, functions that take no display go to the vendor of the current context.
+  Without one, `eglHybrisCreateNativeBuffer` returns false with no error and no log line. libhybris' own
+  `hybris_gralloc_allocate` called directly worked at the same moment.
+
+**The handle (`layout`).** Every buffer is QTI's `private_handle_t` (magic `gmsm`): 2 fds and 26 ints. The
+fds are the pixels and a 32 KB metadata buffer, both exported by the `qcom,system` dma-buf heap. For
+300x200 RGBA the stride is 320 pixels (rows padded to 64 pixels) and the pixel buffer 258048 bytes (one
+page more than 320x200x4). The layout is linear with every usage tried, including GPU-only (the focal
+Xwayland's pixmaps): no UBWC flag (UBWC is Qualcomm's compressed layout, which a CPU or another driver
+could not read). The ints hold the width and height (padded and not), the format, a buffer id, the usage,
+the size and, per process, the metadata's mapped address.
+
+**The import (`import`).** A gralloc buffer A (300x200 RGBA, linear), then handles imported through
+`eglHybrisCreateRemoteBuffer` (libhybris calls the vendor mapper's `importBuffer`, as Lomiri does for
+`android_wlegl` buffers). Each one that imports becomes an `EGLImage`, a texture and a framebuffer; the CPU
+writes a pattern into the pixel dma-buf that the GPU reads back, then the GPU clears it and the CPU
+reads that:
+
+| Case | Pixels | Metadata | Result |
+| --- | --- | --- | --- |
+| native | A's | A's | 200/200 rows, 4000/4000 pixels |
+| reimport | A's | A's | 200/200, 4000/4000 |
+| pixels | new, `/dev/dma_heap/system` | A's | 200/200, 4000/4000 |
+| both | new | new, zeroed | 200/200, 4000/4000 |
+| copied | new | new, a copy of A's | 200/200, 4000/4000 |
+| pitch304 | new, rows of 304 px | a copy | 1/200 rows; 2 GPU page faults |
+
+So the open question of point 3 has its answer: the vendor's mapper and EGL take a handle built
+around a dma-buf from Turnip's own heap, with metadata the server makes itself (even zeroed). Turnip's
+frames can reach glamor and Lomiri with no copy.
+
+The one limit is the pitch: the driver takes it from its own rule (rows padded to 64 pixels), not
+from the handle. With rows of 304 pixels it read and wrote with a 320-pixel pitch. The clear ran past the end of
+the smaller buffer and the kernel logged 2 write faults (`GPU PAGE FAULT`, block CCU) in the test's own
+process; Lomiri was not touched. Turnip's linear images use the same 64-pixel rule
+(`fd6_layout.c`: 256 bytes at 4 bytes per pixel) unless a layout is given explicitly. So the server
+has to check every `PixmapFromBuffers`: a pitch of exactly the width padded to 64 pixels, a size of at
+least that pitch times the height, one plane, no modifier other than linear. It refuses anything else.
+Otherwise one client's buffer would make the GPU write outside it, in the X server's own GPU context.
+
+**What this changes in the proposal.** Point 3 no longer needs a copy or a Mesa change for
+Turnip's usual images. Still open: whether UTDeck's Turnip offers the X11 swapchain what it needs
+(exporting its images as dma-bufs, `VK_EXT_external_memory_dma_buf`), and what pitch its swapchain images
+get (a swapchain image with an explicit layout or a modifier list could have a smaller pitch). Both are
+UTDeck's side.
+
+### Items 19 and 20: Xwayland with a hybris backend and DRI3 (2026-12-02)
+
+The maintainer chose proposal 1 with the pitch check. `tools/xwayland/` builds Ubuntu's Xwayland
+(2:23.2.6-1ubuntu0.8, the installed package's own source from Launchpad, Ubuntu's 29 patches applied)
+with two patches of ours, cross-built for arm64 in Docker like Mir and qtmir. The result goes into the
+overlay at `/usr/bin/Xwayland`, and `build-rootfs.sh` stops if the tarball's Xwayland is not the packaged one
+it was made for (`1fd212e3...`). The overlay's deviceinfo sets `XwaylandShm: false`, so UBports' wrapper no
+longer adds `-shm`.
+
+**The patches.**
+- `xwayland-0001`: glamor on GLES asks for `GL_OES_texture_border_clamp`. Adreno offers only
+  `GL_EXT_texture_border_clamp` (the same token), and GLES 3.2 has it in core; either is now accepted.
+  The focal patches dropped the check instead.
+- `xwayland-0002`: the hybris backend, `hw/xwayland/xwayland-glamor-hybris.c`, ported from the focal
+  one with libhybris' `android_wlegl` protocol file. Unlike the focal patches it keeps the GBM and
+  EGLStream backends: hybris is chosen last, only when neither finds its Wayland protocols (on Lomiri
+  neither does). So the binary still works with a desktop compositor, and the focal patches that only
+  made the build work without GBM (0003, 0005) are not needed. 23.2.6 already has upstream's GLES colour
+  formats (`GL_BGRA`), the main part of focal 0004.
+- **What the backend does:** window pixmaps and shared pixmaps are gralloc buffers (BGRA_8888, texture and
+  render usage). Other pixmaps are plain GL textures, since each gralloc buffer costs a call to the
+  allocator service and a 32 KB metadata buffer; their contents reach Lomiri through window buffers
+  anyway. A window's buffer goes to Lomiri as an `android_wlegl` buffer. Before each commit the server
+  waits for its drawing (`glFinish`): Lomiri reads the buffer from its own GPU context and
+  `android_wlegl` carries no fence, which is how libhybris' own clients behave too. Window buffers are
+  multi-buffered, as with GBM.
+- **DRI3** (standard, version 1.2; in place of the focal `drihybris`):
+  - `PixmapFromBuffers` takes one linear plane (LINEAR or no modifier), 32 bits per pixel, offset 0.
+    For each such buffer gralloc allocates its own of the same size and format as a template. The
+    template gives the handle the vendor's mapper expects, the pitch the driver will use, and the
+    size it needs. The client's buffer is accepted only with exactly that pitch and at least that
+    size, and its dma-buf replaces the template's pixels; the template's metadata is kept, the
+    rest of it freed. So nothing depends on QTI's handle layout. A refusal is logged on Xwayland's
+    standard error ("glamor hybris: refusing a WxH client buffer: ...").
+  - `BuffersFromPixmap` gives a gralloc pixmap's pixel dma-buf (linear, gralloc's stride).
+  - Formats XRGB8888 and ARGB8888, modifier LINEAR only, so a client lays its images out the way
+    the driver reads them. Turnip picks LINEAR from such a list, which gives its default 64-pixel
+    pitch.
+  - `DRI3Open` fails (there is no DRM device); Mesa's Vulkan X11 swapchain then takes the server to
+    be on its own GPU.
+- No libhybris header or library is needed to build it: the five `eglHybris*` functions are looked up
+  through `eglGetProcAddress` after a libhybris context is current (glvnd sends them to the current
+  context's vendor; see the first phone tests). The needed libraries are the same as the package's.
+
+**The build is the package's.** Built unpatched (`NOPATCH=1 REF=...`), it has the packaged binary's needed
+libraries and, byte for byte, its read-only data, data, relocated data and unwind tables. The code is the
+same size, with 49 bytes different: in 38 instructions the compiler chose other registers or swapped
+the operands of a compare. Ubuntu built the package with an earlier point release of the same compiler.
+The patched build is reproducible (the same file twice, `6fe3d315...`).
+
+**Live test** (`tools/phone-debug/xwayland-hybris-test.sh`, with the maintainer's OK: bind mounts of the
+new binary and of the deviceinfo file with `XwaylandShm: false`, from a tmpfs; removed after). The
+DRI3 side was tested with `tools/phone-debug/xwayland-dri3-probe.py`, a plain Python X11 client
+(libxcb through ctypes). It does what Mesa's swapchain does: buffers from `/dev/dma_heap/system`, sent
+with `PixmapFromBuffers`.
+
+| Check | Stock (with `-shm`) | New |
+| --- | --- | --- |
+| Extensions | no DRI3; Present, MIT-SHM, GLX | DRI3 1.2, Present, MIT-SHM, GLX |
+| Drawing | CPU (no GLES driver mapped) | GPU (libhybris, Adreno's GLES; 40 KGSL mappings) |
+| `DRI3Open` | | error 8 (BadMatch), as meant |
+| Modifiers for depth 24 | | `0x0` (LINEAR) |
+| 300x200, pitch 1280, 258048 bytes, LINEAR | | accepted; the server read the CPU's pattern 4000/4000, its fill reached the client's memory 4000/4000 |
+| pitch 1216 (304 px) / one page short / UBWC modifier | | all refused (error 11, BadAlloc) |
+| A 600x400 window, four stripes, 15 s | | shown by Lomiri as red, green, blue, white from the top (the maintainer looked), no error in Xwayland's or Lomiri's log |
+| GPU page faults | 0 | 0 |
+
+The binary tested live was the build before one change (`3b9db9a0...`): the refusal message was then
+at log level 1, which Xwayland does not print without a log file, so it was raised to level 0. Nothing
+else changed. Xwayland's log also has three harmless lines from Mesa's EGL (glvnd loads it beside
+libhybris, and it looks for an `msm_drm` driver that does not exist).
+
+**Found on the way: Xwayland lives as long as Lomiri.** Mir starts it on the first connection to `:0`
+with `-terminate`, but Mir's own window manager stays connected, so it never ends by itself. It ignores
+SIGTERM: it inherits a signal mask from the Mir thread that starts it (Mir's own shutdown falls back to
+SIGKILL). So a different Xwayland, or a different deviceinfo value, takes effect only after a Lomiri
+restart or a reboot. The live test restarted Lomiri for that.
+
+**Still open:**
+- A game: UTDeck's x86-64 Turnip under FEX presenting through X11 (Aperture Desk Job), which needs
+  Turnip's dma-buf export.
+- Pacing: in FIFO mode Mesa's X11 swapchain on Xwayland does not wait for the frame's fence before
+  presenting (it does in MAILBOX and IMMEDIATE). It relies on implicit sync, which KGSL may not give, so
+  a FIFO game could show frames not yet finished; MAILBOX is the safe setting.
+- Cost: the `glFinish` per commit, and one gralloc allocation per window buffer, with ordinary X11
+  programs (Steam's client is on Xvfb, not here).
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -2434,6 +2656,28 @@ Android build.
   of Celeste (1200 before).
 - 2026-12-02: image `a88f1c8f...`: the qtmir fix's image plus the patched Mir library, the live-tested
   build; boot clean, Lomiri running on the image's patched Mir and qtmir with no bind mount.
+- 2026-12-02: items 19 and 20 (UTDeck's P7), read only: Xwayland is Ubuntu's 23.2.6 with `-shm` from
+  UBports' wrapper, started by Mir on the first connection to `:0`; Lomiri takes GPU buffers only as
+  `android_wlegl`, the vendor's EGL imports no dma-buf; UBports' focal hybris backend fits 23.2.6's
+  backend layer. Proposed: that backend with standard DRI3; the import of Turnip's buffers to be tested
+  first.
+- 2026-12-02: items 19 and 20, the first phone tests (`gralloc-import-probe.py`, with the maintainer's OK,
+  nothing installed): gralloc handles are QTI's (2 fds, 26 ints, `qcom,system`, linear, rows padded to
+  64 pixels); a handle built around a `/dev/dma_heap/system` dma-buf, with the server's own metadata,
+  imports and works both ways on the GPU. The driver ignores the handle's pitch: a 304-pixel pitch gave
+  shifted rows and 2 GPU page faults in the test's own process. So the server must check the pitch.
+- 2026-12-02: items 19 and 20, Xwayland with a hybris backend and DRI3 (`tools/xwayland/`, two patches;
+  the unpatched build matches the package): in the overlay with `XwaylandShm: false`. Live test (bind
+  mounts, removed after, a Lomiri restart): DRI3 1.2 on the GPU, a client's linear dma_heap buffer taken
+  and read and drawn both ways, a wrong pitch, a short buffer and UBWC refused, a window composited by
+  Lomiri in the right colours, no GPU fault. Found: Xwayland runs until Lomiri stops and ignores SIGTERM.
+- 2026-12-02: image `612d5204...` (`ubuntu.img`): the `a88f1c8f...` image's fixes plus Xwayland
+  (`6fe3d315...`, root's, mode 755) and the deviceinfo's `XwaylandShm: false`; the wrapper is unchanged.
+  Installed: boot clean (no new kind of error against the previous boot; `console-setup.service`
+  fails as before). Lomiri's first Xwayland ran the image's file without `-shm`, on the GPU; the DRI3
+  probe gave the live test's results, and the two refusals with a pitch or a size now leave their line
+  on Xwayland's standard error (the UBWC one is refused before the template, without a line); no GPU
+  fault.
 
 ## Sources
 

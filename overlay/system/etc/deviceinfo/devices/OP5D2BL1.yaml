@@ -9,6 +9,9 @@
 # left corner about 35 px (r - sqrt(r^2 - (r - h/4)^2)), the right corner narrower as only the clock
 # sits there. The pulled-down panel is 7 grid units (196 px). Landscape is unchanged (Lomiri uses
 # neither the height nor the cutouts outside portrait).
+# XwaylandShm: false: UBports' Xwayland wrapper (/usr/libexec/Xwayland.lomiri) adds -shm on hybris
+# devices unless this says otherwise. Without it, the overlay's Xwayland (tools/xwayland) draws on
+# the GPU through libhybris and offers DRI3 (docs/stage3-display-performance.md, items 19 and 20).
 OP5D2BL1:
   Name: giuliac
   PrettyName: OnePlus Ace 5
@@ -22,6 +25,7 @@ OP5D2BL1:
     - InvertedLandscape
   PrimaryOrientation: Portrait
   OfonoPlugin: binder
+  XwaylandShm: false
   CollapsedPanelHeight: 128
   DisplayCutoutsCollapsed:
     - 0 0 35 128
