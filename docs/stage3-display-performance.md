@@ -1020,6 +1020,82 @@ at 341 MB just after its start.
 Next: a Wine game for 30 minutes or more through UTDeck: no flashing, no "no context" warning, and
 Lomiri's memory flat (`qtmir-texture-test.sh status` before and after).
 
+### Item 11: Mir's warning on every subsurface frame (2026-12-02, UTDeck's port item P12)
+
+Found by UTDeck's stage 8.2 while reading the session's journal. During every Wine game since at least
+2026-11-30, Lomiri logged this once per frame:
+
+```
+lomiri[...]: [...] < -warning- > mirserver: TODO: wl_subsurface.visiblity not implemented
+```
+
+That is 3600 lines a minute at 60 fps (counted per minute: 3596-3601), for the whole game, each one
+formatted by Lomiri, then read, indexed, compressed and written to flash by journald. The journal was
+530 MB.
+
+**Cause.** Mir 1.8.3, the display server inside Lomiri (`libmir1server53`,
+1.8.3-0ubports1+0~20260922183534.3+ubports24.04.2~1.gbp5e637d). `WlSurface::attach()` calls the
+surface role's `visiblity()` on every buffer a client attaches, and the subsurface role's version
+(`WlSubsurface::visiblity`, `src/server/frontend_wayland/wl_subcompositor.cpp`) did nothing but log
+that warning. A **subsurface** is a surface placed inside a window; Wine's Wayland driver draws a
+game's picture (Vulkan or GL) into one, so every frame was one attach on a subsurface. Upstream Mir
+removed the function in 2.0 (`ee9c4bb`).
+
+**What did not work without a rebuild:** Mir 1.8.3's logger prints every severity (no level option),
+and systemd 255's `LogFilterPatterns=` is not applied to user units such as Lomiri's
+(`lomiri-full-greeter.service`): tried with a transient user unit, the cgroup got the pattern
+(`user.journald_log_filter_patterns`) and journald stored every line anyway.
+
+**The fix:** `tools/mir1/`, one patch that removes only the subsurface's `log_warning` line (the
+function stays, since `WindowWlSurfaceRole::visiblity()` still shows and hides windows). The build
+uses the package's own source: upstream's `v1.8.3` tarball (UBports' `+dfsg` repack only drops CI and
+test files; SHA256 checked) with UBports' `packaging/mir1` at `5e637dbb` applied
+(`debian/patches/series`), cross-built in Docker with Debian's flags and `debian/rules`' configure
+options (LTO on), only the `mir1server` target. Mir runs its own Wayland wrapper generator during
+the build; the arm64 one cannot run on the PC, so UBports' amd64 build of the same version
+(`libmir1wayland-bin`) is used.
+
+Checked on the PC (2026-12-02):
+- An unpatched build (`NOPATCH=1 REF=<the phone's library>`) has the same 481 exported symbols, the
+  same needed libraries and soname as the packaged library, and its code section is the same size
+  (1640696 bytes); its read-only data differs by 384 bytes (build paths).
+- The patched build (`5a26e728…`, in the overlay at the packaged path) has the same exported symbols,
+  needed libraries and soname. Function by function against the unpatched build, the only real
+  change is `WlSubsurface::visiblity`, 20 bytes shorter; the rest is the linker's layout (its
+  Cortex-A53 erratum 843419 stubs moved).
+- The root filesystem tarball's packaged library is the phone's (`86fec110…`); `tools/build-rootfs.sh`
+  stops if it is not, as it does for qtmir.
+
+Live test before an image: `tools/phone-debug/mir1-warning-test.sh` (bind-mounts the build over the
+packaged library until the next boot, restarts Lomiri, and counts the warnings since Lomiri's start).
+
+**Live test (2026-12-02):**
+- First try: Lomiri did not start ("libmir1server.so.53: failed to map segment from shared object",
+  five times, then systemd gave up). The phablet session ended, every app closed, and LightDM logged
+  phablet in again by itself once the bind mount was removed. The library was not the cause: `/run` is
+  mounted `noexec` and a bind mount keeps its source's flags, so the kernel would not map the copy as
+  code. The script now mounts a small tmpfs of its own (without `noexec`) for the copy, and `install`
+  loads the library once with the loader (`ld-linux-aarch64.so.1 --list`) from the packaged path
+  before anything restarts Lomiri; that check fails on `/run` with Lomiri's message and passes on the
+  tmpfs. `qtmir-texture-test.sh` has the same weakness (a QML plugin is mapped as code too); it was
+  only tested here through an image.
+- Second try: Lomiri started on the patched library (`loaded: the file now on disk`), its start-up
+  messages as usual. With Celeste through UTDeck on its title screen: 0 subsurface warnings since
+  Lomiri's start, and Lomiri logged 0 lines in 20 s (before: 1200 in 20 s).
+
+Image `a88f1c8f...` (2026-12-02): `a57e3a86...` (the qtmir fix) plus the overlay's
+`libmir1server.so.53` (`5a26e728…`, the live-tested build: the copy bind-mounted on the phone has the
+same checksum). The build's own checks found the packaged library `86fec110…` and plugin `0bca91be…`
+in the tarball and the patched ones in `ubuntu.img`. Installed and booted the same day:
+- the boot log as before: no error that the last three boots did not have, `console-setup` the only
+  failed unit (the read-only root, as on earlier boots); every `giuliac-*` service up, `/dev/ntsync`
+  present, the vendor's caps;
+- the library at the packaged path is `5a26e728…` with no bind mount (the test's tmpfs is gone), and
+  the running Lomiri has mapped that file (the same inode); no "failed to map segment";
+- the qtmir plugin is still `9f37c44d…` and loaded; no qtmir warning and no GPU fault since the start.
+
+Next: a game through UTDeck, to see no subsurface warning from the image's library.
+
 ### 12. Device access, memory and per-phone names
 
 Goal: UTDeck's runtime starts here without workarounds.
@@ -2350,6 +2426,14 @@ Android build.
   windows) copied: the same package and plugin here, the patched plugin rebuilt byte-identical to
   stone's and put in the overlay; the rootfs build checks the packaged plugin. Image `a57e3a86...`:
   boot clean, Lomiri running the patched plugin.
+- 2026-12-02: item 11, Mir's warning on every subsurface frame (UTDeck's P12): `tools/mir1/` builds
+  `libmir1server.so.53` from the package's own source with one patch (`5a26e728…`, in the overlay);
+  an unpatched build matches the packaged library's symbols; `build-rootfs.sh` checks the packaged one.
+- 2026-12-02: item 11's live test: the first try failed on `/run`'s `noexec` (the session ended and came
+  back by itself); with the test script fixed, Lomiri ran on the patched Mir and logged 0 lines in 20 s
+  of Celeste (1200 before).
+- 2026-12-02: image `a88f1c8f...`: the qtmir fix's image plus the patched Mir library, the live-tested
+  build; boot clean, Lomiri running on the image's patched Mir and qtmir with no bind mount.
 
 ## Sources
 

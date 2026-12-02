@@ -136,6 +136,16 @@ QTMIR_STOCK_SHA=0bca91be435c6fb754ceeea0dfc59f5c12cc1878367261c76c7d803891074516
 got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTMIR" | sha256sum | cut -d' ' -f1)
 [ "$got" = "$QTMIR_STOCK_SHA" ] ||
 	{ echo "the root filesystem's $QTMIR is $got, not the build tools/qtmir's patches were made for" >&2; exit 1; }
+# Mir's server library: the overlay's copy (tools/mir1/build.sh, one patch: no warning logged on
+# every buffer attached to a subsurface, which was one line per frame of every Wine game;
+# docs/stage3-display-performance.md, item 11) replaces the packaged one. It was built from the
+# package's own source (mir1 1.8.3, UBports' packaging at 5e637dbb), so a different package stops
+# the build instead of mixing two Mir builds in Lomiri.
+MIR1=usr/lib/aarch64-linux-gnu/libmir1server.so.53
+MIR1_STOCK_SHA=86fec11056878dfac0e04d69fc0b256d5e5148392cfa82f564fe53b056ffe863
+got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$MIR1" | sha256sum | cut -d' ' -f1)
+[ "$got" = "$MIR1_STOCK_SHA" ] ||
+	{ echo "the root filesystem's $MIR1 is $got, not the build tools/mir1's patch was made for" >&2; exit 1; }
 # hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
 # built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
 # symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock
