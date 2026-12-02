@@ -22,6 +22,11 @@ opaque window, a frame cleared with alpha 0.2). Half the time the server copies 
 (CopyArea), the other half it is presented (PresentPixmap, which Xwayland may flip). The window is
 depth 24, so the alpha must not show: the stripes should be solid, with nothing of the wallpaper
 through them, in both halves. "--opaque SECONDS present" presents it the whole time instead.
+Added 2026-12-02 for optimization C of UTDeck's graphics paths: as a real client's swapchain, two
+such buffers of the window's own size (Lomiri sizes the window itself; new buffers when it
+changes) are presented in turn, and Present's CompleteNotify events are counted by mode: "flip"
+means Lomiri got the client's buffer itself; a copy into the window is reported by Xwayland as
+"skip" (it clears the pixmap after copying), not "copy".
 
 It prints:
 - the extensions (DRI3, Present, MIT-SHM, GLX, XWAYLAND) and DRI3's version;
@@ -178,45 +183,112 @@ if window_secs is not None:
             present = C.CDLL("libxcb-present.so.0")
             present_pixmap = proto(present, "xcb_present_pixmap_checked", Cookie, vp, u32, u32, u32, u32, u32,
                                    i16, i16, u32, u32, u32, u32, u64, u64, u64, u32, vp)
+            select_input = proto(present, "xcb_present_select_input_checked", Cookie, vp, u32, u32, u32)
         except OSError:
             present_pixmap = None
-        # The client's frame: gralloc's pitch for 600 px (640 px), the stripes with alpha 0x33.
-        pitch = 640 * 4
-        fsize = (pitch * WH + 4095) & ~4095
-        ffd = heap_alloc(fsize)
-        fm = mmap.mmap(ffd, fsize, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
-        sync(ffd, SYNC_WRITE)
-        for k, colour in enumerate((0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF)):
-            row = bytes((colour & 255, colour >> 8 & 255, colour >> 16 & 255, 0x33)) * 640
-            for y in range(k * (WH // 4), (k + 1) * (WH // 4)):
-                fm[y * pitch:(y + 1) * pitch] = row
-        sync(ffd, SYNC_WRITE | SYNC_END)
-        frame = gen_id(c)
-        fe = request_check(c, dri3_from_buffers(c, frame, win, 1, WW, WH, pitch, 0, 0, 0, 0, 0, 0, 0,
-                                                24, 32, MOD_LINEAR, (C.c_int32 * 1)(os.dup(ffd))))
-        print(f"the client's frame {WW}x{WH} with alpha 0x33: PixmapFromBuffers {err_text(fe)}; " +
+        poll_event = proto(xcb, "xcb_poll_for_event", C.POINTER(u8 * 12), vp)
+        libc.free.argtypes = [vp]
+        modes = {}  # CompleteNotify mode: count
+        names = {0: "copy", 1: "flip", 2: "skip", 3: "suboptimal copy"}
+
+        def count_completes():
+            while True:
+                ev = poll_event(c)
+                if not ev:
+                    return
+                b = bytes(ev.contents)
+                # A generic event (35) of type 1: Present's CompleteNotify, the only one selected.
+                if b[0] & 0x7F == 35 and b[8] | b[9] << 8 == 1 and b[10] == 0:
+                    name = names.get(b[11], str(b[11]))
+                    modes[name] = modes.get(name, 0) + 1
+                libc.free(C.cast(ev, vp))
+
+        if present_pixmap:
+            se = request_check(c, select_input(c, gen_id(c), win, 2))  # CompleteNotify
+            if se:
+                print(f"PresentSelectInput: {err_text(se)}")
+        get_geometry = proto(xcb, "xcb_get_geometry", Cookie, vp, u32)
+        get_geometry_reply = proto(xcb, "xcb_get_geometry_reply", C.POINTER(u8 * 20), vp, Cookie, vp)
+
+        def window_size():
+            r = get_geometry_reply(c, get_geometry(c, win), None)
+            if not r:
+                return WW, WH
+            b = bytes(r.contents)
+            libc.free(C.cast(r, vp))
+            return b[16] | b[17] << 8, b[18] | b[19] << 8
+
+        def make_frames(w, h):
+            """Two frames of the window's size, as a real client's swapchain: gralloc's pitch (rows
+            padded to 64 pixels), the stripes with alpha 0x33."""
+            pitch_px = (w + 63) & ~63
+            pitch = pitch_px * 4
+            # At least gralloc's size: rows padded to 64 too, in case gralloc pads the height.
+            fsize = (pitch * ((h + 63) & ~63) + 4095) & ~4095
+            made = []
+            for n in range(2):
+                ffd = heap_alloc(fsize)
+                fm = mmap.mmap(ffd, fsize, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+                sync(ffd, SYNC_WRITE)
+                for k, colour in enumerate((0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF)):
+                    row = bytes((colour & 255, colour >> 8 & 255, colour >> 16 & 255, 0x33)) * pitch_px
+                    for y in range(k * (h // 4), h if k == 3 else (k + 1) * (h // 4)):
+                        fm[y * pitch:(y + 1) * pitch] = row
+                sync(ffd, SYNC_WRITE | SYNC_END)
+                frame = gen_id(c)
+                fe = request_check(c, dri3_from_buffers(c, frame, win, 1, w, h, pitch, 0, 0, 0, 0, 0, 0, 0,
+                                                        24, 32, MOD_LINEAR, (C.c_int32 * 1)(os.dup(ffd))))
+                made.append((frame, ffd, fm, err_text(fe)))
+            return made
+
+        def free_frames(made):
+            for frame, ffd, fm, _ in made:
+                free_pixmap(c, frame)
+                fm.close()
+                os.close(ffd)
+
+        # Lomiri sizes the window itself; wait for that before the first frames.
+        time.sleep(1)
+        size = window_size()
+        made = make_frames(*size)
+        print(f"the client's frames, 2 of {size[0]}x{size[1]} (the window's size) with alpha 0x33: "
+              f"PixmapFromBuffers {', '.join(m[3] for m in made)}; " +
               ("" if present_only else f"copied for {window_secs / 2:g} s, then ") +
               (f"presented for {window_secs / (1 if present_only else 2):g} s" if present_pixmap
                else "presented: no libxcb-present, copied"))
         start = time.time()
         serial = 0
         while time.time() < start + window_secs:
+            now_size = window_size()
+            if now_size != size:
+                free_frames(made)
+                size = now_size
+                made = make_frames(*size)
+                print(f"  the window is now {size[0]}x{size[1]}: new frames, PixmapFromBuffers "
+                      f"{', '.join(m[3] for m in made)}")
             if present_pixmap and (present_only or time.time() >= start + window_secs / 2):
                 serial += 1
-                pe = request_check(c, present_pixmap(c, win, frame, serial, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None))
+                pe = request_check(c, present_pixmap(c, win, made[serial % 2][0], serial, 0, 0, 0, 0, 0, 0, 0,
+                                                     0, 0, 0, 0, 0, None))
                 if pe:
                     print(f"PresentPixmap: {err_text(pe)}")
                     present_pixmap = None
             else:
-                copy_area(c, frame, win, gc, 0, 0, 0, 0, WW, WH)
+                copy_area(c, made[0][0], win, gc, 0, 0, 0, 0, size[0], size[1])
             flush(c)
             time.sleep(0.5)
+            count_completes()
+        count_completes()
+        if serial:
+            # Xwayland reports a copy as "skip" (it clears the pixmap after copying, then reports the
+            # presentation without one); a flip as "flip".
+            print(f"presented {serial} frames; completed: " +
+                  (", ".join(f"{n} {k}" for k, n in sorted(modes.items())) or "none reported") +
+                  " (Xwayland reports its copies as skip)")
         destroy_window(c, win)
-        free_pixmap(c, frame)
+        free_frames(made)
         free_gc(c, gc)
         flush(c)
-        fm.close()
-        os.close(ffd)
         print(f"window shown for {window_secs:g} s and destroyed")
         disconnect(c)
         sys.exit(0)

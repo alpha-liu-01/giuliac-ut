@@ -25,7 +25,7 @@ and cpu 7 at idle (`min_cpus` 0), the GPU's governor `msm-adreno-tz` with its ow
 | **P2** the system's work off the game's cores | open | before 6.6 (recommended): 6.6's first step moves UTDeck's helpers and Steam onto the A520s, where Lomiri's render thread, PulseAudio and most interrupts partly run today |
 | P4 the frame's way to the panel | open | later: large, and UTDeck's limiter adapts to the latency |
 | P6 Q-Sync for power | open | later: only if it measures lower power |
-| **P7** X11 with the GPU | **done in the port** (2026-12-02, giuliac-ut `c761e81`, `tools/xwayland/`: Xwayland with a libhybris glamor backend and DRI3, `XwaylandShm: false`); in image `612d5204...`, installed on the Ace 5 and read there the same day (the image's Xwayland on `:0` without `-shm`, on the GPU). One correction from UTDeck: MAILBOX is not safe either (see "Checked in UTDeck" under P7) | x86-64 Linux games that present only through X11 (UTDeck's stage 7.3: Aperture Desk Job), OpenGL (GLX) games, and possibly Steam's own interface; UTDeck's side is [x11-with-the-gpu.md](x11-with-the-gpu.md). **Asked 2026-12-02:** opaque (depth-24) windows reach Lomiri as `BGRA_8888` and are blended with what is behind them (see P7, "Asked from UTDeck's step 3"); **fixed in the port the same day** (`xwayland-0003`, Xwayland `9c7cc4f5...`, in image `3f6be1ed...`) |
+| **P7** X11 with the GPU | **done in the port** (2026-12-02, giuliac-ut `c761e81`, `tools/xwayland/`: Xwayland with a libhybris glamor backend and DRI3, `XwaylandShm: false`); in image `612d5204...`, installed on the Ace 5 and read there the same day (the image's Xwayland on `:0` without `-shm`, on the GPU). One correction from UTDeck: MAILBOX is not safe either (see "Checked in UTDeck" under P7) | x86-64 Linux games that present only through X11 (UTDeck's stage 7.3: Aperture Desk Job), OpenGL (GLX) games, and possibly Steam's own interface; UTDeck's side is [x11-with-the-gpu.md](x11-with-the-gpu.md). **Asked 2026-12-02:** opaque (depth-24) windows reach Lomiri as `BGRA_8888` and are blended with what is behind them (see P7, "Asked from UTDeck's step 3"); **fixed in the port the same day** (`xwayland-0003`, Xwayland `9c7cc4f5...`, in image `3f6be1ed...`, installed on the Ace 5 the same day); checked by UTDeck: the right fix for now, at two GPU copies per frame for a fullscreen opaque game (see P7, "Checked in UTDeck: the opaque fix"); **its optimization C done in the port the same day** (`mir1-0002` and `xwayland-0004`: an opaque game's buffers flipped again, no copy; live-tested, in image `bada4daa...`, installed on the Ace 5 the same day (boot clean); see P7, "Done in the port: opaque windows without copies") |
 | P9 smaller items | open | only if a measurement asks |
 | **P12** Mir's warning on every game frame | **done** (2026-12-02, `tools/mir1/`; Lomiri logged 0 lines in 20 s of Celeste, 1200 before); installed on the Ace 5 by the maintainer the same day (the packaged path holds `5a26e728…`, no bind mount, after a boot at 10:50) | every game: Lomiri logs one line per frame (3600 a minute at 60 fps); see P12 |
 
@@ -539,8 +539,8 @@ deviceinfo has `XwaylandShm: false`. Read in UTDeck's Mesa (26.3.1 with its patc
   size). A fullscreen X11 game could then reach Lomiri with no copy at all, one GPU copy fewer than a
   Wayland game today. That is exactly where the fence wait matters most: Lomiri reads the game's own
   buffer. Not measured yet; a way to see flips (a counter or a log line in the backend) would help.
-- **Asked next, only if Desk Job shows it:** the rootless X screen is portrait (1080x2400, as Lomiri
-  reports the panel), so a game taking the desktop resolution may pick it, and touches past the
+- **Asked next, only if Desk Job shows it:** the rootless X screen is portrait (1264x2780 on the Ace 5, as
+  Lomiri reports the panel), so a game taking the desktop resolution may pick it, and touches past the
   screen's width are cut off (UTDeck's stage 3S, M11). Now that the port builds Xwayland, a fix could
   live there.
 
@@ -599,6 +599,71 @@ giuliac-ut's `docs/stage3-display-performance.md`, "Items 19 and 20: opaque dept
 - **Found on the way:** Lomiri aborts (Mir 1.8.3: "surface observer should have been deleted, but was
   not") when an X11 client exits before Lomiri has checked its first window, and comes back on `:1`. A
   game that crashes at its first window would do the same.
+
+#### Checked in UTDeck: the opaque fix (2026-12-02)
+
+Read on the Ace 5 (read only): `/usr/bin/Xwayland` is `9c7cc4f5...` from the image (no bind mount,
+booted at 15:36), so image `3f6be1ed...` is installed. Read in the patch and in Xwayland 23.2.6 and
+Mir 1.8.3:
+- **It is the right fix now.** It is correct for every program, whatever alpha it leaves, in both of
+  Lomiri's modes, and depth 32 keeps its flips. The one alternative that would keep a depth-24 flip
+  needs Lomiri itself to draw that window without blending (below), a larger change across Mir and
+  qtmir. Seen on the Ace 5 the same day with image `3f6be1ed...`: UTDeck's x86-64 `vkcube` under FEX
+  showed a solid dark grey background (the wallpaper showed through it before); no GPU fault.
+- **What it costs a game.** An opaque game (depth 24, the usual case) is no longer flipped: Present
+  copies its frame into the window, then glamor copies the window into an `RGBX_8888` window buffer.
+  At the panel's 2780x1264 each copy reads and writes about 14 MB, so two copies at 60 fps move about
+  3.4 GB/s more than a flip would, on the GPU. UTDeck's Wayland path makes one such copy. So an X11 game
+  now costs one GPU copy more per frame than the same game on Wayland, and two more than the flip the
+  first build promised. To measure with Desk Job (GPU time per frame, power) before deciding anything.
+- **Two ways to cut it later, only if Desk Job's numbers ask for it:**
+  1. **One copy (Wayland's cost):** in Xwayland's Present path, a depth-24 client buffer the size of its
+     window copied straight into a fresh `RGBX_8888` window buffer and attached, in place of the copy
+     into the window and the second copy. Xwayland only.
+  2. **No copy:** Lomiri would have to draw a depth-24 window without blending. Three parts: Xwayland
+     marking such windows opaque (it calls `wl_surface_set_opaque_region` only for its rootful root
+     window, `xwl_create_root_surface`, not for rootless windows such as `:0`'s), Mir 1.8.3 keeping the
+     region (`WlSurface::set_opaque_region` is empty: "could enable optimizations"), and qtmir drawing a
+     fully opaque surface without blending. Depth-24 buffers could then stay `BGRA_8888` and be flipped
+     again. All three are built by the port already (`tools/xwayland/`, `tools/mir1/`, `tools/qtmir/`).
+     Wayland programs that set an opaque region would gain too.
+- **The abort found on the way matters to UTDeck.** A game that crashes at its first window would take
+  Lomiri down (every app closed, the phone locked), and the new Lomiri takes `:1`, where UTDeck would
+  still send games to `:0`. Asked as a port item for Mir 1.8.3's X11 code (the port has its sources).
+  UTDeck meanwhile takes the X display from the session (the user manager's environment had
+  `DISPLAY=:0`, read the same day) and checks that its socket exists before starting an X11 game.
+- The port's `docs/stage3-display-performance.md` ("Still open", pacing) still says MAILBOX is safe;
+  UTDeck's patch 0009 makes every mode wait, so the line can go.
+- Every graphics path and its copies, with the ways to cut them (the port's part: B and C for X11, P4
+  for Lomiri's composition), is in UTDeck's `docs/ut-deck/graphics-paths.md`. UTDeck's own part, A,
+  could make every Wayland game zero-copy: Turnip drawing straight into Lomiri's gralloc buffers.
+
+#### Done in the port: opaque windows without copies (2026-12-02)
+
+Optimization C of UTDeck's `docs/ut-deck/graphics-paths.md` ("No copy" above), the port's
+`docs/stage3-display-performance.md`, "Items 19 and 20: opaque windows without copies":
+- **qtmir needed nothing.** It already has Qt draw a buffer without blending when Mir reports its format
+  without alpha (`miral::GLBuffer::has_alpha_channel()`).
+- **Mir, `mir1-0002`** (`c4dff45c...`): the surface keeps its opaque region, and a hardware buffer the
+  region covers entirely reports `XRGB_8888` (so no blending) and samples alpha as 1 (a texture swizzle,
+  OpenGL ES 3.0), so the undefined alpha does not reach Lomiri's framebuffer either (its layers,
+  fades). Mir logs it once: "Opaque Wayland buffers: alpha sampled as 1 (OpenGL ES 3.2 ...)".
+- **Xwayland, `xwayland-0004`** (`dd538515...`): rootless depth-24 windows get an opaque region of their
+  size; Present flips their clients' `BGRA_8888` buffers again (0003's refusal gone). Window buffers stay
+  `RGBX_8888` (the same cost, opaque even without the region), so a program drawing with the X server
+  still costs one copy, as before.
+- **Live test on the Ace 5** (phone mode, bind mounts, a Lomiri restart): a client buffer with alpha 0.2,
+  of the window's size (1264x2652), presented 60 times: **60 flips** (0003's `check_flip` refused them), pure colours
+  in the maintainer's screenshots, flipped and copied; the DRI3 probe unchanged; no GPU fault.
+- **What a game gains:** an opaque X11 game whose swapchain is the window's size goes from two GPU
+  copies per frame to none, so X11 now costs what Wayland costs after A (no copy). A buffer of another
+  size is still copied twice (Present has to copy it).
+- **In image `bada4daa...`**, installed on the Ace 5 the same day (boot clean).
+- **Not yet:** windowed mode, and a real game: UTDeck's x86-64 `vkcube` on X11 first (the
+  picture, and Present flipping), then Desk Job with the GPU's numbers. Wayland programs that set an
+  opaque region now get the same; which do (Wine's driver, SDL, Mesa) is not checked.
+- **For UTDeck's `graphics-paths.md`:** path #5's "2 GPU copies" becomes none for a swapchain of the
+  window's size; C done in the port (live-tested); B is no longer needed for that case.
 
 ## P8. Pads
 

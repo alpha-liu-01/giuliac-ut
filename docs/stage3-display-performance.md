@@ -2218,7 +2218,8 @@ UTDeck's side.
 
 The maintainer chose proposal 1 with the pitch check. `tools/xwayland/` builds Ubuntu's Xwayland
 (2:23.2.6-1ubuntu0.8, the installed package's own source from Launchpad, Ubuntu's 29 patches applied)
-with two patches of ours (a third came later the same day: opaque depth-24 windows, below),
+with two patches of ours (two more came later the same day: opaque depth-24 windows, and opaque
+windows without copies with a Mir patch, below),
 cross-built for arm64 in Docker like Mir and qtmir. The result goes into the
 overlay at `/usr/bin/Xwayland`, and `build-rootfs.sh` stops if the tarball's Xwayland is not the packaged one
 it was made for (`1fd212e3...`). The overlay's deviceinfo sets `XwaylandShm: false`, so UBports' wrapper no
@@ -2379,6 +2380,88 @@ found `:0`'s socket still there and took `:1`, so a client fixed on `:0` fails u
 This is in Mir 1.8.3's X11 code (`libmir1server`), not in Xwayland: the same would happen with the
 image's Xwayland or the packaged one. A game that crashes at its first window would do the same. Not
 fixed: Mir's sources are in `tools/mir1/` if it is worth a patch.
+
+### Items 19 and 20: opaque windows without copies (2026-12-02, UTDeck's optimization C)
+
+Asked from UTDeck's `docs/ut-deck/graphics-paths.md`, optimization C, after UTDeck checked
+`xwayland-0003` (`stage6-port-items-for-giuliac-ut.md`, P7, "Checked in UTDeck: the opaque fix"). With
+0003 an opaque (depth-24) X11 game is never flipped: Present copies its frame into the window, then
+glamor copies the window into an `RGBX_8888` window buffer, two GPU copies per frame where a flip needs
+none. C: Lomiri draws an opaque window without blending, so the client's own `BGRA_8888` buffer can be
+handed to Lomiri again, whatever its alpha byte holds.
+
+**Read first, in the sources the port builds:**
+- **qtmir needs no change.** It asks Mir's buffer for its format (`miral::GLBuffer::has_alpha_channel()`:
+  alpha only for `mir_pixel_format_abgr_8888` and `argb_8888`) and gives that to Qt as the texture's
+  `hasAlphaChannel()`. Qt's image node blends only a texture with alpha. So a buffer that reports a
+  format without alpha is already drawn without blending.
+- **Mir drops the opaque region.** `WlSurface::set_opaque_region()` is empty ("This isn't essential, but
+  could enable optimizations"). For a hardware buffer, the Android platform makes a new
+  `WaylandTexBuffer` at each commit, with its own `GL_TEXTURE_2D` texture, and reports its format from
+  libhybris' answer: ARGB for `BGRA_8888` and `RGBA_8888`, ARGB too for "external" (any other format).
+- **Xwayland sends an opaque region only in rootful mode**, for its root surface
+  (`xwl_create_root_surface()`), never for rootless windows such as `:0`'s.
+
+**`mir1-0002`** (`tools/mir1/`): the surface keeps its opaque region (pending until commit, as the input
+region). A hardware buffer that one of the region's rectangles covers entirely is wrapped at commit:
+- it reports its format without alpha (`XRGB_8888` or `XBGR_8888`), so qtmir has Qt draw it without
+  blending;
+- its texture samples alpha as 1 (`GL_TEXTURE_SWIZZLE_A` set to `GL_ONE`, OpenGL ES 3.0, once per
+  buffer at its first bind). Without it, the undefined alpha would still be written into Lomiri's
+  framebuffer and would show wherever Lomiri draws the window into a layer of its own or fades it;
+- everything else is the wrapped buffer's (id, size, texture, shader, layout, the bind that sends the
+  frame callbacks, the release).
+
+Mir logs once, at the first such buffer drawn, whether the context could swizzle ("Opaque Wayland
+buffers: alpha sampled as 1 (OpenGL ES 3.2 ...)" on the Ace 5). Shared-memory buffers are not
+wrapped (their formats are exact), nor buffers the region does not cover. The build has the packaged
+library's 481 exported symbols and needed libraries.
+
+**`xwayland-0004`** (`tools/xwayland/`, on top of 0003):
+- each rootless depth-24 window gets an opaque region of its whole size, set just before a buffer is
+  attached (window buffers and Present's flips), and sent again only when the window's size changes;
+- the hybris backend's `check_flip` is gone, so Present flips a depth-24 client buffer again, as it
+  always did depth-32 ones;
+- window buffers of depth-24 windows stay `RGBX_8888`. They cost the same as `BGRA_8888` and stay
+  opaque even with a compositor that ignores the region.
+
+The Xwayland needs the Mir: with the packaged Mir a flipped depth-24 buffer would be blended again.
+Both are in the overlay together.
+
+**What a frame costs now** (a depth-24 window; depth 32 as before):
+
+| How the client draws | With `xwayland-0003` | With `xwayland-0004` and `mir1-0002` |
+| --- | --- | --- |
+| Present, a buffer of the window's size (a GPU game's swapchain) | 2 GPU copies | **none (a flip)** |
+| Present, a buffer of another size | 2 GPU copies | 2 GPU copies (Present has to copy) |
+| Core drawing or `CopyArea` into the window | 1 GPU copy (window to window buffer) | 1 GPU copy, the same |
+
+**Live test** (`opaque-region-test.sh`: the new Mir and Xwayland bind-mounted from a tmpfs over image
+`3f6be1ed...`'s, Lomiri restarted; the maintainer's OK each time). The phone stayed in phone mode
+after Lomiri's restart, so every run is in phone mode, the window full screen at 1264x2652.
+`xwayland-dri3-probe.py --opaque` now also counts Present's CompleteNotify events by mode, presents two
+buffers in turn as a swapchain does, and (after the first run) sizes them to the window:
+
+| Run | What the probe did | Present's report | The maintainer's screenshot |
+| --- | --- | --- | --- |
+| 1 | 600x400 buffers in the 1264x2652 window, presented 30 s | 60 of 60 copied (reported as "skip") | the window black at the points read (the stripes only in its top 600x400) |
+| 2 | buffers of the window's size, presented 30 s | **60 of 60 flipped** | red, green, blue, white exactly (255, 0, 0 and so on) |
+| 3 | the same, `CopyArea` for 15 s, then presented | **30 of 30 flipped** | taken in the copied half: the same exact colours |
+
+The buffers have alpha 0x33. Blended, they would show the wallpaper (the earlier section's "today's
+image" column). No GPU page fault. The DRI3 probe gave the same results as before (4000/4000 both
+ways, the three bad buffers refused). Two things learned on the way:
+- **Xwayland reports a copy as "skip".** After copying it clears the presentation's pixmap and reports
+  it one frame later; Present's core then calls a presentation without a pixmap skipped. Only "flip"
+  is unambiguous.
+- **Lomiri's screenshots are opaque everywhere**, the earlier blended ones included, so a screenshot
+  shows blending (the colours) but not the alpha written into the framebuffer. The swizzle is read from
+  Mir's line.
+
+**Not yet:** windowed mode; a real X11 game (`vkcube` under FEX, then Desk Job) with the GPU's numbers;
+an image. Wayland programs that set an opaque region covering their buffers are now drawn without
+blending too. Which ones do (Wine's driver, SDL, Mesa's Vulkan Wayland code) is not checked; for any
+that do it is right by the protocol (the region promises opaque pixels).
 
 ## Part F: new ideas
 
@@ -2766,7 +2849,20 @@ Android build.
   presented; no GPU fault. Found: Lomiri aborts when an X11 client dies at its first window (Mir 1.8.3).
 - 2026-12-02: image `3f6be1ed...` (`ubuntu.img`): the `612d5204...` image's contents with Xwayland
   `9c7cc4f5...` (patches 0001 to 0003, root's, mode 755); Mir `5a26e728...` and the deviceinfo's
-  `XwaylandShm: false` unchanged. Not installed yet.
+  `XwaylandShm: false` unchanged. Installed: boot clean (no new kind of error against the previous
+  boot; `console-setup.service` fails as before), the image's Xwayland and Mir on disk, X11 back on
+  `:0`, no GPU fault.
+- 2026-12-02: items 19 and 20, opaque windows without copies (UTDeck's optimization C): `mir1-0002`
+  (a hardware buffer the opaque region covers reports no alpha and samples alpha 1; Mir
+  `c4dff45c...`) and `xwayland-0004` (rootless depth-24 windows marked opaque, their client buffers
+  flipped again; Xwayland `dd538515...`), both in the overlay; qtmir unchanged. Live test in phone mode
+  (bind mounts, a Lomiri restart): a client buffer of the window's size with alpha 0.2 was flipped
+  every frame, copied or flipped in pure colours, the DRI3 probe unchanged, no GPU fault.
+- 2026-12-02: image `bada4daa...` (`ubuntu.img`): the `3f6be1ed...` image's contents with Mir
+  `c4dff45c...` (patches 0001 and 0002, root's, mode 644) and Xwayland `dd538515...` (patches 0001 to
+  0004, root's, mode 755); the deviceinfo's `XwaylandShm: false` unchanged. Installed: boot clean
+  (no new kind of error against the previous boot; `console-setup.service` fails as before), the
+  image's Mir and Xwayland on disk with no bind mount left, X11 on `:0`, no GPU fault.
 
 ## Sources
 

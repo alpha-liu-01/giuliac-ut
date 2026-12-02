@@ -136,9 +136,10 @@ QTMIR_STOCK_SHA=0bca91be435c6fb754ceeea0dfc59f5c12cc1878367261c76c7d803891074516
 got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTMIR" | sha256sum | cut -d' ' -f1)
 [ "$got" = "$QTMIR_STOCK_SHA" ] ||
 	{ echo "the root filesystem's $QTMIR is $got, not the build tools/qtmir's patches were made for" >&2; exit 1; }
-# Mir's server library: the overlay's copy (tools/mir1/build.sh, one patch: no warning logged on
-# every buffer attached to a subsurface, which was one line per frame of every Wine game;
-# docs/stage3-display-performance.md, item 11) replaces the packaged one. It was built from the
+# Mir's server library: the overlay's copy (tools/mir1/build.sh, two patches: no warning logged on
+# every buffer attached to a subsurface, which was one line per frame of every Wine game, and a
+# buffer the surface's opaque region covers drawn without blending, with alpha 1;
+# docs/stage3-display-performance.md, items 11, 19 and 20) replaces the packaged one. It was built from the
 # package's own source (mir1 1.8.3, UBports' packaging at 5e637dbb), so a different package stops
 # the build instead of mixing two Mir builds in Lomiri.
 MIR1=usr/lib/aarch64-linux-gnu/libmir1server.so.53
@@ -146,10 +147,11 @@ MIR1_STOCK_SHA=86fec11056878dfac0e04d69fc0b256d5e5148392cfa82f564fe53b056ffe863
 got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$MIR1" | sha256sum | cut -d' ' -f1)
 [ "$got" = "$MIR1_STOCK_SHA" ] ||
 	{ echo "the root filesystem's $MIR1 is $got, not the build tools/mir1's patch was made for" >&2; exit 1; }
-# Xwayland: the overlay's copy (tools/xwayland/build.sh, three patches: a glamor backend for
+# Xwayland: the overlay's copy (tools/xwayland/build.sh, four patches: a glamor backend for
 # libhybris with DRI3, so X11 programs draw on the GPU and GPU clients' buffers are taken without
-# a copy, and opaque buffers for depth-24 windows; docs/stage3-display-performance.md, items 19
-# and 20) replaces the packaged one. It is
+# a copy, opaque buffers for depth-24 windows, and depth-24 windows marked opaque so Present flips
+# their clients' buffers again, which needs Mir's mir1-0002; docs/stage3-display-performance.md,
+# items 19 and 20) replaces the packaged one. It is
 # used because the overlay's deviceinfo sets XwaylandShm: false (UBports' wrapper adds -shm
 # otherwise). It was built from the package's own source (2:23.2.6-1ubuntu0.8), so a different
 # package stops the build instead of replacing a newer Xwayland with an older one.

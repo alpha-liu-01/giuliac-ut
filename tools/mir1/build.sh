@@ -4,7 +4,9 @@
 # (overlay/system/usr/lib/aarch64-linux-gnu/libmir1server.so.53), replacing the packaged one.
 # tools/build-rootfs.sh stops if the root filesystem's packaged library is not the build these
 # patches were made for. See docs/stage3-display-performance.md, item 11 (Mir's warning on every
-# subsurface frame; UTDeck's port item P12).
+# subsurface frame; UTDeck's port item P12; mir1-0001), and items 19 and 20 (opaque X11 windows
+# drawn without blending, so Xwayland can flip them; UTDeck's graphics paths, optimization C;
+# mir1-0002).
 #
 #   sh tools/mir1/build.sh                          patched, installed into the overlay
 #   OUT=/some/dir sh tools/mir1/build.sh            patched, somewhere else (a live test)
