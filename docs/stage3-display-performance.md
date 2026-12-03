@@ -299,6 +299,7 @@ Live (2026-11-27, `anim-speed2.qml`, the panel at 120 Hz, the patched plugin for
 
 The Qt 6 plugin (`qtubuntu-qt6`) has the same source; which apps use it is checked before it is
 built too.
+(Built 2026-12-03, for Morph: items 19 and 20, "Morph's Qt 6 plugin at the panel's refresh rate".)
 
 Image: `ubuntu.img` `9e240d6c...`, `userdata-ut.img` `d9516f58...` (the patched plugin checked inside
 it, `a4c48278...`). To check after its reboot: apps' animations at their real speed (half what they
@@ -2773,6 +2774,59 @@ ssh tunnel, a long local test page, six touch flings, a Chromium trace; Qt's ren
 - Found: DevTools' `Input.synthesizeScrollGesture` crashed Morph (SIGSEGV); touch events sent through
   `Input.dispatchTouchEvent` did not.
 
+### Items 19 and 20: Morph's Qt 6 plugin at the panel's refresh rate (2026-12-03)
+
+The Qt 6 `ubuntumirclient` plugin (`qtubuntu-qt6`, the platform plugin Qt 6 apps such as Morph load)
+comes from the same source package as the Qt 5 one (`qtubuntu-gles` 0.66, commit `b4f0209`), so it
+had item 3's two bugs: no `refreshRate()` override (Qt's base class answers 60) and change signals
+never sent. Item 3's patch applies to it unchanged; `QPlatformScreen::refreshRate()` is the same in
+Qt 6.
+
+Build: `tools/qtubuntu/build.sh` now builds both plugins from the one patched tree, the Qt 6 one with
+CMake as `debian/rules` does (`-DPLATFORM_API_TOUCH=ON`, Debian's compiler flags for arm64 from
+`dpkg-buildflags`, taken in the source tree so the recorded source paths are `./src/...` as in the
+package). A Qt 6 cross build runs this computer's Qt tools (moc and the others: `QT_HOST_PATH`), so
+`tools/qtubuntu/Dockerfile` also uses UBports' repository for amd64, for the same Qt 6.10.2 build
+(`+dfsg-14`, 2026-06-08) as arm64 and the phone; the Qt 6 content hub library is unpacked without its
+dependencies like the Qt 5 one. Output:
+`overlay/system/usr/lib/aarch64-linux-gnu/qt6/plugins/platforms/libqpa-ubuntumirclient.so`, sha256
+`677ac933...`, the same from two builds in different directories. The Qt 5 plugin from the changed
+image is still `a4c48278...`. Against the packaged Qt 6 plugin (`433aff7e...`): the same 15 libraries,
+the same Qt symbol versions (`Qt_6.10`, `Qt_6_PRIVATE_API`), a byte-identical Qt plugin metadata note,
+and `QPlatformScreen::refreshRate()` no longer imported (the override is used).
+
+Both plugins use Qt's private interfaces, which change with every Qt release, so
+`tools/build-rootfs.sh` now stops if the root filesystem's packaged plugins are not the ones these
+were built beside (Qt 5 `af0545ba...`, Qt 6 `433aff7e...`), as it does for qtmir, Mir and Xwayland.
+
+Live (2026-12-03, the panel at 120 Hz; Morph opened on the scroll test page with Chromium's remote
+debugging through `adb forward`, six touch flings, Qt's render-loop log; the session's environment
+restored and compared after each launch):
+
+- First through `QT_PLUGIN_PATH` pointing to a tmpfs copy, as item 3's test. Morph did not load it:
+  its AppArmor profile (`/etc/apparmor.d/usr.bin.morph-browser`) maps code only from `/usr/lib/**`,
+  `/lib/**` and the Android library paths ("apparmor="DENIED" operation="file_mmap"
+  profile="morph-browser" name="/tmp/.../libqpa-ubuntumirclient.so""). Qt then fell back to `xcb` on
+  `:0`, where Chromium's EGL does not start ("ANGLE Display::initialize error 12289: Invalid visual ID
+  requested"). Item 3's test app was not confined, so it never met this.
+- Then the tmpfs copy bind-mounted over the installed plugin for one launch (Morph mapped the tmpfs
+  file: device `00:20`, not the root's `07:00`). A plain `umount` refused while Morph had the file
+  mapped ("target is busy"), so it was detached with `umount -l`: the path showed the packaged plugin
+  again at once, Morph kept its copy until it closed.
+
+| Plugin | Qt's animation step | Chromium's BeginFrame interval | Page's `requestAnimationFrame` | Morph's frame gaps in 120 Hz periods (1, 2, 3, 4, 5) |
+| --- | --- | --- | --- | --- |
+| packaged | "using vsync: 16.67 ms" | 16666 us | 60.0 a second (624 intervals, all 16.7 ms) | 87, 246, 38, 5, 2 |
+| patched | "using vsync: **8.33 ms**" | 16666 us | 60.0 a second (623 intervals, all 16.7 ms) | 88, 221, 44, 7, 0 |
+
+So the plugin works in Morph: its Qt side now takes the panel's 120 Hz. With the packaged plugin, Qt
+Quick's own animations in Qt 6 apps (Morph's tab and menu animations, not the page) step 16.67 ms per
+8.33 ms frame, which item 3 measured in Qt 5 as twice the real speed; not measured in Morph. The rate
+does not reach Chromium's frame timer: Qt WebEngine's display frequency does not set it here, and
+Chromium stays on its free-running 60 Hz timer. Scrolling is unchanged, the same judder from the two
+clocks. Fixing that is still the Qt WebEngine change of the section above (Chromium's frames started
+by Qt Quick's frame loop).
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -3231,6 +3285,27 @@ Android build.
   `console-setup.service` fails as before), the session's `QTWEBENGINE_CHROMIUM_FLAGS` ending in
   `--display=none` with `DISPLAY=:0`, Lomiri on the image's Mir and qtmir with no bind mount, X11 on
   `:0`, no GPU fault. Morph works (the maintainer); its start this boot without an abort.
+- 2026-12-03: items 19 and 20, the Qt 6 `ubuntumirclient` plugin with item 3's patch
+  (`tools/qtubuntu/build.sh` builds both plugins; Qt 6 `677ac933...`, Qt 5 unchanged `a4c48278...`), and
+  `tools/build-rootfs.sh` stopping on a different packaged plugin. Live (a tmpfs bind mount, detached
+  after Morph's start; Morph's AppArmor profile refuses code from `/tmp`): Morph's Qt step 8.33 ms
+  instead of 16.67; Chromium's timer stays at 60 Hz, scrolling unchanged.
+- 2026-12-03: image `54951bbe...` (`ubuntu.img`; `userdata-ut.img` `c3a22399...`): the `cddddcbf...`
+  image's contents with the Qt 6 `ubuntumirclient` plugin `677ac933...` (root's, mode 644); the Qt 5
+  plugin `a4c48278...`, `qtwebengine-gpu.sh` `493c2931...`, Mir `7768ed43...`, qtmir's server library
+  `735ab781...`, the QML plugin `2ac27622...`, `Shell.qml` `5fe42c34...` and Xwayland `dd538515...`
+  unchanged. To check after its reboot: Morph's log "Animation Driver: using vsync: 8.33 ms" with no
+  overrides, Morph and the other Qt 6 apps starting on `ubuntumirclient`. Sent over ssh on the USB
+  network, which was at `10.42.0.1`, port 22 this time (the phone's host key checked against the
+  saved one with `HostKeyAlias`). Installed (2026-12-03): the image's files in place, no bind mount,
+  Lomiri on the image's Mir and qtmir, X11 on `:0`, no GPU fault; no new kind of error against the
+  previous boot except ofono's "enum_devices_reply: no battery detected", a start-up race with UPower
+  seen in earlier boots too (UPower shows the battery). Failed units: `console-setup.service` as
+  before, and `usb-moded-tethering.service`: USB tethering, switched on during the previous boot (the
+  USB network's `10.42.0.1`), was started again by usb-moded and stopped while starting when the
+  development mode (`giuliac-usb-dev`) took over; the USB network is back at `10.15.19.82`. Morph,
+  launched once with only the scene-graph log on: "Animation Driver: using vsync: 8.33 ms", no
+  plugin fallback, no abort.
 
 ## Sources
 

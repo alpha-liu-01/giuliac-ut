@@ -190,6 +190,19 @@ XWAYLAND_STOCK_SHA=1fd212e3350847b6672ecf12da035df434566a78c4b50096fb233b1932415
 got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$XWAYLAND" | sha256sum | cut -d' ' -f1)
 [ "$got" = "$XWAYLAND_STOCK_SHA" ] ||
 	{ echo "the root filesystem's $XWAYLAND is $got, not the build tools/xwayland's patches were made for" >&2; exit 1; }
+# The apps' Qt platform plugins, Qt 5 and Qt 6: the overlay's copies (tools/qtubuntu/build.sh, the
+# screen's refresh rate reaches Qt; docs/stage3-display-performance.md, item 3, and items 19 and 20)
+# replace the packaged ones. Both use Qt's private interfaces, which change with every Qt release,
+# and were built from the packages' own qtubuntu commit (b4f0209) against their Qt (5.15.13 and
+# 6.10.2), so a different package stops the build instead of an app loading a plugin built for
+# another Qt.
+for q in "qt5 af0545bad0f3b815f0ce4a419f8e06ea8799a0f910d588b8a8962ca7ac12a372" \
+	"qt6 433aff7edaffb80fba89bd67e9c0362d39c765a0c8cea3337b349e79423d17cf"; do
+	QPA=usr/lib/aarch64-linux-gnu/${q% *}/plugins/platforms/libqpa-ubuntumirclient.so
+	got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QPA" | sha256sum | cut -d' ' -f1)
+	[ "$got" = "${q#* }" ] ||
+		{ echo "the root filesystem's $QPA is $got, not the build tools/qtubuntu's patch was made for" >&2; exit 1; }
+done
 # hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
 # built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
 # symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock
