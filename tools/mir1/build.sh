@@ -6,7 +6,8 @@
 # patches were made for. See docs/stage3-display-performance.md, item 11 (Mir's warning on every
 # subsurface frame; UTDeck's port item P12; mir1-0001), and items 19 and 20 (opaque X11 windows
 # drawn without blending, so Xwayland can flip them; UTDeck's graphics paths, optimization C;
-# mir1-0002).
+# mir1-0002; and a landscape X screen while Lomiri shows landscape, with screen-sized X11 windows
+# made fullscreen; UTDeck's P7 follow-up; mir1-0003).
 #
 #   sh tools/mir1/build.sh                          patched, installed into the overlay
 #   OUT=/some/dir sh tools/mir1/build.sh            patched, somewhere else (a live test)
@@ -14,7 +15,9 @@
 #   REF=/path/libmir1server.so.53 sh tools/mir1/build.sh
 #                                                   also compares the build's exported symbols,
 #                                                   needed libraries and soname with REF (the
-#                                                   packaged library); stops on a difference
+#                                                   packaged library); stops on a difference other
+#                                                   than the symbols the patches add on purpose
+#                                                   (ADDED below; none for NOPATCH=1)
 #
 # The source is what the installed package (1.8.3-0ubports1+0~20260922183534.3+ubports24.04.2~1
 # .gbp5e637d) was built from: upstream's v1.8.3 tarball (UBports' +dfsg repack only drops CI and
@@ -87,11 +90,19 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$WORK:/w" "$IMAGE" sh -c '
 LIB="$WORK/libmir1server.so.53"
 sha256sum "$LIB"
 
+# Exported on purpose by mir1-0003 (qtmir's qtmir-0004 calls it).
+ADDED="MIR_SERVER_GIULIAC_1 mir_xwayland_set_shell_orientation@@MIR_SERVER_GIULIAC_1"
+
 if [ -n "${REF:-}" ]; then
 	syms() { nm -D --defined-only "$1" | awk '{print $NF}' | sort -u; }
 	dyn() { readelf -d "$1" | grep -E 'NEEDED|SONAME' | awk '{print $NF}'; }
 	syms "$REF" >"$WORK/ref.syms"
 	syms "$LIB" >"$WORK/new.syms"
+	if [ -z "${NOPATCH:-}" ]; then
+		{ cat "$WORK/ref.syms"; printf '%s\n' $ADDED; } | sort -u >"$WORK/ref.syms.added"
+		mv "$WORK/ref.syms.added" "$WORK/ref.syms"
+		echo "expecting the reference's symbols plus: $ADDED"
+	fi
 	dyn "$REF" >"$WORK/ref.dyn"
 	dyn "$LIB" >"$WORK/new.dyn"
 	echo "exported symbols: $(wc -l <"$WORK/ref.syms") in the reference, $(wc -l <"$WORK/new.syms") in the build"

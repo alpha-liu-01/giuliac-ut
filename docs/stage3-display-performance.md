@@ -1096,6 +1096,72 @@ in the tarball and the patched ones in `ubuntu.img`. Installed and booted the sa
 
 Next: a game through UTDeck, to see no subsurface warning from the image's library.
 
+### Item 11: P13, Lomiri aborts when a window that minimized itself is activated (2026-12-02)
+
+Asked from UTDeck (`stage6-port-items-for-giuliac-ut.md`, P13). Aperture Desk Job (X11, through the
+port's Xwayland) minimizes its window whenever it loses focus (SDL's "minimize on focus loss"), and
+bringing it back from the app switcher aborted Lomiri, with the whole session:
+
+```
+ASSERT: "extraInfo->previousState != Mir::MinimizedState" in file ./src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp, line 661
+lomiri-full-greeter.service: Main process exited, code=killed, status=6/ABRT
+```
+
+**The cause, read in qtmir** (`src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp`, the
+installed package's commit `418ba723`). qtmir keeps, beside Mir's own state, a window's state and the
+state to restore it to (`ExtraWindowInfo::state` and `previousState`). `activate()` restores a
+minimized window to `previousState` and asserts that it is not "minimized". Two paths write them:
+- `requestState()`, the shell's own changes: it saved the current state as the previous one even when
+  the current state was "minimized". So restoring a minimized window made "minimized" the state to
+  restore to next time.
+- `advise_state_change()`, every change the shell did not ask for (a client minimizing its own window
+  goes there: Mir's X11 window manager turns `WM_CHANGE_STATE` into a minimized window): it updated
+  the state, never the previous one.
+
+So the first return from a self-minimize stored "minimized" as the previous state, the game's next
+self-minimize left both "minimized", and the next return hit the assert: exactly a game that minimizes
+at every visit to the switcher. A window that minimized itself before the shell ever set a state would
+have been restored to "unknown". Upstream qtmir's main branch has the same code.
+
+**The fix: `qtmir-0003`.** Neither path records "minimized", "hidden" or "unknown" as the state to
+restore to; `advise_state_change()` records the state a client's own change leaves; and `activate()`,
+if there is still nothing to restore to, restores the window to the restored state with a warning line
+("no state to restore the minimized window ... to") instead of the assert.
+
+The policy is in qtmir's server library (`libqt5mir1server.so.1`, package `libqt5mir1server1`), not in
+the QML plugin the port already built, so `tools/qtmir/build.sh` now builds both from the same tree and
+ships the library in the overlay; `build-rootfs.sh` checks that the tarball's library is the packaged
+`0091f7de...`. With `REF=` the build compares the library with the packaged one: an unpatched build and
+the patched one both have its 1182 exported symbols, needed libraries and soname. The code section of
+the unpatched build is 2.5 % smaller than the package's (320528 against 328736 bytes) with the same
+options (Valgrind and LTTng found, `WITH_CONTENTHUB`, `Werror`), so most likely another compiler
+release; the QML plugin has come from the same build environment since item 11 began. The plugin
+rebuilt with 0003 is the same file as before (`9f37c44d...`).
+
+**Asserts stay on, as in UBports' package.** UTDeck asked whether to build with `QT_NO_DEBUG`. The
+package is built with dh's default build type (`None`), and qtmir's CMake defines `QT_NO_DEBUG` only
+for RelWithDebInfo, so UBports' own library keeps its asserts (it holds this one's text). The port
+builds the same way and fixes the assumption instead.
+
+**Live test** (`tools/phone-debug/qtmir-minimize-test.sh`: the library bind-mounted from a tmpfs, a
+Lomiri restart; the maintainer's OK). `tools/phone-debug/x11-iconify-test.py` maps a window that
+iconifies itself at every focus loss, as SDL does. The same boot's journal already had the assert and
+the abort at 20:40 (UTDeck's run with the packaged library), which left `:0`'s socket behind, so the
+new Lomiri served X11 on `:1` and the test ran there. The maintainer opened the switcher and brought the
+window back from its card three times:
+
+```
+   2.0 s focus out: iconifying (WM_CHANGE_STATE IconicState)
+   2.2 s WM_STATE Iconic
+   2.8 s focus in
+   2.8 s WM_STATE Normal
+   ... (twice more)
+done: 3 focus losses, 3 iconify requests, 3 returns from Iconic to Normal; window destroyed
+```
+
+Lomiri kept running (the same process, no assert), the window came back each time, and qtmir never
+needed its fallback (every return found a real state to restore to). Not yet: an image, and Desk Job.
+
 ### 12. Device access, memory and per-phone names
 
 Goal: UTDeck's runtime starts here without workarounds.
@@ -2463,6 +2529,108 @@ an image. Wayland programs that set an opaque region covering their buffers are 
 blending too. Which ones do (Wine's driver, SDL, Mesa's Vulkan Wayland code) is not checked; for any
 that do it is right by the protocol (the region promises opaque pixels).
 
+### Items 19 and 20: a landscape X screen (2026-12-02, asked from UTDeck)
+
+Asked from UTDeck (`stage6-port-items-for-giuliac-ut.md`, P7, "Asked from UTDeck: a landscape X
+screen"). Aperture Desk Job, the first real X11 game, ran sideways in a landscape window (2780x1192)
+on a portrait X screen (1264x2780). Its resolution list offered only portrait sizes, its default drew
+2780 rows into 1192-row images (GPU write faults in the game's own context), its window never went
+fullscreen (Lomiri's top bar stayed), and touches past x=1264 were cut off.
+
+**Read first:**
+- **Lomiri turns only inside its own scene.** `OrientedShell.qml` and `Shell.qml` rotate the whole
+  shell in QML, and app windows get landscape sizes. Mir's output stays as the panel is: 1264x2780,
+  and `wl_output`'s transform is always normal (`output_manager.cpp`: "TODO: send correct output
+  transform"). A surface's orientation angle (`MirSurface::setOrientationAngle()`, passed on to Mir)
+  is 0 for every app except those marked `rotatesWindowContents`, so it says nothing either. The
+  shell's angle (`shell.orientationAngle`) is not published outside QML.
+- **Xwayland already follows its outputs.** A changed `wl_output` mode or xdg-output logical size,
+  followed by `wl_output.done`, resizes the X screen and rebuilds RandR's modes. Its emulated modes
+  (the list of smaller sizes) need `wp_viewporter`, which Mir 1.8.3 does not offer, so there is one
+  RandR mode, the output's own (on the image: 1264x2780; UTDeck's 720x480 came from elsewhere).
+- **Mir's X11 window manager** advertises `_NET_WM_STATE_FULLSCREEN`, but Desk Job never asks: it
+  makes a borderless window of the desktop's size, which desktop window managers treat as
+  fullscreen.
+- **A game reads the desktop size before its window exists**, so the screen's shape cannot be judged
+  from the game's window.
+
+The maintainer chose to follow Lomiri's own orientation (over "always landscape" and over a guess
+from the focused window's shape). Three patches, built and checked as before:
+
+- **Lomiri, `patches/lomiri/0002`** (applied by `build-rootfs.sh` to `Shell.qml`, as `0001` to the
+  greeter): a `Binding` writes `shell.orientationAngle` to qtmir's `Mir.shellOrientationAngle`, for
+  the phone's own screen's shell only.
+- **qtmir, `qtmir-0004`** (in `libqt5mir1server.so.1`): the `Mir` object's `shellOrientationAngle`
+  property passes each change to Mir's `mir_xwayland_set_shell_orientation()`, looked up with
+  `dlsym` (with another Mir it changes nothing, with a warning once). The value is kept in the
+  `.cpp`, so the class's layout stays as UBports'. While the angle is 90 or 270, the window policy
+  also turns a portrait area for a fullscreen window, in `place_new_window()` and in
+  `confirm_placement_on_display()`. MirAL places a fullscreen window on its output's area, and
+  Lomiri resizes a window only when the size it wants changes, which it does not for a window that
+  is fullscreen from its start: such a window kept 1264x2780 in a landscape shell. The library has
+  the packaged one's 1184 exported symbols plus the property's two accessors. The QML plugin, built
+  from the same tree, differs from the earlier one only in its build ID (the header's line numbers
+  moved in the debug information it is taken from).
+- **Mir, `mir1-0003`** (in `libmir1server.so.53`):
+  - Mir marks the Wayland client that is Xwayland, where it creates it and before Xwayland binds
+    any output. While Lomiri's angle is 90 or 270, that client alone is told that each portrait
+    output is turned: modes and physical size swapped, transform normal, in `wl_output` and in
+    xdg-output's logical size (Mir's xdg-output objects are now tracked, so they can be updated).
+    On each change both are sent again, `wl_output.done` last. Every other client sees the outputs
+    as before.
+  - `mir_xwayland_set_shell_orientation(int angle)`: a C function under its own version node
+    (`MIR_SERVER_GIULIAC_1`), logged once per change ("Xwayland's outputs: turned to landscape
+    (Lomiri's angle 270)").
+  - A managed X11 window covering the whole X screen (at its top left, at least its size) when it
+    maps, or asking for that later, is made fullscreen; one made fullscreen this way that later asks
+    for less is restored. The state is requested right after the window's surface is created, as a
+    client's `_NET_WM_STATE` request is, not given at creation (see the faults below).
+  - The library has the packaged one's 481 exported symbols plus the function and its version node
+    (`build.sh` now expects exactly those additions); the compiler warnings stayed at 74.
+- **Xwayland:** unchanged.
+
+**Live test** (`tools/phone-debug/landscape-screen-test.sh`: the three files bind-mounted from a
+tmpfs over image `67923212...`'s, Lomiri restarted; the maintainer's OK each time).
+`tools/phone-debug/x11-screen-probe.py` reads the X screen and RandR, watches the screen's size,
+and maps a borderless screen-sized window (or, with `netwm`, a 1280x720 window that asks for
+fullscreen after mapping, as SDL does; with `prestate`, one that says fullscreen before mapping):
+
+| | Before (the image) | With the patches |
+| --- | --- | --- |
+| The X screen, phone sideways | 1264x2780, one RandR mode 1264x2780 | 2780x1264, one mode 2780x1264 |
+| Turning the phone, 30 s | | follows each turn (six in 19 s), with Mir's line each time |
+| Borderless screen-sized window, sideways | not fullscreen (UTDeck: 2780x1192 under the bar) | fullscreen at 2780x1264, no bar; taps on every edge and corner arrive, out to x=2749 and y=1227 |
+| 1280x720 window asking for fullscreen (`netwm`) | 2780x1264 fullscreen | 2780x1264 fullscreen |
+
+**Found on the way, 1: GPU read faults in Lomiri when the first X11 window is fullscreen at
+creation.** With Mir's rule giving the state at creation, the first window of a new Xwayland made
+Lomiri's GPU read a client buffer it had already freed: 10 read faults each time ("premature free",
+an `egl_image` of the window's buffer size, freed by Lomiri), at the window's first frame, no crash.
+The runs:
+
+| Run | The first X11 window becomes fullscreen | Files | GPU faults |
+| --- | --- | --- | --- |
+| 22:04, 22:09 | at creation (Mir's first rule) | test | 10 each |
+| A | after mapping, asking with `_NET_WM_STATE` | the image's | 0 |
+| B | after mapping, asking with `_NET_WM_STATE` | test | 0 |
+| D | Mir's rule, requested right after creation | test (final) | 0 |
+| E | `_NET_WM_STATE` set before mapping (see 2) | test (final) | 0 |
+
+Windows made fullscreen while Xwayland was already running never faulted (three runs). So the rule
+now requests fullscreen right after creation, the path that never faulted. The cause, most likely a
+client buffer released while Lomiri's frame still samples it, is not found; it lies in Lomiri's or
+Mir's handling of a window that is fullscreen from its start.
+
+**Found on the way, 2: Mir 1.8.3 drops a fullscreen state set before mapping.** A window whose
+`_NET_WM_STATE` says FULLSCREEN when it maps (as SDL2 creates a window that starts fullscreen) came
+up restored at 2780x1192 under the bar, and Mir cleared its `_NET_WM_STATE`. A game's fullscreen
+window is normally the screen's size, which Mir's rule now covers; a smaller one stays windowed. Not
+changed.
+
+The phone kept the test files bind-mounted after the test (until the next boot). In image
+`d06696b4...` the same day. **Not yet:** Desk Job itself (its resolution list, its default,
+fullscreen, touch).
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -2863,6 +3031,33 @@ Android build.
   0004, root's, mode 755); the deviceinfo's `XwaylandShm: false` unchanged. Installed: boot clean
   (no new kind of error against the previous boot; `console-setup.service` fails as before), the
   image's Mir and Xwayland on disk with no bind mount left, X11 on `:0`, no GPU fault.
+- 2026-12-02: item 11, P13 (asked from UTDeck): Lomiri aborted when an X11 window that minimized
+  itself was brought back (qtmir's assert in `activate()`): qtmir recorded "minimized" as the state to
+  restore to. `qtmir-0003` in qtmir's server library (`46b1afe7...`, now built and shipped by
+  `tools/qtmir/`; the packaged library's exported symbols), asserts kept as in UBports' package. Live
+  test (bind mount, a Lomiri restart, on `:1` after UTDeck's abort at 20:40): a window minimizing itself
+  at every focus loss came back three times from the switcher, Lomiri kept running.
+- 2026-12-02: image `67923212...` (`ubuntu.img`): the `bada4daa...` image's contents with qtmir's server
+  library `46b1afe7...` (`qtmir-0003`, root's, mode 644); the QML plugin `9f37c44d...`, Mir
+  `c4dff45c...` and Xwayland `dd538515...` unchanged. Installed: boot clean (no new kind of error
+  against the previous boot; `console-setup.service` fails as before), the image's library on disk
+  with no bind mount left and mapped by Lomiri, X11 back on `:0`, no GPU fault.
+- 2026-12-02: items 19 and 20, a landscape X screen (asked from UTDeck): Lomiri's `Shell.qml` hands its
+  orientation to qtmir (`patches/lomiri/0002`), qtmir passes it on to Mir and places fullscreen
+  windows by it (`qtmir-0004`, `519190c4...`), and Mir tells Xwayland its outputs are turned while
+  Lomiri is landscape and makes screen-sized X11 windows fullscreen (`mir1-0003`, `6995bb94...`);
+  Xwayland unchanged. Live test (bind mounts, Lomiri restarts): the X screen 2780x1264 sideways,
+  following each turn; a borderless screen-sized window fullscreen at 2780x1264 with taps reaching
+  every edge. Found: GPU read faults in Lomiri when the first X11 window is fullscreen at creation
+  (avoided: Mir requests the state after creation); Mir 1.8.3 drops a fullscreen state set before
+  mapping.
+- 2026-12-02: image `d06696b4...` (`ubuntu.img`): the `67923212...` image's contents with Mir
+  `6995bb94...` (`mir1-0001` to `0003`), qtmir's server library `519190c4...` (`qtmir-0001` to
+  `0004`) and QML plugin `2ac27622...` (the same code as before, a new build ID), all root's, mode
+  644, and the patched `Shell.qml` (`5fe42c34...`); Xwayland `dd538515...` unchanged. Installed:
+  boot clean (no new kind of error against the previous boot; `console-setup.service` fails as
+  before), Lomiri on the image's Mir and qtmir with no bind mount left, no new QML warning (the
+  `PanelState` and `OrientedShell.qml:310` lines are the image's own), X11 on `:0`, no GPU fault.
 
 ## Sources
 

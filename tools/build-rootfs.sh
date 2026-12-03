@@ -102,6 +102,14 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$GREETER" >"$OUT/Greeter.qml"
 patch --fuzz=0 -s -o "$GEN/$GREETER" "$OUT/Greeter.qml" "$ROOT"/patches/lomiri/0001-*.patch
 chmod 644 "$GEN/$GREETER"
 rm -f "$OUT/Greeter.qml"
+# Lomiri's shell: its orientation handed to Mir through qtmir, so X11 programs get a landscape
+# screen while Lomiri shows landscape (docs/stage3-display-performance.md, items 19 and 20; with
+# tools/qtmir's qtmir-0004 and tools/mir1's mir1-0003); no fuzz, as above
+SHELLQML=usr/share/lomiri/Shell.qml
+tar -xzf "$ROOTFS_TAR" -O --wildcards "*$SHELLQML" >"$OUT/Shell.qml"
+patch --fuzz=0 -s -o "$GEN/$SHELLQML" "$OUT/Shell.qml" "$ROOT"/patches/lomiri/0002-*.patch
+chmod 644 "$GEN/$SHELLQML"
+rm -f "$OUT/Shell.qml"
 # The camera app: a 30/60 fps video setting (docs/stage4-hardware.md, item 7; the camera plugin
 # from tools/qtubuntu-camera offers 60), the same way
 CAMVF=usr/share/click/preinstalled/camera.ubports/4.2.1/qml/Viewfinder/ViewFinderOverlay.qml
@@ -136,9 +144,20 @@ QTMIR_STOCK_SHA=0bca91be435c6fb754ceeea0dfc59f5c12cc1878367261c76c7d803891074516
 got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTMIR" | sha256sum | cut -d' ' -f1)
 [ "$got" = "$QTMIR_STOCK_SHA" ] ||
 	{ echo "the root filesystem's $QTMIR is $got, not the build tools/qtmir's patches were made for" >&2; exit 1; }
-# Mir's server library: the overlay's copy (tools/mir1/build.sh, two patches: no warning logged on
-# every buffer attached to a subsurface, which was one line per frame of every Wine game, and a
-# buffer the surface's opaque region covers drawn without blending, with alpha 1;
+# qtmir's server library: the overlay's copy (tools/qtmir/build.sh, the same build, patch 0003: Lomiri
+# no longer aborts when a window that minimized itself is activated, UTDeck's port item P13; patch
+# 0004: Lomiri's orientation passed on to Mir, and fullscreen windows placed by it;
+# docs/stage3-display-performance.md, items 11, 19 and 20) replaces the packaged one, from the same
+# qtmir commit as the plugin above.
+QTMIRSERVER=usr/lib/aarch64-linux-gnu/libqt5mir1server.so.1
+QTMIRSERVER_STOCK_SHA=0091f7ded4e3b8035bed7a3588cb54b0a1197d681ab6d59b69af3ec4aa041f46
+got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTMIRSERVER" | sha256sum | cut -d' ' -f1)
+[ "$got" = "$QTMIRSERVER_STOCK_SHA" ] ||
+	{ echo "the root filesystem's $QTMIRSERVER is $got, not the build tools/qtmir's patch 0003 was made for" >&2; exit 1; }
+# Mir's server library: the overlay's copy (tools/mir1/build.sh, three patches: no warning logged
+# on every buffer attached to a subsurface, which was one line per frame of every Wine game; a
+# buffer the surface's opaque region covers drawn without blending, with alpha 1; and Xwayland's
+# outputs turned while Lomiri shows landscape, with screen-sized X11 windows made fullscreen;
 # docs/stage3-display-performance.md, items 11, 19 and 20) replaces the packaged one. It was built from the
 # package's own source (mir1 1.8.3, UBports' packaging at 5e637dbb), so a different package stops
 # the build instead of mixing two Mir builds in Lomiri.

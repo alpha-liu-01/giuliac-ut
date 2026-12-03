@@ -1,0 +1,40 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:00:00 -0500
+Subject: [PATCH] Shell: hand the shell's orientation to Mir, for X11 programs
+
+Lomiri turns its shell inside its own scene and leaves Mir's outputs as
+the panel is, portrait on a phone, while app windows get landscape sizes.
+X11 programs take their screen from Xwayland's outputs, so a game held
+sideways met a portrait X screen in a landscape window: a portrait
+resolution list, a picture drawn for the wrong size, touches cut off past
+the screen's width (giuliac-ut; Aperture Desk Job).
+
+Bind the shell's orientationAngle to qtmir's Mir.shellOrientationAngle
+(giuliac-ut's qtmir-0004), which passes it on to Mir; while it is 90 or
+270, Mir tells Xwayland, and only Xwayland, that its outputs are turned
+(giuliac-ut's mir1-0003). Only the shell of the phone's own screen. The
+three patches ship together, so the binding does not check for the
+property (a check reads it, and Qt then warns that it has no NOTIFY).
+---
+diff --git a/usr/share/lomiri/Shell.qml b/usr/share/lomiri/Shell.qml
+index 1ef7fdc..9d04b1d 100644
+--- a/usr/share/lomiri/Shell.qml
++++ b/usr/share/lomiri/Shell.qml
+@@ -68,6 +68,17 @@ StyledItem {
+     property string usageScenario: "phone" // supported values: "phone", "tablet" or "desktop"
+     property string mode: "full-greeter"
+     property int screenIndex: -1
++
++    // Lomiri's orientation for X11 programs (giuliac-ut): Lomiri turns only inside its own scene, so
++    // Mir's outputs stay portrait and an X11 game held sideways met a portrait screen. While this is 90
++    // or 270, Mir tells Xwayland its outputs are turned (qtmir's Mir.shellOrientationAngle, Mir's
++    // mir_xwayland_set_shell_orientation). Only the phone's own screen's shell.
++    Binding {
++        target: Mir
++        property: "shellOrientationAngle"
++        value: shell.orientationAngle
++        when: shell.screenIndex <= 0
++    }
+     property alias oskEnabled: inputMethod.enabled
+     function updateFocusedAppOrientation() {
+         stage.updateFocusedAppOrientation();

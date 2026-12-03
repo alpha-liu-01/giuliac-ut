@@ -1,0 +1,600 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026
+Subject: [PATCH] frontend: turn Xwayland's outputs with Lomiri, and make screen-sized X11 windows fullscreen
+
+Lomiri turns its shell inside its own scene and leaves Mir's outputs as the panel is, portrait on a
+phone, while app windows get landscape sizes. X11 programs take their screen from Xwayland, and
+Xwayland from wl_output and xdg_output, so a game held sideways met a portrait X screen (1264x2780
+on the OnePlus Ace 5) in a landscape window: its resolution list offered only portrait sizes, its
+default drew 2780 rows into 1192-row images, and touches past the screen's width were cut off.
+
+- xwayland_output (output_manager.h): Mir knows the Xwayland client (set where XWaylandServer
+  creates it, before Xwayland binds any output). While Lomiri reports a landscape angle through
+  mir_xwayland_set_shell_orientation(), that client alone is told that each portrait output is
+  turned: its modes and physical size swapped, transform still normal, in wl_output and in
+  xdg_output's logical size. When the angle changes, both are sent again to Xwayland, with
+  wl_output.done last, and Xwayland resizes its screen and rebuilds its RandR modes by itself.
+  Every other client sees the outputs as before.
+- mir_xwayland_set_shell_orientation(int angle): a C function, exported under its own version
+  node (MIR_SERVER_GIULIAC_1). qtmir (giuliac-ut's qtmir-0004) looks it up at run time and calls
+  it with Lomiri's shell angle, which Lomiri hands to qtmir's Mir object (giuliac-ut's Lomiri
+  patch). Any thread; the outputs are sent again on the Wayland thread. Logged once per change.
+- XWaylandSurface: a managed X11 window that covers the whole X screen (at its top left, at least
+  its size) when it is mapped, or asks for that later, is made fullscreen. Games make such a
+  borderless window for "fullscreen" without asking for it (_NET_WM_STATE stays empty), and Lomiri
+  kept its top bar above them. Desktop window managers do the same. A window made fullscreen this
+  way that later asks for less is restored. The state is requested right after the surface is
+  created, as for a client's _NET_WM_STATE request, not given at creation: a window created
+  fullscreen and drawn as the first window of a new Xwayland made Lomiri's GPU read a client buffer
+  it had already freed (twice on the Ace 5), while windows made fullscreen afterwards never did.
+---
+diff --git a/src/server/frontend_wayland/output_manager.cpp b/src/server/frontend_wayland/output_manager.cpp
+index 2baf3b9..d16ff92 100644
+--- a/src/server/frontend_wayland/output_manager.cpp
++++ b/src/server/frontend_wayland/output_manager.cpp
+@@ -17,12 +17,148 @@
+  */
+ 
+ #include "output_manager.h"
++#include "xdg_output_v1.h"
++#include "mir/executor.h"
++#include "mir/log.h"
+ #include "wayland_executor.h"
+ 
++#include "mir/geometry/rectangles.h"
++
+ #include <algorithm>
++#include <map>
++#include <mutex>
+ 
+ namespace mf = mir::frontend;
+ namespace mg = mir::graphics;
++namespace geom = mir::geometry;
++
++namespace
++{
++// What Xwayland is told about the outputs (see xwayland_output in output_manager.h). The client and
++// what it was told are used on the Wayland thread; Lomiri's orientation is set from its own thread.
++struct XWaylandOutputState
++{
++    std::mutex mutex;
++    wl_client* client{nullptr};
++    bool landscape{false};
++    std::vector<std::pair<mf::OutputManager*, std::shared_ptr<mir::Executor>>> managers;
++    std::map<mg::DisplayConfigurationOutputId, geom::Rectangle> told;
++    wl_listener client_destroyed{};
++};
++
++auto xwayland_state() -> XWaylandOutputState&
++{
++    static XWaylandOutputState state;
++    return state;
++}
++
++void xwayland_client_destroyed(wl_listener* listener, void*)
++{
++    auto& state = xwayland_state();
++    std::lock_guard<std::mutex> lock{state.mutex};
++    wl_list_remove(&listener->link);
++    wl_list_init(&listener->link);
++    state.client = nullptr;
++    state.told.clear();
++}
++
++// A portrait output shown as Lomiri shows it while landscape: its sizes swapped.
++auto turned(mg::DisplayConfigurationOutput config) -> mg::DisplayConfigurationOutput
++{
++    for (auto& mode : config.modes)
++        mode.size = geom::Size{mode.size.height.as_int(), mode.size.width.as_int()};
++    config.physical_size_mm =
++        geom::Size{config.physical_size_mm.height.as_int(), config.physical_size_mm.width.as_int()};
++    return config;
++}
++
++auto is_portrait(mg::DisplayConfigurationOutput const& config) -> bool
++{
++    if (config.current_mode_index >= config.modes.size())
++        return false;
++    auto const size = config.modes[config.current_mode_index].size;
++    return size.height.as_int() > size.width.as_int();
++}
++}
++
++void mf::xwayland_output::set_client(wl_client* client)
++{
++    auto& state = xwayland_state();
++    std::lock_guard<std::mutex> lock{state.mutex};
++    if (state.client)
++    {
++        wl_list_remove(&state.client_destroyed.link);
++        wl_list_init(&state.client_destroyed.link);
++    }
++    state.client = client;
++    state.told.clear();
++    if (client)
++    {
++        state.client_destroyed.notify = &xwayland_client_destroyed;
++        wl_client_add_destroy_listener(client, &state.client_destroyed);
++    }
++}
++
++auto mf::xwayland_output::as_told_to(wl_client* client, mg::DisplayConfigurationOutput const& config)
++    -> mg::DisplayConfigurationOutput
++{
++    auto& state = xwayland_state();
++    std::lock_guard<std::mutex> lock{state.mutex};
++    if (!client || client != state.client)
++        return config;
++
++    auto told = state.landscape && is_portrait(config) ? turned(config) : config;
++    if (told.used && told.current_mode_index < told.modes.size())
++        state.told[told.id] = geom::Rectangle{told.top_left, told.modes[told.current_mode_index].size};
++    else
++        state.told.erase(told.id);
++    return told;
++}
++
++auto mf::xwayland_output::screen() -> std::experimental::optional<geom::Rectangle>
++{
++    auto& state = xwayland_state();
++    std::lock_guard<std::mutex> lock{state.mutex};
++    if (!state.client || state.told.empty())
++        return std::experimental::nullopt;
++    geom::Rectangles box;
++    for (auto const& output : state.told)
++        box.add(output.second);
++    return box.bounding_rectangle();
++}
++
++/// Lomiri's shell orientation (0, 90, 180 or 270 degrees from the panel's own), from qtmir's Mir object
++/// (giuliac-ut's qtmir-0004, which looks this up at run time). Any thread.
++extern "C" __attribute__((visibility("default"))) void mir_xwayland_set_shell_orientation(int angle)
++{
++    auto const landscape = angle == 90 || angle == 270;
++    decltype(XWaylandOutputState::managers) managers;
++    {
++        auto& state = xwayland_state();
++        std::lock_guard<std::mutex> lock{state.mutex};
++        if (state.landscape == landscape)
++            return;
++        state.landscape = landscape;
++        managers = state.managers;
++    }
++    mir::log_info("Xwayland's outputs: %s (Lomiri's angle %d)",
++                  landscape ? "turned to landscape" : "as the panel is", angle);
++    for (auto const& manager : managers)
++    {
++        manager.second->spawn([manager = manager.first]
++            {
++                // The manager may have gone meanwhile (the server stopping).
++                {
++                    auto& state = xwayland_state();
++                    std::lock_guard<std::mutex> lock{state.mutex};
++                    if (std::none_of(state.managers.begin(), state.managers.end(),
++                                     [manager](auto const& m) { return m.first == manager; }))
++                        return;
++                }
++                manager->resend_to_xwayland();
++            });
++    }
++}
+ 
+ mf::Output::Output(wl_display* display, mg::DisplayConfigurationOutput const& initial_configuration) :
+     output{make_output(display)},
+@@ -106,8 +242,23 @@ auto as_subpixel_arrangement(MirSubpixelArrangement arrangement) -> wl_output_su
+ }
+ }
+ 
+-void mf::Output::send_initial_config(wl_resource* client_resource, mg::DisplayConfigurationOutput const& config)
++void mf::Output::resend_to(wl_client* client)
+ {
++    auto const resources = resource_map.find(client);
++    if (resources == resource_map.end())
++        return;
++    for (auto const resource : resources->second)
++    {
++        // xdg_output's logical size first: the wl_output.done below completes both.
++        resend_xdg_outputs_for(resource, xwayland_output::as_told_to(client, current_config));
++        send_initial_config(resource, current_config);
++    }
++}
++
++void mf::Output::send_initial_config(wl_resource* client_resource, mg::DisplayConfigurationOutput const& given)
++{
++    auto const config = xwayland_output::as_told_to(wl_resource_get_client(client_resource), given);
++
+     // TODO: send correct output transform
+     //       this will cause some clients to send transformed buffers, which we must be able to deal with
+     wl_output_send_geometry(
+@@ -200,13 +351,39 @@ mf::OutputManager::OutputManager(wl_display* display, std::shared_ptr<MirDisplay
+ {
+     display_config->register_interest(this);
+     display_config->for_each_output(std::bind(&OutputManager::create_output, this, std::placeholders::_1));
++
++    auto& state = xwayland_state();
++    std::lock_guard<std::mutex> lock{state.mutex};
++    state.managers.emplace_back(this, executor);
+ }
+ 
+ mf::OutputManager::~OutputManager()
+ {
++    {
++        auto& state = xwayland_state();
++        std::lock_guard<std::mutex> lock{state.mutex};
++        state.managers.erase(
++            std::remove_if(state.managers.begin(), state.managers.end(),
++                           [this](auto const& m) { return m.first == this; }),
++            state.managers.end());
++    }
+     display_config_->unregister_interest(this);
+ }
+ 
++void mf::OutputManager::resend_to_xwayland()
++{
++    wl_client* client;
++    {
++        auto& state = xwayland_state();
++        std::lock_guard<std::mutex> lock{state.mutex};
++        client = state.client;
++    }
++    if (!client)
++        return;
++    for (auto const& output : outputs)
++        output.second->resend_to(client);
++}
++
+ auto mf::OutputManager::output_id_for(wl_client* client, wl_resource* output) const
+     -> std::experimental::optional<graphics::DisplayConfigurationOutputId>
+ {
+diff --git a/src/server/frontend_wayland/output_manager.h b/src/server/frontend_wayland/output_manager.h
+index 8ada243..048141e 100644
+--- a/src/server/frontend_wayland/output_manager.h
++++ b/src/server/frontend_wayland/output_manager.h
+@@ -38,6 +38,26 @@ namespace frontend
+ {
+ class MirDisplay;
+ 
++/// Lomiri turns its shell inside its own scene and leaves Mir's outputs as the panel is (portrait on a
++/// phone), so X11 programs, which take their screen from Xwayland's wl_output, got a portrait screen
++/// while Lomiri showed landscape (giuliac-ut). While Lomiri reports a landscape angle
++/// (mir_xwayland_set_shell_orientation(), from qtmir), the Xwayland client alone is told that each
++/// portrait output is turned: its modes and physical size swapped, through wl_output and xdg_output.
++/// Every other client sees the outputs as before.
++namespace xwayland_output
++{
++/// The Wayland client that is Xwayland (nullptr: none). Called on the Wayland thread.
++void set_client(wl_client* client);
++
++/// The output as \p client is told about it: turned for Xwayland while Lomiri is landscape.
++auto as_told_to(wl_client* client, graphics::DisplayConfigurationOutput const& config)
++    -> graphics::DisplayConfigurationOutput;
++
++/// The X screen as Xwayland was last told about it: the outputs' bounding box (none before Xwayland
++/// binds an output).
++auto screen() -> std::experimental::optional<geometry::Rectangle>;
++}
++
+ class Output
+ {
+ public:
+@@ -49,6 +69,9 @@ public:
+ 
+     void for_each_output_resource_bound_by(wl_client* client, std::function<void(wl_resource*)> const& functor);
+ 
++    /// Sends this output's configuration again to \p client's wl_output (and xdg_output) objects.
++    void resend_to(wl_client* client);
++
+ private:
+     static void send_initial_config(wl_resource* client_resource, graphics::DisplayConfigurationOutput const& config);
+ 
+@@ -77,6 +100,10 @@ public:
+ 
+     auto display_config() const -> std::shared_ptr<MirDisplay> {return display_config_;}
+ 
++    /// Sends every output's configuration again to Xwayland, after Lomiri's orientation changed.
++    /// Called on the Wayland thread.
++    void resend_to_xwayland();
++
+ private:
+     void create_output(graphics::DisplayConfigurationOutput const& initial_config);
+ 
+diff --git a/src/server/frontend_wayland/xdg_output_v1.cpp b/src/server/frontend_wayland/xdg_output_v1.cpp
+index 7c42dcb..d18160d 100644
+--- a/src/server/frontend_wayland/xdg_output_v1.cpp
++++ b/src/server/frontend_wayland/xdg_output_v1.cpp
+@@ -24,6 +24,8 @@
+ #include "output_manager.h"
+ #include <boost/throw_exception.hpp>
+ 
++#include <map>
++
+ namespace mf = mir::frontend;
+ namespace mg = mir::graphics;
+ namespace geom = mir::geometry;
+@@ -65,14 +67,36 @@ public:
+         wl_resource* new_resource,
+         graphics::DisplayConfigurationOutput const& config,
+         wl_resource* wl_output_resource);
++    ~XdgOutputV1();
++
++    void send_logical_geometry(graphics::DisplayConfigurationOutput const& config);
+ 
+ private:
+     void destroy();
++
++    wl_resource* const wl_output_resource;
+ };
+ 
+ }
+ }
+ 
++namespace
++{
++// Every xdg_output by the wl_output it was made from, for resend_xdg_outputs_for(). Wayland thread only.
++auto xdg_outputs() -> std::multimap<wl_resource*, mf::XdgOutputV1*>&
++{
++    static std::multimap<wl_resource*, mf::XdgOutputV1*> outputs;
++    return outputs;
++}
++}
++
++void mf::resend_xdg_outputs_for(wl_resource* wl_output, mg::DisplayConfigurationOutput const& config)
++{
++    auto const range = xdg_outputs().equal_range(wl_output);
++    for (auto it = range.first; it != range.second; ++it)
++        it->second->send_logical_geometry(config);
++}
++
+ auto mf::create_xdg_output_manager_v1(struct wl_display* display, OutputManager* const output_manager)
+     -> std::shared_ptr<XdgOutputManagerV1>
+ {
+@@ -138,9 +162,11 @@ mf::XdgOutputV1::XdgOutputV1(
+     wl_resource* new_resource,
+     mg::DisplayConfigurationOutput const& config,
+     wl_resource* wl_output_resource)
+-    : mw::XdgOutputV1(new_resource, Version<3>())
++    : mw::XdgOutputV1(new_resource, Version<3>()),
++      wl_output_resource{wl_output_resource}
+ {
+-    auto extents = config.extents();
++    xdg_outputs().emplace(wl_output_resource, this);
++    auto extents = xwayland_output::as_told_to(client, config).extents();
+     send_logical_position_event(extents.left().as_int(), extents.top().as_int());
+     send_logical_size_event(extents.size.width.as_int(), extents.size.height.as_int());
+     if (version_supports_name())
+@@ -188,6 +214,28 @@ mf::XdgOutputV1::XdgOutputV1(
+     }
+ }
+ 
++mf::XdgOutputV1::~XdgOutputV1()
++{
++    auto const range = xdg_outputs().equal_range(wl_output_resource);
++    for (auto it = range.first; it != range.second; ++it)
++    {
++        if (it->second == this)
++        {
++            xdg_outputs().erase(it);
++            break;
++        }
++    }
++}
++
++void mf::XdgOutputV1::send_logical_geometry(mg::DisplayConfigurationOutput const& config)
++{
++    auto const extents = config.extents();
++    send_logical_position_event(extents.left().as_int(), extents.top().as_int());
++    send_logical_size_event(extents.size.width.as_int(), extents.size.height.as_int());
++    if (wl_resource_get_version(resource) < 3)
++        send_done_event();
++}
++
+ void mf::XdgOutputV1::destroy()
+ {
+     destroy_wayland_object();
+diff --git a/src/server/frontend_wayland/xdg_output_v1.h b/src/server/frontend_wayland/xdg_output_v1.h
+index 06bff8a..f03d602 100644
+--- a/src/server/frontend_wayland/xdg_output_v1.h
++++ b/src/server/frontend_wayland/xdg_output_v1.h
+@@ -22,6 +22,7 @@
+ #include <memory>
+ 
+ struct wl_display;
++struct wl_resource;
+ 
+ namespace mir
+ {
+@@ -29,10 +30,22 @@ namespace frontend
+ {
+ class XdgOutputManagerV1;
+ class OutputManager;
++}
++namespace graphics
++{
++struct DisplayConfigurationOutput;
++}
++namespace frontend
++{
+ 
+ auto create_xdg_output_manager_v1(struct wl_display* display, OutputManager* const output_manager)
+     -> std::shared_ptr<XdgOutputManagerV1>;
+ 
++/// Sends the logical position and size of \p config again to every xdg_output made from
++/// \p wl_output (giuliac-ut: Xwayland's outputs turned while Lomiri is landscape). The caller then
++/// sends wl_output.done. Called on the Wayland thread.
++void resend_xdg_outputs_for(wl_resource* wl_output, graphics::DisplayConfigurationOutput const& config);
++
+ }
+ }
+ 
+diff --git a/src/server/frontend_xwayland/xwayland_server.cpp b/src/server/frontend_xwayland/xwayland_server.cpp
+index 36f267a..c5a0e2a 100644
+--- a/src/server/frontend_xwayland/xwayland_server.cpp
++++ b/src/server/frontend_xwayland/xwayland_server.cpp
+@@ -20,6 +20,7 @@
+ #include "xwayland_wm.h"
+ 
+ #include "wayland_connector.h"
++#include "output_manager.h"
+ 
+ #include "mir/dispatch/multiplexing_dispatchable.h"
+ #include "mir/dispatch/readable_fd.h"
+@@ -268,6 +269,8 @@ void mf::XWaylandServer::connect_wm_to_xwayland(
+             {
+                 std::lock_guard<std::mutex> lock{client_mutex};
+                 client = wl_client_create(display, wl_client_server_fd);
++                // Before Xwayland binds its outputs: they may be turned for it (output_manager.h).
++                mir::frontend::xwayland_output::set_client(client);
+                 client_ready.notify_all();
+             });
+ 
+diff --git a/src/server/frontend_xwayland/xwayland_surface.cpp b/src/server/frontend_xwayland/xwayland_surface.cpp
+index 02cd427..d543556 100644
+--- a/src/server/frontend_xwayland/xwayland_surface.cpp
++++ b/src/server/frontend_xwayland/xwayland_surface.cpp
+@@ -20,6 +20,7 @@
+ #include "xwayland_log.h"
+ #include "xwayland_surface_observer.h"
+ #include "xwayland_client_manager.h"
++#include "output_manager.h"
+ 
+ #include "mir/frontend/wayland.h"
+ #include "mir/scene/surface_creation_parameters.h"
+@@ -37,6 +38,22 @@ namespace msh = mir::shell;
+ namespace ms = mir::scene;
+ namespace geom = mir::geometry;
+ 
++namespace
++{
++/// Whether a window at top_left of size covers the whole X screen, as Xwayland was told about it.
++/// Games make a borderless window of the screen's size for "fullscreen" without asking for it
++/// (_NET_WM_STATE stays empty; Aperture Desk Job does), and Lomiri then kept its top bar above them,
++/// cutting the bottom of the picture off. Desktop window managers treat such a window as fullscreen.
++auto covers_x_screen(geom::Point top_left, geom::Size size) -> bool
++{
++    auto const screen = mir::frontend::xwayland_output::screen();
++    return screen &&
++        top_left == screen.value().top_left &&
++        size.width >= screen.value().size.width &&
++        size.height >= screen.value().size.height;
++}
++}
++
+ namespace
+ {
+ /// See ICCCM 4.1.3.1 (https://tronche.com/gui/x/icccm/sec-4.html)
+@@ -358,16 +375,43 @@ void mf::XWaylandSurface::configure_request(xcb_configure_request_event_t* event
+ 
+         shell::SurfaceSpecification mods;
+ 
+-        if (old_position != new_position)
++        bool was_covering;
+         {
+-            set_position(scene_surface->parent(), new_position - content_offset, mods);
++            std::lock_guard<std::mutex> lock{mutex};
++            was_covering = covering_fullscreen;
+         }
+ 
+-        if (old_size != new_size)
++        if (covers_x_screen(new_position, new_size))
+         {
+-            // Mir appears to not respect size request unless both width and height are set
+-            mods.width = new_size.width;
+-            mods.height = new_size.height;
++            // Asks for the whole screen: fullscreen, at the size the shell gives it.
++            if (scene_surface->state() != mir_window_state_fullscreen)
++            {
++                mods.state = mir_window_state_fullscreen;
++                std::lock_guard<std::mutex> lock{mutex};
++                covering_fullscreen = true;
++            }
++        }
++        else
++        {
++            if (was_covering && scene_surface->state() == mir_window_state_fullscreen &&
++                (old_position != new_position || old_size != new_size))
++            {
++                mods.state = mir_window_state_restored;
++                std::lock_guard<std::mutex> lock{mutex};
++                covering_fullscreen = false;
++            }
++
++            if (old_position != new_position)
++            {
++                set_position(scene_surface->parent(), new_position - content_offset, mods);
++            }
++
++            if (old_size != new_size)
++            {
++                // Mir appears to not respect size request unless both width and height are set
++                mods.width = new_size.width;
++                mods.height = new_size.height;
++            }
+         }
+ 
+         if (!mods.is_empty())
+@@ -542,6 +586,7 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+ 
+     WindowState state;
+     scene::SurfaceCreationParameters params;
++    bool make_fullscreen{false};
+ 
+     auto const observer = std::make_shared<XWaylandSurfaceObserver>(seat, wl_surface, this);
+ 
+@@ -556,6 +601,13 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+         state = cached.state;
+         state.withdrawn = false;
+ 
++        // Made fullscreen below, once the surface exists: a window created fullscreen and drawn as the
++        // first window of a new Xwayland made Lomiri's GPU read a client buffer it had freed (10 read
++        // faults on the OnePlus Ace 5, twice), while the same window made fullscreen after its creation,
++        // as a client asking with _NET_WM_STATE, never did.
++        make_fullscreen = !cached.override_redirect && !state.fullscreen &&
++            covers_x_screen(cached.top_left, cached.size);
++
+         params.streams = std::vector<shell::StreamSpecification>{};
+         params.input_shape = std::vector<geom::Rectangle>{};
+         wl_surface->populate_surface_data(
+@@ -639,6 +691,12 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+         std::lock_guard<std::mutex> lock{mutex};
+         client_session = local_client_session;
+         weak_scene_surface = surface;
++        covering_fullscreen = make_fullscreen;
++    }
++
++    if (make_fullscreen)
++    {
++        request_scene_surface_state(mir_window_state_fullscreen);
+     }
+ }
+ 
+diff --git a/src/server/frontend_xwayland/xwayland_surface.h b/src/server/frontend_xwayland/xwayland_surface.h
+index b49a26f..5dc6dfe 100644
+--- a/src/server/frontend_xwayland/xwayland_surface.h
++++ b/src/server/frontend_xwayland/xwayland_surface.h
+@@ -156,6 +156,10 @@ private:
+     std::unique_ptr<shell::SurfaceSpecification> nullable_pending_spec;
+     std::shared_ptr<XWaylandClientManager::Session> client_session;
+     std::weak_ptr<scene::Surface> weak_scene_surface;
++
++    /// Made fullscreen because it covers the whole X screen without asking for fullscreen (a game's
++    /// borderless "fullscreen"; giuliac-ut): set back to restored if it later asks for less
++    bool covering_fullscreen{false};
+ };
+ } /* frontend */
+ } /* mir */
+diff --git a/src/server/symbols.map b/src/server/symbols.map
+index 779604e..2749331 100644
+--- a/src/server/symbols.map
++++ b/src/server/symbols.map
+@@ -850,6 +850,11 @@ MIR_SERVER_1.7.1 {
+ } MIR_SERVER_1.7.0;
+ 
+ # these symbols are needed by the "throwback" tests but are not intended to be public
++MIR_SERVER_GIULIAC_1 {
++ global:
++  mir_xwayland_set_shell_orientation;
++} MIR_SERVER_1.7.1;
++
+ MIR_SERVER_DETAIL_FOR_TESTING_1.4 {
+  global:
+   extern "C++" {

@@ -25,9 +25,10 @@ and cpu 7 at idle (`min_cpus` 0), the GPU's governor `msm-adreno-tz` with its ow
 | **P2** the system's work off the game's cores | open | before 6.6 (recommended): 6.6's first step moves UTDeck's helpers and Steam onto the A520s, where Lomiri's render thread, PulseAudio and most interrupts partly run today |
 | P4 the frame's way to the panel | open | later: large, and UTDeck's limiter adapts to the latency |
 | P6 Q-Sync for power | open | later: only if it measures lower power |
-| **P7** X11 with the GPU | **done in the port** (2026-12-02, giuliac-ut `c761e81`, `tools/xwayland/`: Xwayland with a libhybris glamor backend and DRI3, `XwaylandShm: false`); in image `612d5204...`, installed on the Ace 5 and read there the same day (the image's Xwayland on `:0` without `-shm`, on the GPU). One correction from UTDeck: MAILBOX is not safe either (see "Checked in UTDeck" under P7) | x86-64 Linux games that present only through X11 (UTDeck's stage 7.3: Aperture Desk Job), OpenGL (GLX) games, and possibly Steam's own interface; UTDeck's side is [x11-with-the-gpu.md](x11-with-the-gpu.md). **Asked 2026-12-02:** opaque (depth-24) windows reach Lomiri as `BGRA_8888` and are blended with what is behind them (see P7, "Asked from UTDeck's step 3"); **fixed in the port the same day** (`xwayland-0003`, Xwayland `9c7cc4f5...`, in image `3f6be1ed...`, installed on the Ace 5 the same day); checked by UTDeck: the right fix for now, at two GPU copies per frame for a fullscreen opaque game (see P7, "Checked in UTDeck: the opaque fix"); **its optimization C done in the port the same day** (`mir1-0002` and `xwayland-0004`: an opaque game's buffers flipped again, no copy; live-tested, in image `bada4daa...`, installed on the Ace 5 the same day (boot clean); see P7, "Done in the port: opaque windows without copies") |
+| **P7** X11 with the GPU | **done in the port** (2026-12-02, giuliac-ut `c761e81`, `tools/xwayland/`: Xwayland with a libhybris glamor backend and DRI3, `XwaylandShm: false`); in image `612d5204...`, installed on the Ace 5 and read there the same day (the image's Xwayland on `:0` without `-shm`, on the GPU). One correction from UTDeck: MAILBOX is not safe either (see "Checked in UTDeck" under P7) | x86-64 Linux games that present only through X11 (UTDeck's stage 7.3: Aperture Desk Job), OpenGL (GLX) games, and possibly Steam's own interface; UTDeck's side is [x11-with-the-gpu.md](x11-with-the-gpu.md). **Asked 2026-12-02:** opaque (depth-24) windows reach Lomiri as `BGRA_8888` and are blended with what is behind them (see P7, "Asked from UTDeck's step 3"); **fixed in the port the same day** (`xwayland-0003`, Xwayland `9c7cc4f5...`, in image `3f6be1ed...`, installed on the Ace 5 the same day); checked by UTDeck: the right fix for now, at two GPU copies per frame for a fullscreen opaque game (see P7, "Checked in UTDeck: the opaque fix"); **its optimization C done in the port the same day** (`mir1-0002` and `xwayland-0004`: an opaque game's buffers flipped again, no copy; live-tested, in image `bada4daa...`, installed on the Ace 5 the same day (boot clean); see P7, "Done in the port: opaque windows without copies"). **Asked 2026-12-02:** a landscape X screen for games held sideways; **done in the port the same day** (Lomiri patch 0002, `qtmir-0004`, `mir1-0003`: the X screen follows Lomiri's orientation, screen-sized X11 windows go fullscreen; live-tested, in image `d06696b4...`, installed on the Ace 5 the same day (boot clean); see P7, "Asked from UTDeck: a landscape X screen") |
 | P9 smaller items | open | only if a measurement asks |
 | **P12** Mir's warning on every game frame | **done** (2026-12-02, `tools/mir1/`; Lomiri logged 0 lines in 20 s of Celeste, 1200 before); installed on the Ace 5 by the maintainer the same day (the packaged path holds `5a26e728…`, no bind mount, after a boot at 10:50) | every game: Lomiri logs one line per frame (3600 a minute at 60 fps); see P12 |
+| **P13** Lomiri aborts when a minimized X11 window is activated | **fixed in the port** (2026-12-02, `tools/qtmir/` `qtmir-0003`, qtmir's server library `46b1afe7...`; live-tested, in image `67923212...`, installed on the Ace 5 the same day (boot clean); see P13, "Done in the port") | X11 games that minimize themselves on focus loss (SDL), Desk Job first |
 
 UTDeck's 6.7 (the display choices in the app) needs nothing more from the port (`DisplayTiming1` runs)
 and can be done meanwhile.
@@ -665,6 +666,96 @@ Optimization C of UTDeck's `docs/ut-deck/graphics-paths.md` ("No copy" above), t
 - **For UTDeck's `graphics-paths.md`:** path #5's "2 GPU copies" becomes none for a swapchain of the
   window's size; C done in the port (live-tested); B is no longer needed for that case.
 
+#### Checked in UTDeck: optimization C (2026-12-02)
+
+Read on the Ace 5 (read only): image `bada4daa...` runs the image's Mir (`c4dff45c...`) and Xwayland
+(`dd538515...`), no bind mounts, no GPU fault. Read in `mir1-0002` and Mir's Android platform: the
+region check cannot overflow (one rectangle containing the buffer; Wine's region is `0, 0, INT32_MAX,
+INT32_MAX`), and the swizzle reaches the right texture (the platform binds every client buffer,
+"external" formats such as `RGBX_8888` included, as `GL_TEXTURE_2D`, and the wrapper swizzles right
+after its bind).
+
+- **A real X11 program flips:** UTDeck's x86-64 `vkcube` (X11) under FEX on `:0`, about 13 s, with a
+  watcher of UTDeck's selecting Present's completion reports on every top-level window: **1607 of 1607
+  presentations flipped**, none copied, about 123 per second. The maintainer: a solid background, a smooth
+  cube, no tearing or half-drawn frames, "spinning much faster than our original 2-copy path". No GPU
+  fault. (UTDeck's Mesa patch 0009 waits for each frame before it reaches Xwayland, which a flip needs:
+  Lomiri reads the game's own buffer.)
+- **It also reaches every Windows game on Wayland.** UTDeck's Wine patch 0011 has always marked each
+  game's picture surface opaque (`0, 0, INT32_MAX, INT32_MAX`), which Lomiri ignored until now; UTDeck's
+  Mesa patch 0005 kept opaque games from being see-through meanwhile. With `mir1-0002` those buffers
+  (gralloc `RGBX_8888` or `RGBA_8888`) are drawn without blending, alpha read as 1: right, and a little
+  cheaper for Lomiri. Mir's line appeared after the boot: "Opaque Wayland buffers: alpha sampled as 1
+  (OpenGL ES 3.2 V@0762.41 ...)". Looked at the same day (the maintainer): Celeste on Wayland normal
+  at 60 fps, with UTDeck's overlay and its semi-transparent touch controls as before; the on-screen
+  keyboard and the app switcher as before. No GPU fault, no drawing error in Lomiri's log.
+- **C works as UTDeck wanted.**
+
+### Asked from UTDeck: a landscape X screen (2026-12-02)
+
+The first real X11 game, Aperture Desk Job (x86-64 Linux, under FEX, through UTDeck's `utdeck-linux`),
+draws on the GPU through the port's Xwayland and is flipped every frame. But the rootless X screen is
+portrait, **1264x2780**, as Lomiri reports the panel, while the game's window is landscape (2780x1192,
+Lomiri's top bar left out). What that did:
+- The game's resolution list offers only **1264x2780** and **720x480**: the size of the output, and a
+  RandR mode Xwayland adds because it fits inside it. No landscape size is offered.
+- With its default settings the game took 1264x2780 and drew 2780 rows into 1192-row images: GPU write
+  faults past the images' end (in the game's own context) and a mostly black picture.
+- Set by hand to 2780x1192, it cut the width to 1264 at its next start (it checks against the screen),
+  and drew in a 1264-wide corner of its window.
+- It never asks for fullscreen (`_NET_WM_STATE` empty), so Lomiri's top bar stays.
+- Touches beyond the screen's width are cut off (UTDeck's stage 3S, M11, seen on stone).
+
+Asked: while the phone is sideways, an X screen whose size and modes are landscape, so a game's
+resolution list, its fullscreen and touch all fit its window. Ways the port could judge:
+1. **Mir tells clients the rotation**: the Wayland output's transform (90 or 270) while Lomiri shows
+   landscape; Xwayland then makes the screen 2780x1264 by itself. Lomiri rotates in its own shell
+   (stage 2.3: rotation is visible to clients only in the sizes it asks windows to take), so this
+   needs the transform passed from Lomiri or qtmir to Mir's `wl_output`.
+2. **Xwayland offers landscape sizes for a portrait output**: its RandR modes (and, if possible, the
+   screen size) also in the rotated orientation (2780x1264 and the usual sizes that fit it). Xwayland
+   only, but a game would still meet a portrait root window where it looks for the desktop's size.
+3. Fullscreen for a borderless window that covers the whole screen (`setting.coop_fullscreen` style),
+   so Lomiri hides its bar: possibly in Mir's X11 window manager.
+UTDeck's fallback, if none fits: a rootful Xwayland of its own for X11 games (`-geometry 2780x1264
+-fullscreen`, the port's binary), which would cost its own window and likely the zero-copy flips.
+
+#### Done in the port (2026-12-02)
+
+giuliac-ut's `docs/stage3-display-performance.md`, "Items 19 and 20: a landscape X screen". Way 1,
+following Lomiri's own orientation (the maintainer's choice), and way 3; Xwayland unchanged:
+- **Lomiri** (`patches/lomiri/0002`, `Shell.qml`): hands `shell.orientationAngle` to qtmir's `Mir`
+  object. Lomiri's shell angle was not published anywhere outside QML, and every ordinary app's
+  surface angle stays 0, so nothing else could tell Mir.
+- **qtmir** (`qtmir-0004`): `Mir.shellOrientationAngle` passes it on to Mir. While Lomiri is
+  landscape, a fullscreen window's portrait area is turned (MirAL places fullscreen windows on the
+  output, and Lomiri never resizes a window that is fullscreen from its start, which then kept
+  1264x2780).
+- **Mir** (`mir1-0003`): while Lomiri is landscape, Xwayland alone is told its outputs are turned
+  (`wl_output` and xdg-output, sent again on every change); Xwayland then makes the X screen
+  2780x1264 and its RandR mode 2780x1264 by itself. A managed X11 window covering the whole X screen
+  is made fullscreen (requested right after its creation), and restored if it later asks for less.
+- **Live on the Ace 5** (bind mounts, Lomiri restarts, the maintainer's OK):
+  - the X screen 2780x1264 sideways and 1264x2780 upright, following each turn (six in 19 s);
+  - a borderless screen-sized window fullscreen at 2780x1264 with no bar, every tap arriving
+    (x up to 2749, y up to 1227);
+  - a window asking for fullscreen as SDL does: 2780x1264 too.
+- **Resolution list:** one mode, the screen's own (2780x1264 sideways). Xwayland offers its smaller
+  emulated modes only with `wp_viewporter`, which Mir 1.8.3 lacks; on the image it was likewise one
+  mode (1264x2780).
+- **Found 1:** the first X11 window of a new Xwayland, when fullscreen at creation, made Lomiri's GPU
+  read a client buffer it had freed (10 read faults, twice; no crash). The same window made
+  fullscreen right after creation never did (five runs), so Mir's rule requests it that way. The
+  cause is not found.
+- **Found 2:** Mir 1.8.3 drops a fullscreen state set before mapping (SDL2's way for a window that
+  starts fullscreen): the window comes up restored under the bar, `_NET_WM_STATE` cleared. A
+  screen-sized one is caught by the rule above.
+- **In image `d06696b4...`**, installed on the Ace 5 the same day (boot clean, Lomiri on the image's
+  files).
+- **Not yet:** Desk Job itself. For UTDeck: the game should now offer 2780x1264,
+  start at that size, go fullscreen and take touch on the whole screen, held sideways. Held upright,
+  X11 programs see the portrait screen as before.
+
 ## P8. Pads
 
 Item 12 step 2, still open: `hidraw` and `/dev/input/*` permissions with a pad connected (Steam Input and
@@ -827,6 +918,76 @@ on its title screen Lomiri logged no subsurface warning and 0 lines in 20 s (120
 In an image (2026-12-02): `a88f1c8f...`, with the live-tested library (`5a26e728…`); the build found
 the packaged library `86fec110…` in the tarball and the patched one in `ubuntu.img`. It booted clean the
 same day, with Lomiri running on the image's library and no bind mount.
+
+## P13. Lomiri aborts when a minimized X11 window is activated
+
+Found 2026-12-02 in UTDeck's stage 7.5 (L8), with Aperture Desk Job (a Steam Linux game, X11 through the
+port's Xwayland, fullscreen). Opening the app switcher takes focus from the game, and the game then
+minimizes its own window (SDL's "minimize on focus loss", an X11 iconify request: `WM_STATE` became
+iconic and `_NET_WM_STATE_HIDDEN` was set). About 3 s later Lomiri aborted:
+
+```
+ASSERT: "extraInfo->previousState != Mir::MinimizedState" in file ./src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp, line 661
+lomiri-full-greeter.service: Main process exited, code=killed, status=6/ABRT
+```
+
+The whole session restarted, and every app ended with it. Once before, in the same game, the switcher
+showed no card at all while the game ran, probably the same minimized window (not proven).
+
+**Where it comes from.** qtmir, `WrappedWindowManagementPolicy::activate()`: a minimized window is
+restored to `extraInfo->previousState`, and the assert says that state can never be "minimized". A
+window the client minimizes itself (rather than Lomiri minimizing it) apparently reaches that point with
+"minimized" stored as its previous state as well. The port builds qtmir with
+`-DCMAKE_BUILD_TYPE=None` (`tools/qtmir/build.sh`), and Qt only drops `Q_ASSERT` for its release
+configurations (`QT_NO_DEBUG`), so the assert aborts instead of being skipped.
+
+**What UTDeck does on its side:** sets `SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0` for Linux games, so SDL games
+stop minimizing themselves. Other X11 programs can still iconify their windows, so the crash stays
+possible.
+
+**Asked from the port:**
+1. In `activate()`, when `previousState` is minimized (or unset), restore to the restored state (or
+   fullscreen when the surface asked for it) instead of asserting; or find where a client-side minimize
+   records "minimized" as the previous state and keep the real one there.
+2. Consider building qtmir with `QT_NO_DEBUG` (or a release build type), so a broken assumption in the
+   window policy logs a line instead of ending the session (check first how UBports' own package is
+   built, so the port does not differ from it without reason).
+3. To reproduce without a game: an X11 program that calls `XIconifyWindow` on its fullscreen window,
+   then activate it from the switcher or the launcher.
+
+### Done in the port (2026-12-02)
+
+giuliac-ut's `docs/stage3-display-performance.md`, item 11, "P13: Lomiri aborts when a window that
+minimized itself is activated":
+- **The cause.** qtmir keeps a window's state and the state to restore it to in its own records.
+  `requestState()` (the shell's changes) saved the current state as the previous one even when the
+  current one was "minimized", so restoring a minimized window made "minimized" the state to restore to
+  next time. `advise_state_change()` (changes the shell did not ask for, such as a client minimizing
+  itself) updated the state but never the previous one. So after the first return, the game's next
+  self-minimize left both "minimized", and the next activation hit the assert. A window that minimized
+  itself before the shell ever set a state would have been restored to "unknown". Upstream qtmir's main
+  branch still has the same code.
+- **The fix, ask 1** (`qtmir-0003`, in qtmir's server library `libqt5mir1server.so.1`, where the window
+  policy lives; the port now builds and ships it beside the QML plugin): neither path records
+  "minimized", "hidden" or "unknown" as the state to restore to; a client's own change records the state
+  it leaves; and `activate()` restores to the restored state, with a warning line, if there is still
+  nothing else, instead of the assert. The build has the packaged library's 1182 exported symbols,
+  needed libraries and soname; the QML plugin rebuilt with it is the same file as before.
+- **Ask 2, not done, on purpose:** UBports' package is built the same way (dh's build type `None`, and
+  qtmir defines `QT_NO_DEBUG` only for RelWithDebInfo): the packaged library holds the same assert's
+  text. So the port keeps qtmir's asserts as UBports does, and fixes the broken assumption instead.
+- **Ask 3:** `tools/phone-debug/x11-iconify-test.py`, an X11 window that iconifies itself
+  (`WM_CHANGE_STATE`, as `XIconifyWindow`) at every focus loss, as SDL does. Mir's X11 window manager
+  turns that into a minimized window.
+- **Live on the Ace 5** (`qtmir-minimize-test.sh`: the library bind-mounted, a Lomiri restart; the
+  maintainer's OK): the window minimized itself each time the maintainer opened the switcher and came
+  back from its card each time, three times; Lomiri kept running (no assert, the same process), and
+  qtmir never needed its fallback. Before the fix, the same boot's journal had the assert and abort at
+  20:40 (UTDeck's run), which also left `:0`'s socket behind, so this test ran on `:1` (Mir 1.8.3's
+  known behaviour after an abort; gone at the next boot).
+- **In image `67923212...`**, installed on the Ace 5 the same day (boot clean, Lomiri on the image's
+  library, X11 back on `:0`).
+- **Not yet:** Desk Job itself.
 
 ## A correction to the port's notes
 
