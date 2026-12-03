@@ -7,7 +7,8 @@
 # subsurface frame; UTDeck's port item P12; mir1-0001), and items 19 and 20 (opaque X11 windows
 # drawn without blending, so Xwayland can flip them; UTDeck's graphics paths, optimization C;
 # mir1-0002; and a landscape X screen while Lomiri shows landscape, with screen-sized X11 windows
-# made fullscreen; UTDeck's P7 follow-up; mir1-0003).
+# made fullscreen; UTDeck's P7 follow-up; mir1-0003; the state an X11 client asks for while its
+# window is mapped kept; UTDeck's P14; mir1-0004).
 #
 #   sh tools/mir1/build.sh                          patched, installed into the overlay
 #   OUT=/some/dir sh tools/mir1/build.sh            patched, somewhere else (a live test)

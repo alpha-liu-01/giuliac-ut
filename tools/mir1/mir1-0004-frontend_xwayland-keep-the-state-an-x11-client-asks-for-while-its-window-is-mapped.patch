@@ -1,0 +1,107 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026
+Subject: [PATCH] frontend_xwayland: keep the state an X11 client asks for while its window is mapped
+
+Two ways an X11 client's own window state was lost when its window was mapped, so a game asking
+for fullscreen came up restored, under Lomiri's top bar and smaller than it draws (giuliac-ut,
+UTDeck's P14: Aperture Desk Job, fullscreen in one start out of five):
+
+- XWaylandSurface::attach_wl_surface() copied the cached state at its start, then waited for the
+  X replies it had asked for (tens of milliseconds). A _NET_WM_STATE request arriving meanwhile
+  (Desk Job asks 3 ms after its map) was cached, but found no scene surface to apply to; the surface
+  was then created from the old copy, and that copy was written back to _NET_WM_STATE, undoing the
+  request. Read from the X side on the OnePlus Ace 5: FULLSCREEN set at .580, the surface created
+  restored at .606, _NET_WM_STATE cleared at .608. Now the state applied once the surface exists is
+  the latest one cached, and nothing older is written back.
+- XWaylandSurface::map() wrote the cached state to _NET_WM_STATE without reading what the client
+  had set there before mapping, which EWMH defines as the client's request for the window's first
+  state (SDL2 creates a window that starts fullscreen this way). Now it reads it first.
+
+In both cases the surface is created without fullscreen and the state is requested right after
+its creation, as for a client's later request (mir1-0003 does the same for a screen-sized window:
+a window created fullscreen as the first window of a new Xwayland made Lomiri's GPU read a client
+buffer it had already freed).
+---
+diff --git a/src/server/frontend_xwayland/xwayland_surface.cpp b/src/server/frontend_xwayland/xwayland_surface.cpp
+index d543556..0a6c689 100644
+--- a/src/server/frontend_xwayland/xwayland_surface.cpp
++++ b/src/server/frontend_xwayland/xwayland_surface.cpp
+@@ -238,6 +238,28 @@ void mf::XWaylandSurface::map()
+         state = cached.state;
+     }
+ 
++    // A _NET_WM_STATE the client set before mapping is its request for the window's first state
++    // (EWMH; SDL2 creates a window that starts fullscreen this way). It was overwritten with the
++    // state cached here, which knows only client messages, so such a window came up restored
++    // (giuliac-ut).
++    connection->read_property(
++        window,
++        connection->net_wm_state,
++        std::function<void(std::vector<uint32_t>)>{
++            [&](std::vector<uint32_t> atoms)
++            {
++                for (auto const atom : atoms)
++                {
++                    if (atom == connection->net_wm_state_fullscreen)
++                        state.fullscreen = true;
++                    else if (atom == connection->net_wm_state_hidden)
++                        state.minimized = true;
++                    else if (atom == connection->net_wm_state_maximized_horz)
++                        state.maximized = true;
++                }
++            }},
++        [](){})();
++
+     uint32_t const workspace = 1;
+     connection->set_property<XCBType::CARDINAL32>(
+         window,
+@@ -608,6 +630,10 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+         make_fullscreen = !cached.override_redirect && !state.fullscreen &&
+             covers_x_screen(cached.top_left, cached.size);
+ 
++        // The same for a client's own fullscreen: the surface is created without it, and the state
++        // the client asked for is applied once the surface exists (below).
++        state.fullscreen = false;
++
+         params.streams = std::vector<shell::StreamSpecification>{};
+         params.input_shape = std::vector<geom::Rectangle>{};
+         wl_surface->populate_surface_data(
+@@ -679,7 +705,6 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+     }
+ 
+     auto const surface = shell->create_surface(session, params, observer);
+-    inform_client_of_window_state(state);
+     connection->configure_window(
+         window,
+         surface->top_left() + surface->content_offset(),
+@@ -687,16 +712,27 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+         std::experimental::nullopt,
+         XCB_STACK_MODE_ABOVE);
+ 
++    // The state to give the window now is the latest the client asked for, not the copy taken at
++    // the start: the replies above take tens of milliseconds, and a _NET_WM_STATE request arriving
++    // meanwhile found no surface to apply to. The copy was then written back over it, so a game
++    // asking for fullscreen 2 ms after mapping came up restored, under Lomiri's top bar, four starts
++    // in five (giuliac-ut, UTDeck's P14: Aperture Desk Job).
++    WindowState latest;
+     {
+         std::lock_guard<std::mutex> lock{mutex};
+         client_session = local_client_session;
+         weak_scene_surface = surface;
+-        covering_fullscreen = make_fullscreen;
++        latest = cached.state;
++        covering_fullscreen = make_fullscreen && !latest.fullscreen;
+     }
+-
++    latest.withdrawn = false;
+     if (make_fullscreen)
++        latest.fullscreen = true;
++
++    inform_client_of_window_state(latest);
++    if (latest.mir_window_state() != state.mir_window_state())
+     {
+-        request_scene_surface_state(mir_window_state_fullscreen);
++        request_scene_surface_state(latest.mir_window_state());
+     }
+ }
+ 

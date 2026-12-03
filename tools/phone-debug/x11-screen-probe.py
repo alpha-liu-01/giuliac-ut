@@ -24,8 +24,13 @@ tap or click on it with its window and root coordinates (taps near the far edge 
 touch reaches the whole window). "--window SECONDS netwm" instead maps a 1280x720 window and
 then asks for fullscreen with a _NET_WM_STATE client message, as SDL does once a window is shown;
 "--window SECONDS prestate" maps a 1280x720 window whose _NET_WM_STATE already says FULLSCREEN,
-as SDL2 creates a window that starts fullscreen. Nothing is changed on the phone; the window is
-destroyed at the end.
+as SDL2 creates a window that starts fullscreen; "--window SECONDS game" maps the screen-sized
+borderless window and asks for fullscreen right after mapping, as Aperture Desk Job does (UTDeck's
+P14: Lomiri then undid the fullscreen in four starts out of five). "delay=MS" sets how long
+netwm waits after mapping before it asks (default 500 ms): around 10-40 ms the request races
+Lomiri's first frame of the window. The last line gives the window's size and _NET_WM_STATE at the
+end. Nothing is changed on the phone; the window is destroyed at the
+end.
 """
 import ctypes as C
 import struct
@@ -114,6 +119,14 @@ if netwm:
 prestate = "prestate" in argv
 if prestate:
     argv.remove("prestate")
+game = "game" in argv
+if game:
+    argv.remove("game")
+delay_ms = 500.0
+for a in list(argv):
+    if a.startswith("delay="):
+        delay_ms = float(a[6:])
+        argv.remove(a)
 mode, seconds = "show", 0.0
 for opt in ("--watch", "--window"):
     if opt in argv:
@@ -223,13 +236,13 @@ if prestate:
     change_prop(c, 0, win, NET_WM_STATE, 4, 32, 1, struct.pack("<I", atom("_NET_WM_STATE_FULLSCREEN")))
     print("set _NET_WM_STATE to FULLSCREEN before mapping", flush=True)
 map_window(c, win)
-if netwm:
+if netwm or game:
     send_event = proto(xcb, "xcb_send_event", Cookie, vp, u8, u32, u32, C.c_char_p)
     ev = bytearray(32)
     ev[0], ev[1] = 33, 32  # ClientMessage, format 32: _NET_WM_STATE add FULLSCREEN, from an application
     struct.pack_into("<IIIIIII", ev, 4, win, NET_WM_STATE, 1, atom("_NET_WM_STATE_FULLSCREEN"), 0, 1, 0)
     flush(c)
-    time.sleep(0.5)
+    time.sleep(0.002 if game else delay_ms / 1000)
     send_event(c, 0, root, 0x80000 | 0x100000, bytes(ev))  # SubstructureNotify | SubstructureRedirect
     print("asked for fullscreen with _NET_WM_STATE", flush=True)
 gc = gen_id(c)
@@ -267,6 +280,7 @@ while time.time() < start + seconds:
         fill_rect(c, win, gc, 1, C.pointer((i16 * 4)(0, k * (size[1] // 4), size[0], size[1] // 4)))
     flush(c)
     time.sleep(0.2)
+print(f"end: window {size[0]}x{size[1]}, _NET_WM_STATE: {', '.join(last_state or []) or 'none'}", flush=True)
 destroy_window(c, win)
 flush(c)
 disconnect(c)

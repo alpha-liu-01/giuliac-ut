@@ -29,6 +29,7 @@ and cpu 7 at idle (`min_cpus` 0), the GPU's governor `msm-adreno-tz` with its ow
 | P9 smaller items | open | only if a measurement asks |
 | **P12** Mir's warning on every game frame | **done** (2026-12-02, `tools/mir1/`; Lomiri logged 0 lines in 20 s of Celeste, 1200 before); installed on the Ace 5 by the maintainer the same day (the packaged path holds `5a26e728…`, no bind mount, after a boot at 10:50) | every game: Lomiri logs one line per frame (3600 a minute at 60 fps); see P12 |
 | **P13** Lomiri aborts when a minimized X11 window is activated | **fixed in the port** (2026-12-02, `tools/qtmir/` `qtmir-0003`, qtmir's server library `46b1afe7...`; live-tested, in image `67923212...`, installed on the Ace 5 the same day (boot clean); see P13, "Done in the port") | X11 games that minimize themselves on focus loss (SDL), Desk Job first |
+| **P14** Lomiri undoes an X11 game's fullscreen right after it starts | **fixed in the port** (2026-12-02: `mir1-0004`, the real cause, in Mir; `qtmir-0005`, the race UTDeck read in Lomiri; live with Desk Job: 6 of 6 starts fullscreen, 3 played into the level with no GPU fault; in image `5006d032...`, installed on the Ace 5 on 2026-12-03 (boot clean); see P14, "Done in the port") | X11 games that ask for fullscreen right after mapping (Desk Job), or before it (SDL2) |
 
 UTDeck's 6.7 (the display choices in the app) needs nothing more from the port (`DisplayTiming1` runs)
 and can be done meanwhile.
@@ -749,12 +750,37 @@ following Lomiri's own orientation (the maintainer's choice), and way 3; Xwaylan
   cause is not found.
 - **Found 2:** Mir 1.8.3 drops a fullscreen state set before mapping (SDL2's way for a window that
   starts fullscreen): the window comes up restored under the bar, `_NET_WM_STATE` cleared. A
-  screen-sized one is caught by the rule above.
+  screen-sized one is caught by the rule above. Fixed the same day with P14 (`mir1-0004`).
 - **In image `d06696b4...`**, installed on the Ace 5 the same day (boot clean, Lomiri on the image's
   files).
 - **Not yet:** Desk Job itself. For UTDeck: the game should now offer 2780x1264,
   start at that size, go fullscreen and take touch on the whole screen, held sideways. Held upright,
   X11 programs see the portrait screen as before.
+
+#### Checked in UTDeck: the landscape X screen (2026-12-02)
+
+Read in the three patches and on the Ace 5 (read only): the phone runs the image's Mir
+(`libmir1server.so.53` `6995bb94...`) and qtmir server library (`519190c4...`), the same files as the
+port's overlay, and Lomiri's `Shell.qml` has the binding; booted 22:32, no bind mounts.
+- **The design is what UTDeck asked for** (way 1 with way 3): only Xwayland is told the outputs are
+  turned, so Wayland clients, UTDeck's Wine games among them, see the outputs as before.
+- **One change reaches every client, not only X11:** qtmir-0004's `turnedForShell()` turns the
+  placement of every window that becomes fullscreen while Lomiri is landscape, Wayland windows included
+  (Wine's game windows ask for fullscreen after their creation, so through
+  `confirm_placement_on_display()`). The end size should be the one Lomiri gave them before (it resized
+  them to landscape itself), so nothing should change, but no Wayland game was run on it: UTDeck checks
+  one (Celeste) with its overlay and the direct path (Mesa 0012) once.
+- **Minor, for the port:** `turnedForShell()` runs on Mir's threads and calls `qtmir::Mir::instance()`,
+  which creates the `Mir` QObject if it does not exist yet; Lomiri's `Shell.qml` binding creates it at
+  start, so in practice it exists, but reading the angle's atomic directly (an accessor next to it in
+  `mirsingleton.cpp`) would not depend on that.
+- **Open in the port's own notes:** "Found 1" (Lomiri's GPU read a freed client buffer when the first
+  window of a new Xwayland was fullscreen at creation; avoided, cause not found). Read faults in
+  Lomiri's context: a wrong picture at worst, not a hardware risk; UTDeck watches the kernel log for
+  them in its runs.
+- **For UTDeck's resolution setting:** the X screen offers one mode (2780x1264 sideways); a lower
+  resolution for an X11 game has to come from the game's own settings or render scale, not RandR.
+- **Not yet:** Desk Job on it (UTDeck's next run).
 
 ## P8. Pads
 
@@ -988,6 +1014,110 @@ minimized itself is activated":
 - **In image `67923212...`**, installed on the Ace 5 the same day (boot clean, Lomiri on the image's
   library, X11 back on `:0`).
 - **Not yet:** Desk Job itself.
+
+#### Checked in UTDeck: P13's fix (2026-12-02)
+
+Read in `qtmir-0003`: the cause the port found matches what UTDeck saw (Desk Job's self-minimize came
+back once, then the next activation aborted). Traced through: a game fullscreen, minimizing itself
+(`advise_state_change()`: previous = fullscreen), then activated (`requestState(fullscreen)`: the
+previous state is not overwritten with "minimized"), then minimizing itself again: previous is still
+fullscreen, so it comes back fullscreen each time, and the fallback (restored, with a warning) is
+reached only for a window that never had another state. Keeping UBports' asserts and fixing the
+assumption is the better answer to ask 2. The phone runs the library (`519190c4...`, the image's).
+The port's live test used a 600x400 window; a fullscreen one is UTDeck's Desk Job run.
+
+## P14. Lomiri undoes an X11 game's fullscreen right after it starts
+
+Found 2026-12-02 in UTDeck's stage 7.5 (L10), on image `d06696b4...` (the landscape X screen), with Aperture
+Desk Job in its borderless fullscreen (`coop_fullscreen` 1). Started held sideways, the game came up
+fullscreen in one start out of five; in the others Lomiri's top bar stayed, the window was 2780x1192,
+and the game, still drawing 2780x1264, made GPU write faults past its images' end (110 in one run, plus
+a few in `lomiri-system-compositor`). Two starts traced from the X side (UTDeck's read-only
+`xevents.py`, root substructure events and client messages), 23:03:15 and 23:09:03, the same each time:
+
+```
+.806 create 0x600036 2780x1264+0+0            (the game's own size, the whole X screen)
+.813 map
+.815 client message _NET_WM_STATE add _NET_WM_STATE_FULLSCREEN   (2 ms after the map)
+.817 _NET_WM_STATE ['_NET_WM_STATE_FULLSCREEN']                   (Mir applies it)
+.848 configure 2780x1264+-758+506                                (placed by the portrait output first)
+.853 _NET_WM_STATE []                                             (35 ms later: cleared)
+.853 configure 2780x1264+0+0, then 2780x1192+0+0                  (restored, under the bar)
+```
+
+**Where it comes from (read, and confirmed by Lomiri's own log lines):** Lomiri's `Stage/Stage.qml`, the app
+delegate's `onWindowReadyChanged` (line 1430 on the image). When a new window's surface is first drawn,
+Lomiri loads the app's saved window state (`WindowStateStorage`) and calls
+`window.requestState(policy.applyPolicy(state, ...))`. It keeps the window's own state only if
+`window.state` is already `Mir.FullscreenState` at that moment ("Initial window state is fullscreen, not
+using saved state"), or if the saved state is fullscreen (then it uses `window.state` as it is). The game
+asks for fullscreen 2 ms after mapping; when qtmir has not yet passed that state to the QML window by the
+time the surface is ready, `window.state` still reads "restored", and Lomiri requests the restored state
+over the fullscreen Mir had just applied. A race, which explains one success in five. The game's window
+counts as UTDeck's app (its `DESKTOP_FILE_HINT`), so the saved state is UTDeck's: its library window
+closes restored. The port's screen-sized rule (`mir1-0003`) does not catch it afterwards: it acts on the
+window's creation and on the client's configure requests, not on the shell's later change.
+
+Confirmed in Lomiri's journal: the one start that stayed fullscreen (22:55:23) logged "Initial window
+state is fullscreen, not using saved state."; the two traced failing starts (23:03:15, 23:09:03) logged
+neither line, so Lomiri applied the saved, non-fullscreen state over the game's request.
+
+**Asked from the port** (the port's choice):
+1. Lomiri: do not apply a saved state over a client's own fullscreen request. For example, qtmir records
+   that a window's client asked for fullscreen (in `advise_state_change()` or the X11 request) and
+   Lomiri's `onWindowReadyChanged` keeps the window's state when it did; or Lomiri re-reads the state
+   once the pending state changes are delivered.
+2. Or Mir's screen-sized rule also restores fullscreen when the shell restores a window that asked for
+   it while it still covers the X screen's width (narrower; a game that leaves fullscreen itself must
+   still be able to).
+3. To reproduce without a game: `x11-iconify-test.py`'s window made to ask for fullscreen right after
+   mapping (its "fullscreen" option), a few starts in a row held sideways.
+
+UTDeck could work around it by asking for fullscreen again on the game's behalf (a client message to the
+game's window once it is mapped), but that hides the race rather than fixing it, and only for games
+UTDeck starts.
+
+### Done in the port (2026-12-02)
+
+giuliac-ut's `docs/stage3-display-performance.md`, items 19 and 20, "P14: an X11 game's fullscreen undone
+at its start":
+- **Ask 3 first.** A test window doing what Desk Job does (`x11-screen-probe.py`, `game`) stayed
+  fullscreen 10 times in 10 on image `d06696b4...`, alone and inside UTDeck's app: Mir's screen-sized
+  rule made it fullscreen first. So the maintainer started Desk Job itself while a read-only watcher
+  (`tools/phone-debug/x11-window-watch.py`, after UTDeck's `xevents.py`) recorded. Its first start
+  failed as UTDeck saw, and showed **the cause, in Mir, not in Lomiri's QML:** FULLSCREEN set at .580
+  (3 ms after the map), the window's surface created restored at .606, `_NET_WM_STATE` cleared at .608,
+  before Lomiri's first frame of the window. Mir's `XWaylandSurface::attach_wl_surface()` copied the
+  window's state at its start, then waited about 25 ms for X replies; the game's request came in that
+  wait, was cached but found no surface to apply to, and the old copy was then written back over it.
+  Lomiri never had a fullscreen to keep, hence no "Initial window state is fullscreen" line. The one
+  start in five that worked is the request arriving before the copy.
+- **`mir1-0004`** (Mir): the state applied once the surface exists is the latest the client asked for,
+  and nothing older is written back. `map()` also reads the `_NET_WM_STATE` a client set before mapping
+  (EWMH; SDL2 starts fullscreen windows that way), which "Found 2" of the landscape work had: such a
+  window came up restored. Fullscreen is always applied right after the surface's creation, never at
+  it (see "Found 1").
+- **`qtmir-0005`** (qtmir, ask 1, for the race UTDeck read): with Mir fixed, the window turns
+  fullscreen right after its creation, and Lomiri's saved "restored" state then did come at its first
+  frame (qtmir logged it each time). qtmir's policy sees both in order, so the shell's first state
+  request for a window no longer undoes a fullscreen the client set itself; Lomiri's window is told the
+  state it keeps. Lomiri, still taking the window for restored, also sized it to its restored stage size
+  (2780x1192) for 36-50 ms, and a game making its swapchain then drew its full screen into 1192-row
+  images: in one start Desk Job wrote past them about five times a second while playing (79 GPU write
+  faults in its own context, one in Lomiri's). So for a second after that request, the shell's resizes
+  of the window to another size are not applied either. Later requests of the shell (minimizing,
+  restoring, rotation) are applied as before. The records live in qtmir's `.cpp`, since Lomiri's own
+  binaries share `ExtraWindowInfo`'s layout.
+- **Live on the Ace 5** (both libraries bind-mounted over image `d06696b4...`'s, Lomiri restarted, the
+  maintainer starting Desk Job from UTDeck held sideways): with both fixes, 6 of 6 starts fullscreen at
+  2780x1264 (`_NET_WM_STATE` kept), the last 3 played into the level with no dip, no GPU fault in the
+  game or in Lomiri, and the picture right (the maintainer). Before them on the same image: 1 in 5
+  (UTDeck), and the watched start failed.
+- **Ask 2** (Mir's screen-sized rule restoring fullscreen after the shell): not needed.
+- **In image `5006d032...`**, installed on the Ace 5 on 2026-12-03 (boot clean, Lomiri on the image's
+  files). For UTDeck: `SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0` and a fullscreen request on the
+  game's behalf are not needed for these; a game whose fullscreen window is smaller than the screen now
+  goes fullscreen too.
 
 ## A correction to the port's notes
 

@@ -2624,12 +2624,88 @@ Mir's handling of a window that is fullscreen from its start.
 **Found on the way, 2: Mir 1.8.3 drops a fullscreen state set before mapping.** A window whose
 `_NET_WM_STATE` says FULLSCREEN when it maps (as SDL2 creates a window that starts fullscreen) came
 up restored at 2780x1192 under the bar, and Mir cleared its `_NET_WM_STATE`. A game's fullscreen
-window is normally the screen's size, which Mir's rule now covers; a smaller one stays windowed. Not
-changed.
+window is normally the screen's size, which Mir's rule now covers; a smaller one stays windowed. Fixed
+the same day with P14 (`mir1-0004`, next section).
 
 The phone kept the test files bind-mounted after the test (until the next boot). In image
 `d06696b4...` the same day. **Not yet:** Desk Job itself (its resolution list, its default,
 fullscreen, touch).
+
+### Items 19 and 20: P14, an X11 game's fullscreen undone at its start (2026-12-02)
+
+Asked from UTDeck (`stage6-port-items-for-giuliac-ut.md`, P14). On image `d06696b4...`, Aperture Desk
+Job (borderless "fullscreen", `coop_fullscreen` 1) came up fullscreen in one start out of five; in the
+others its window was restored under Lomiri's top bar (2780x1192) while the game drew 2780x1264, past
+its images' end. UTDeck traced it from the X side (the game asks for fullscreen 2 ms after mapping,
+`_NET_WM_STATE` cleared 35 ms later) and read the cause in Lomiri's `Stage.qml`: when a window is first
+drawn, Lomiri applies the app's saved state unless the window already reads fullscreen there, and the
+game's state reaches Lomiri's window through a queued signal.
+
+**Reproducing it (ask 3).** `tools/phone-debug/x11-screen-probe.py` got a `game` mode (a borderless
+screen-sized window asking for fullscreen 2 ms after mapping) and a `delay=MS` option. It stayed
+fullscreen 10 times in 10, alone and inside UTDeck's app (`DESKTOP_FILE_HINT`, as `utdeck-linux` sets
+it): Mir's screen-sized rule (`mir1-0003`) made it fullscreen before Lomiri's first frame each time. So
+the maintainer started Desk Job itself while `tools/phone-debug/x11-window-watch.py` (new, read only,
+after UTDeck's `xevents.py`: top-level windows' creation, mapping, configures, `_NET_WM_STATE` requests
+and changes, in milliseconds) recorded. The first start failed as UTDeck saw:
+
+```
+.570 create 0x600036 2780x1264+0+0
+.576 map
+.579 client message _NET_WM_STATE add FULLSCREEN
+.580 _NET_WM_STATE: FULLSCREEN
+.606 configure 2780x1264+-758+506        (the surface created restored, centred on the portrait output)
+.608 _NET_WM_STATE: none                 (cleared by Mir, before Lomiri's first frame)
+.611 configure 2780x1192+0+0             (restored, under the bar)
+```
+
+**The cause is in Mir.** `XWaylandSurface::attach_wl_surface()` (Mir's X11 window manager, run when a
+window's Wayland surface appears) copies the window's state at its start, then waits for the X replies
+it asked for (about 25 ms here). The game's request came in that wait: it was cached and written to
+`_NET_WM_STATE` (.580), but found no surface to apply to. The surface was then created from the old
+copy (.606), and that copy was written back over the property (.608). Lomiri never had a fullscreen to
+keep, which is why it logged no "Initial window state is fullscreen" in the failing starts. A start
+works when the request arrives before the copy. `map()` had a sibling: it wrote the cached state to
+`_NET_WM_STATE` without reading what the client had set there before mapping, so a window that asked
+for fullscreen that way came up restored ("Found 2" in the previous section).
+
+**`mir1-0004`** (`tools/mir1/`): the state applied once the surface exists is the latest the client
+asked for, and nothing older is written back; `map()` reads the client's `_NET_WM_STATE` first (EWMH
+defines it as the request for the window's first state). The surface is always created without
+fullscreen, and fullscreen requested right after, as `mir1-0003` does for its screen-sized rule (see
+"Found 1" in the previous section). The library: the packaged one's exports plus `mir1-0003`'s, the
+compiler warnings at 74.
+
+**`qtmir-0005`** (`tools/qtmir/`, UTDeck's ask 1): with Mir fixed, the window turns fullscreen right
+after its creation, and UTDeck's race then did happen: Lomiri asked for its saved "restored" state at
+the window's first frame, every start. qtmir's policy sees both in order (`advise_state_change()` for
+the client's own change, `requestState()` for the shell's), so the shell's first state request for a
+window no longer undoes a fullscreen its client set itself, and Lomiri's window is told the state it
+keeps ("keeping the fullscreen the client of ... asked for over the shell's first state"). In the first
+test of this, Lomiri, still taking the window for restored, also sized it to 2780x1192 for 36-50 ms
+until it learned the state; in one start Desk Job made its swapchain in that time and drew its 1264
+rows into 1192-row images while playing (79 GPU write faults in its own context in a minute, one in
+Lomiri's, its picture otherwise right). So for a second after that request, the shell's resizes of the
+window to another size are not applied either ("keeping the fullscreen size ..."). Later requests of
+the shell (minimizing, restoring, rotation) are applied as before. The records live in qtmir's `.cpp`:
+`/usr/bin/lomiri` and Lomiri's `WindowManager` plugin link the library too and share
+`ExtraWindowInfo`'s layout. Exports as `qtmir-0004`'s (an `unordered_map` index operator would have
+exported `std::piecewise_construct`; `insert()` instead).
+
+**Live test** (`tools/phone-debug/fullscreen-start-test.sh`: both libraries bind-mounted over image
+`d06696b4...`'s, Lomiri restarted; the maintainer starting Desk Job from UTDeck, held sideways):
+
+| | Image `d06696b4...` | `mir1-0004` with the first `qtmir-0005` | with the final `qtmir-0005` |
+| --- | --- | --- | --- |
+| Desk Job fullscreen at start | 1 in 5 (UTDeck); the watched start failed | 3 of 3 | 3 of 3 |
+| `_NET_WM_STATE` | cleared at the surface's creation | kept | kept |
+| Size on the way | 2780x1192 under the bar | a 36-50 ms dip to 2780x1192 | 2780x1264 throughout |
+| GPU faults | the game, continuously (197 in under 2 minutes) | 1 per start in the game; in the start whose swapchain fell in the dip, 79 more in a minute of play (and 1 in Lomiri) | none, 3 starts played into the level |
+| Seen | top bar, wrong size | fullscreen | fullscreen, picture right |
+
+A window that sets `_NET_WM_STATE` FULLSCREEN before mapping (the probe's `prestate`) now comes up
+fullscreen at 2780x1264 too. UTDeck's ask 2 (Mir restoring fullscreen after the shell) is not needed.
+In image `5006d032...` the same day.
 
 ## Part F: new ideas
 
@@ -3058,6 +3134,22 @@ Android build.
   boot clean (no new kind of error against the previous boot; `console-setup.service` fails as
   before), Lomiri on the image's Mir and qtmir with no bind mount left, no new QML warning (the
   `PanelState` and `OrientedShell.qml:310` lines are the image's own), X11 on `:0`, no GPU fault.
+- 2026-12-02: items 19 and 20, P14 (asked from UTDeck): an X11 game's fullscreen undone at its start.
+  The cause, read with a new X-side watcher while Desk Job started: Mir's `attach_wl_surface()`
+  wrote back a stale copy of the window's state over the game's request (`mir1-0004`, `7768ed43...`,
+  also honouring a `_NET_WM_STATE` set before mapping); then Lomiri's saved state, the race UTDeck
+  read (`qtmir-0005`, `735ab781...`: the shell's first state does not undo a client's own fullscreen,
+  nor its resizes for a second after). Live (bind mounts, Lomiri restarts): Desk Job fullscreen in 6
+  of 6 starts, the last 3 played into the level with no GPU fault.
+- 2026-12-02: image `5006d032...` (`ubuntu.img`): the `d06696b4...` image's contents with Mir
+  `7768ed43...` (`mir1-0001` to `0004`) and qtmir's server library `735ab781...` (`qtmir-0001` to
+  `0005`), both root's, mode 644; the QML plugin `2ac27622...`, `Shell.qml` `5fe42c34...` and
+  Xwayland `dd538515...` unchanged. Installed (2026-12-03, a boot at midnight): Lomiri on the image's
+  Mir and qtmir with no bind mount left, no new QML warning, X11 on `:0`, no GPU fault. Failed units:
+  `console-setup.service` as before, and `dpkg-db-backup.service` and `logrotate.service`, the two
+  daily timers, which ran because the boot crossed midnight and fail every midnight on the read-only
+  root (they did on 2026-12-02 too: "Read-only file system", and no `/var/log/syslog` to rotate); no
+  other new kind of error.
 
 ## Sources
 

@@ -9,7 +9,8 @@
 #   management policy; overlay/system/usr/lib/aarch64-linux-gnu/), patch 0003 (added 2026-12-02):
 #   UTDeck's port item P13, Lomiri aborting when a window that minimized itself is activated; patch
 #   0004 (added 2026-12-02): Lomiri's shell orientation passed on to Mir, for a landscape X screen
-#   (UTDeck's "a landscape X screen", P7).
+#   (UTDeck's "a landscape X screen", P7); patch 0005: the shell's first state for a new window does
+#   not undo a fullscreen its client set itself (UTDeck's P14).
 #
 #   sh tools/qtmir/build.sh               patched, installed into the overlay
 #   OUT=/some/dir sh tools/qtmir/build.sh  patched, both files somewhere else (a live test)

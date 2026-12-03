@@ -146,7 +146,8 @@ got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTMIR" | sha256sum | cut -d' ' -f
 	{ echo "the root filesystem's $QTMIR is $got, not the build tools/qtmir's patches were made for" >&2; exit 1; }
 # qtmir's server library: the overlay's copy (tools/qtmir/build.sh, the same build, patch 0003: Lomiri
 # no longer aborts when a window that minimized itself is activated, UTDeck's port item P13; patch
-# 0004: Lomiri's orientation passed on to Mir, and fullscreen windows placed by it;
+# 0004: Lomiri's orientation passed on to Mir, and fullscreen windows placed by it; patch 0005: the
+# shell's first state for a window does not undo its client's own fullscreen, UTDeck's P14;
 # docs/stage3-display-performance.md, items 11, 19 and 20) replaces the packaged one, from the same
 # qtmir commit as the plugin above.
 QTMIRSERVER=usr/lib/aarch64-linux-gnu/libqt5mir1server.so.1
@@ -154,10 +155,11 @@ QTMIRSERVER_STOCK_SHA=0091f7ded4e3b8035bed7a3588cb54b0a1197d681ab6d59b69af3ec4aa
 got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTMIRSERVER" | sha256sum | cut -d' ' -f1)
 [ "$got" = "$QTMIRSERVER_STOCK_SHA" ] ||
 	{ echo "the root filesystem's $QTMIRSERVER is $got, not the build tools/qtmir's patch 0003 was made for" >&2; exit 1; }
-# Mir's server library: the overlay's copy (tools/mir1/build.sh, three patches: no warning logged
+# Mir's server library: the overlay's copy (tools/mir1/build.sh, four patches: no warning logged
 # on every buffer attached to a subsurface, which was one line per frame of every Wine game; a
-# buffer the surface's opaque region covers drawn without blending, with alpha 1; and Xwayland's
-# outputs turned while Lomiri shows landscape, with screen-sized X11 windows made fullscreen;
+# buffer the surface's opaque region covers drawn without blending, with alpha 1; Xwayland's
+# outputs turned while Lomiri shows landscape, with screen-sized X11 windows made fullscreen; and
+# the state an X11 client asks for while its window is mapped kept, not undone;
 # docs/stage3-display-performance.md, items 11, 19 and 20) replaces the packaged one. It was built from the
 # package's own source (mir1 1.8.3, UBports' packaging at 5e637dbb), so a different package stops
 # the build instead of mixing two Mir builds in Lomiri.
