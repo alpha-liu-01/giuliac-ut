@@ -2913,6 +2913,92 @@ Into the image (the maintainer's decision, 2026-12-03): built on this computer, 
 tools/qtwebengine/build.sh" when it is missing) and stops if the root filesystem's packaged library is
 not `b0ba2bcc...`, the build the patches and the installed resource packs belong to.
 
+### Items 19 and 20: P15, lower resolutions for X11 games (2026-12-03)
+
+Asked from UTDeck (`stage6-port-items-for-giuliac-ut.md`, P15). Aperture Desk Job (x86-64 Linux, Vulkan,
+X11) is held by the GPU at the landscape X screen's full 2780x1264: the GPU at its top clock, 97 to
+99 % busy, 30 fps, 22 in heavier scenes. A Windows game can run at a smaller size of the screen's shape
+(UTDeck's Wine scales it); an X11 game's resolution list had one entry, the screen's own size.
+
+**Why.** A game changes resolution by asking RandR (or XF86VidMode) for a smaller mode, then sizing its
+fullscreen window to it. Xwayland fakes the mode for that game alone (an *emulated mode*: the game is
+told the screen is that size) and shows the window stretched to the output through a `wp_viewport` (a
+Wayland extension that shows a surface at another size than its buffer's). Mir 1.8.3 has no
+`wp_viewporter`, so Xwayland offered no mode but the output's. Its fake modes are also all 4:3, 16:10
+or 16:9, none of a 2.2:1 phone's shape.
+
+**What UTDeck's ask left out: Mir's X11 window manager.** UTDeck asked for Xwayland alone ("Mir and
+qtmir stay as they are"). But the game's window has to take the mode's size, and Mir gives a fullscreen
+window the output's size; `mir1-0003`'s rule even restores a window made fullscreen for covering the
+screen as soon as it asks for less. Desktop window managers (Mutter, KWin) read
+`_XWAYLAND_RANDR_EMU_MONITOR_RECTS`, a property Xwayland puts on the game's top-level windows while it
+uses an emulated mode (x, y, width and height of the mode on each output), and give a fullscreen
+window that size. So Mir changes too; qtmir and Lomiri do not.
+
+**`xwayland-0005`** (`tools/xwayland/`), UTDeck's steps in order:
+1. **Modes of the screen's shape**, ahead of the fake ones: the heights 540, 720, 864 and 900, each as
+   wide as the output's shape makes it, rounded down to a multiple of 8, smaller than the output:
+   1184x540, 1576x720, 1896x864 and 1976x900 on 2780x1264; on a portrait output the same sizes turned.
+   The fake modes that fit stay. 36 modes in all on the Ace 5.
+2. **Xwayland scales.** Without `wp_viewporter` and with glamor, emulation is on. A window that matches
+   its client's emulated mode (upstream's own test: at the output's position, of the mode's size) is
+   marked scaled instead of getting a viewport. Its buffers for the compositor are the output's size,
+   filled once with opaque black. Each frame, the window's pixmap is drawn into one of them with
+   RENDER's Composite (a scale transform, a bilinear filter, its edges padded): one GPU pass. The
+   surface keeps the output's size, so Lomiri sees no change. The buffers are reused only once Lomiri
+   releases them, as the window's own.
+3. **Shape kept.** The picture is fitted and centred, with black bars; a mode within 1 % of the
+   output's shape fills it (the four shaped modes do: 1576x720 is 0.5 % narrower than the screen).
+4. **No flip while scaled.** Present copies the game's buffer into the window, which is then scaled. At
+   the output's own mode, flips and the opaque-buffer path work as before. The buffers of a depth-24
+   window are `RGBX_8888` as before, and its opaque region covers the whole buffer.
+5. **Pointer and touch scaled.** Surface positions are mapped to the window (upstream scaled the pointer
+   for a viewport, but not touch); a position on a bar goes to the nearest edge.
+6. **Damage**: the whole buffer at each attach.
+
+A scaled window also follows its output's changes (a turn of the phone). And since Mir does not
+reparent windows, a top-level window made after its client changed the mode now gets the property at
+once (upstream sets it only at the mode change, or on a window manager's frame window).
+
+**`mir1-0005`** (`tools/mir1/`): Mir reads `_XWAYLAND_RANDR_EMU_MONITOR_RECTS` when it changes and at
+mapping. A fullscreen window's X window gets the emulated mode's rectangle when its client has one at
+the window's position: at every resize and state change of the surface, at the client's configure
+requests, and when the property changes. The surface itself keeps the output's size. A window asking
+for the whole emulated mode counts as covering the screen, so it is made or kept fullscreen. When the
+property goes (the game back at the output's mode), the window gets the surface's size again. The
+library has the same exports as before (the packaged library's and `mir1-0003`'s, 483) and the same
+needed libraries.
+
+**Live test** (`tools/phone-debug/xwayland-modes-test.sh`: both files bind-mounted over image
+`70992933...`'s from a tmpfs, Lomiri restarted, the maintainer's OK; held sideways). The client,
+`tools/phone-debug/x11-mode-test.py` (new), does what SDL2 does: a borderless screen-sized window made
+fullscreen, then RandR's `SetCrtcConfig` to the mode, the window sized to it and fullscreen asked
+again. It draws stripes, a white frame on its edges and yellow corner squares, and prints its
+configures, the property and every tap in window coordinates. Then the output's mode back.
+
+| Run | Xwayland's line | The window | Taps (window coordinates) | Seen (the maintainer) |
+| --- | --- | --- | --- | --- |
+| 1576x720 | "scaling window ... from 1576x720 to 2780x1264 at 0,0" | 1576x720 at 0,0, `FULLSCREEN` kept | corners 45,41; 1548,50; 1549,691; edges 22,381; 718,51; 1552,299; 743,672 | filled the screen, frame on its edges, sharp |
+| 1920x1080 | "... to 2247x1264 at 266,0" | 1920x1080 at 0,0, `FULLSCREEN` kept | corners 40,27; 1894,42; 45,1024; 1890,1032; a tap on the left bar at 0,618 | bars left and right, right |
+| 1576x720, turned upright and back twice | "... to 1264x577 at 0,1101 of 1264x2780", then the full screen again | 1576x720 at 0,0 throughout | | bars above and below upright, full screen sideways |
+
+Each time the property was set at the mode change and gone at the end, and the window came back to
+2780x1264 ("no longer scaling"). No GPU fault.
+
+**Not tested yet:**
+- A Present client (a Vulkan or GL game) while scaled: Present's copy and then the scale, Xwayland's
+  ordinary copy path. Desk Job is UTDeck's test.
+- Whether Desk Job sets a RandR mode at all. Its borderless "fullscreen" (`coop_fullscreen`) may render
+  smaller into a screen-sized window instead, which this does not change.
+- XF86VidMode: the same emulation, but no client tried it.
+
+**The cost while scaled:** two GPU passes per frame, the copy of the game's frame into the window (1.1
+million pixels at 1576x720) and the scale into the output's buffer (3.5 million). At the full size the
+game draws 3.5 million pixels and is flipped with no pass. UTDeck measures whether the trade pays.
+
+In the overlay: Xwayland `e8593637...` and Mir `f83c989f...`, from `tools/xwayland/build.sh` and
+`tools/mir1/build.sh` run from clean sources: byte for byte the live-tested builds.
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -3430,6 +3516,35 @@ Android build.
   network were gone; the test finished over Wi-Fi (ssh on port 22, the same host key). A replug of the
   cable (the maintainer) brought the gadget back, in usb-moded's `rndis_adb` mode (tethering, the phone
   at `10.42.0.1`). Why adbd crashed is not known yet.
+- 2026-12-03: items 19 and 20, P15 (asked from UTDeck): lower resolutions for X11 games. Xwayland
+  (`xwayland-0005`, `e8593637...`) offers modes of the screen's shape (1184x540, 1576x720, 1896x864,
+  1976x900) and the fake ones, and without `wp_viewporter` scales a window in its game's mode to the
+  output itself (fitted, with bars for another shape; pointer and touch mapped). Mir (`mir1-0005`,
+  `f83c989f...`) keeps a fullscreen X11 window at its game's mode's size, as desktop window managers do
+  with `_XWAYLAND_RANDR_EMU_MONITOR_RECTS`. Live (bind mounts over image `70992933...`, one Lomiri
+  restart, `x11-mode-test.py`): 1576x720 filled the screen, taps on its corners right; 1920x1080 with
+  bars of 266 pixels; turns followed; no GPU fault. Both in the overlay; the bind mounts stay until the
+  next reboot (the maintainer's choice).
+- 2026-12-03: image `c64c9b22...` (`ubuntu.img`; `userdata-ut.img` `c73ee764...`): the `70992933...`
+  image's contents with Xwayland `e8593637...` (`xwayland-0001` to `0005`, root's, mode 755) and Mir
+  `f83c989f...` (`mir1-0001` to `0005`, root's, mode 644); Qt WebEngine's core library `117d855c...`,
+  the Qt 6 plugin `677ac933...`, the Qt 5 plugin `a4c48278...`, qtmir's server library `735ab781...`,
+  the QML plugin `2ac27622...` and `Shell.qml` `5fe42c34...` unchanged. To check after its reboot: no
+  bind mount left, Lomiri on the image's Mir, Xwayland on `:0` from the image's file, the resolution
+  list with the four shaped modes (`x11-mode-test.py` without a mode), no GPU fault. Sent over ssh on the USB
+  network, at `10.42.0.1`, port 22 (usb-moded's `rndis_adb` mode since the replug).
+  Installed (2026-12-03, a boot at 17:41): the image's files in place (Xwayland `e8593637...`, Mir
+  `f83c989f...`, qtmir's server library `735ab781...`, Qt WebEngine's core library `117d855c...`), no
+  bind mount left, Lomiri and Xwayland (`:0`, without `-shm`) on the image's files, no GPU fault. The
+  resolution list, read upright: 22 modes, the screen's 1264x2780 then 540x1184, 720x1576, 864x1896
+  and 900x1976 (the shaped modes turned) and the fake ones that fit. The USB network back at
+  `10.15.19.82` in the development mode. Failed units: `console-setup.service` as before, and
+  `usb-moded-tethering.service`, started again from the previous boot's tethering mode and stopped
+  when the development mode took over (as after image `54951bbe...`). One new kind of error against
+  the previous boot, not in the six before it either: PulseAudio's "Found duplicated D-Bus path" for
+  the Bluetooth adapter and its paired devices, at the moment bluetoothd started (17:49:35) while
+  PulseAudio was already asking it for them; a start-up race, with PulseAudio and its Bluetooth
+  modules running and Bluetooth active afterwards. Unrelated to P15.
 
 ## Sources
 

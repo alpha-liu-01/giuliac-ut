@@ -30,6 +30,8 @@ and cpu 7 at idle (`min_cpus` 0), the GPU's governor `msm-adreno-tz` with its ow
 | **P12** Mir's warning on every game frame | **done** (2026-12-02, `tools/mir1/`; Lomiri logged 0 lines in 20 s of Celeste, 1200 before); installed on the Ace 5 by the maintainer the same day (the packaged path holds `5a26e728…`, no bind mount, after a boot at 10:50) | every game: Lomiri logs one line per frame (3600 a minute at 60 fps); see P12 |
 | **P13** Lomiri aborts when a minimized X11 window is activated | **fixed in the port** (2026-12-02, `tools/qtmir/` `qtmir-0003`, qtmir's server library `46b1afe7...`; live-tested, in image `67923212...`, installed on the Ace 5 the same day (boot clean); see P13, "Done in the port") | X11 games that minimize themselves on focus loss (SDL), Desk Job first |
 | **P14** Lomiri undoes an X11 game's fullscreen right after it starts | **fixed in the port** (2026-12-02: `mir1-0004`, the real cause, in Mir; `qtmir-0005`, the race UTDeck read in Lomiri; live with Desk Job: 6 of 6 starts fullscreen, 3 played into the level with no GPU fault; in image `5006d032...`, installed on the Ace 5 on 2026-12-03 (boot clean); see P14, "Done in the port") | X11 games that ask for fullscreen right after mapping (Desk Job), or before it (SDL2) |
+| **P15** lower resolutions for X11 games | asked (2026-12-03, see P15 below): Xwayland emulates a smaller mode by itself (no `wp_viewporter` in Mir), screen-shaped modes, fit with bars, touch scaled; **done in the port the same day** (`xwayland-0005`, and `mir1-0005`: Mir's X11 window manager keeps a fullscreen window at its game's mode's size; live-tested with a test client, in the overlay for the next image; see P15, "Done in the port") | X11 games held by the GPU at the full size (UTDeck stage 7.5, L12: Desk Job at 2780x1264) |
+| **P16** touch controls for X11 games | **asked** (2026-12-03, see P16 below): Xwayland sends fingers on UTDeck's touch controls to UTDeck's input helper instead of the X client, as UTDeck's Wine does for Windows games | UTDeck stage 8.3's on-screen gamepad for Linux games (Desk Job); stage 7.5, L16 |
 
 UTDeck's 6.7 (the display choices in the app) needs nothing more from the port (`DisplayTiming1` runs)
 and can be done meanwhile.
@@ -1118,6 +1120,197 @@ at its start":
   files). For UTDeck: `SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0` and a fullscreen request on the
   game's behalf are not needed for these; a game whose fullscreen window is smaller than the screen now
   goes fullscreen too.
+
+#### Checked in UTDeck: P14's fix (2026-12-03)
+
+Read in `mir1-0004` and `qtmir-0005`, and on the Ace 5 (read only): the phone runs the commit's Mir
+(`libmir1server.so.53` `7768ed43...`) and qtmir server library (`735ab781...`), from the image (booted
+2026-12-02 23:59), with no GPU fault in the kernel log since.
+- **UTDeck's diagnosis was half right.** Its trace showed `_NET_WM_STATE` cleared 35 ms after the request
+  and blamed Lomiri's saved state; the port's finer trace showed Mir writing its old copy back first.
+  The missing "Initial window state is fullscreen" line, read by UTDeck as Lomiri overriding the
+  request, in fact meant Lomiri never saw a fullscreen at all. The Lomiri race was real too, but only
+  visible once Mir was fixed.
+- **`mir1-0004` is right:** the state applied after the surface exists is the latest cached one (taken
+  under the lock after the X replies), the old copy is no longer written back before that, and a
+  client's pre-map `_NET_WM_STATE` (EWMH; SDL2) is read in `map()`. Fullscreen is still requested after
+  the surface's creation, never at it, so "Found 1" stays avoided.
+- **`qtmir-0005` is right for its case**, with two things to know:
+  - It reaches Wayland windows too: any window whose client asks for fullscreen before the shell's first
+    state keeps it, so Wine's game windows (Wayland, fullscreen asked right after creation) can only
+    become more reliably fullscreen. Still unchecked with a Wayland game since qtmir-0004 (pending in
+    UTDeck: one Celeste run).
+  - For one second after the kept fullscreen, the shell's resizes of that window are dropped. A turn of
+    the phone in that second (Lomiri resizes on rotation) would leave the game at the old orientation's
+    size until its next resize. Narrow, since a game is started held the way it is played; if it is
+    seen, keeping only resizes to Lomiri's restored stage size would be narrower.
+- **For UTDeck:** `utdeck-linux` keeps `SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0` although P13 made it
+  unnecessary for Lomiri's sake: a game that minimizes itself whenever the app switcher opens is still
+  not wanted on a phone (it also left the switcher without a card once, never explained).
+- **Image `cddddcbf...`** (2026-12-03, the port's `8396f8d`, Morph's fix: `--display=none` added to
+  `QTWEBENGINE_CHROMIUM_FLAGS` so Qt WebEngine's Chromium stays off Xwayland). Checked on the Ace 5 (read
+  only): Lomiri runs Mir `7768ed43...`, qtmir's server library `735ab781...` and QML plugin
+  `2ac27622...`, `Shell.qml` `5fe42c34...`, Xwayland `dd538515...`, all as in `5006d032...`, so the
+  landscape X screen, P13 and P14 are kept. The flag is read by Qt WebEngine only: UTDeck's app, Wine,
+  the X11 games and Steam's own browser (CEF, Chromium Embedded Framework, which does not read this
+  variable) are not touched, and `DISPLAY` stays `:0`.
+
+## P15. Lower resolutions for X11 games (asked 2026-12-03)
+
+Found in UTDeck's stage 7.5 (L12) with Aperture Desk Job (x86-64 Linux, Vulkan, X11, fullscreen on the
+landscape X screen, image `cddddcbf...`). At the screen's full 2780x1264 the game is held by the GPU:
+the GPU at its top clock (903 MHz), 97-99 % busy, 30 fps, falling to 22 in heavier scenes, 8-10 W. A
+Windows game can run at a smaller size of the screen's own shape (Wine patch 0008's modes, scaled to the
+screen by Wine); an X11 game cannot: its resolution list has one entry, the screen's own size.
+
+**Why, read in the port's Xwayland source (23.2.6 with Ubuntu's patches, `out/xwayland-build/src`):**
+- A game changes resolution by asking for a smaller RandR mode (or XF86VidMode). Xwayland fakes it for
+  that game alone (`xwl_output_add_emulated_mode_for_client`): the game sees a smaller screen and makes
+  its window that size, and Xwayland shows the window stretched to the output with a viewport
+  (`xwl_window_enable_viewport`: `wp_viewport_set_source` the mode, `set_destination` the output). Pointer
+  positions are scaled back (`scale_x`, `scale_y`, `xwayland-input.c` around line 641).
+- That needs `wp_viewporter` (a Wayland extension: a surface shown at another size than its buffer's).
+  Mir 1.8.3 does not offer it, so `xwl_screen_has_resolution_change_emulation()` is false and
+  `output_get_rr_modes()` (`xwayland-output.c`) lists only the output's own mode.
+- `-force-xrandr-emulation` lists the fake modes anyway, but nothing would then scale the window: it
+  would show at its small size.
+- The fake modes (`xwl_output_fake_modes`) are a fixed list of 4:3, 16:10 and 16:9 sizes, and the
+  viewport stretches each to the whole output: on a 2.2:1 panel every one is stretched out of shape.
+
+**Asked: Xwayland emulates a smaller mode by itself when the compositor has no `wp_viewporter`** (one
+component, which the port already builds and patches; Mir and qtmir stay as they are):
+1. **Modes of the screen's shape.** Next to the fake list, the output's own shape at the heights
+   Wine patch 0008 uses for Windows games (540, 720, 864, 900), each as wide as the shape makes it,
+   rounded down to a multiple of 8, smaller than the output: on 2780x1264 that is **1184x540,
+   1576x720, 1896x864, 1976x900**. For a portrait output the same sizes turned.
+2. **Xwayland scales.** `xwl_screen_has_resolution_change_emulation()` true without a viewporter on
+   this backend, and where `xwl_window_should_enable_viewport()` would enable a viewport, the window is
+   instead marked as scaled (its emulated mode and the output's size, `scale_x`/`scale_y` set as
+   `xwl_window_enable_viewport()` sets them). For such a window, `xwl_window_attach_buffer()` attaches
+   an **output-sized buffer** that Xwayland draws with the GPU: the window's picture scaled into it
+   (glamor, for example RENDER's Composite with a scale transform and a bilinear filter), not the
+   window's own buffer. The surface then stays the output's size, so Lomiri sees no change. A few such
+   buffers in turn, reused only after the compositor releases them, as the window buffers are now.
+3. **Shape kept.** A mode of another shape (a game's 1920x1080 on 2.2:1) scaled to fit and centred,
+   black bars at the sides, rather than stretched (UTDeck's default for Windows games is the same, its
+   "Fit"); a mode of the screen's shape fills it exactly.
+4. **No flip while scaled.** `xwl_present_check_flip()` refuses a scaled window, so Present copies into
+   the window's pixmap and step 2 draws from it. Back at the output's own size the flips (and the
+   port's opaque-buffer path) work as now. The output-sized buffer is opaque for a depth-24 window, as
+   patch 0003 makes the window's own.
+5. **Touch scaled too.** `xwl_touch_send_event()` today maps a touch's surface position to the screen
+   without `scale_x`/`scale_y`, so with any emulated mode a tap would land off target. With step 3's
+   bars the offset as well; a touch on a bar goes to the nearest edge or is dropped.
+6. **Damage**: the whole output-sized buffer, in surface coordinates.
+
+The cost: one GPU pass per frame, writing the output's 3.5 million pixels, and no flip of the game's
+own buffer while scaled. At 1576x720 the game draws about a third of the pixels it draws now, so it
+should still be a large gain for a GPU-bound game; UTDeck measures it.
+
+**For UTDeck:** nothing to set in UTDeck: the game offers the new sizes in its own resolution list, and
+switching back to the screen's size is the old path. UTDeck checks, with Desk Job:
+- its resolution list offers the four screen-shaped sizes, and the old fake ones;
+- at 1576x720: the picture fills the screen, in shape; the frame rate, GPU load and clock and the power
+  against 2780x1264, each at the same spot for 30 s, with the overlay;
+- taps on the menu's corners land (and UTDeck's `inputtest-x11` taught to set a mode, for exact
+  positions);
+- a 16:9 mode shows with bars, its taps right;
+- back at 2780x1264: flipped again (no copy), as before;
+- no GPU faults in the kernel log, in the game's context or Lomiri's.
+No hardware limit is touched: only less drawing.
+
+Not asked: `wp_viewporter` in Mir (route B in UTDeck's notes). It would scale in Lomiri instead of in
+Xwayland and suit Wayland clients too, but needs Mir, qtmir's drawing and Lomiri's direct path changed
+together, and the mode list would still need step 1.
+
+### Done in the port (2026-12-03)
+
+giuliac-ut's `docs/stage3-display-performance.md`, items 19 and 20, "P15, lower resolutions for X11
+games":
+- **One part more than asked: Mir.** The game's window has to take the mode's size, and Mir gave a
+  fullscreen window the output's size (`mir1-0003`'s rule even restored a window made fullscreen for
+  covering the screen once it asked for less). Desktop window managers read
+  `_XWAYLAND_RANDR_EMU_MONITOR_RECTS`, which Xwayland puts on a game's top-level windows while it uses
+  an emulated mode. **`mir1-0005`** does the same: a fullscreen X11 window's X size is its game's mode,
+  while Lomiri's surface keeps the output's size; a window asking for the whole mode counts as covering
+  the screen; back at the output's mode, the window gets the output's size again. qtmir and Lomiri are
+  unchanged.
+- **`xwayland-0005`**, steps 1 to 6 as asked:
+  1. The list: 2780x1264, then 1184x540, 1576x720, 1896x864, 1976x900, then the fake modes that fit
+     (36 in all); upright, the same sizes turned.
+  2. A window in its game's mode is scaled into buffers of the output's size (RENDER's Composite with
+     glamor, bilinear, edges padded: one GPU pass per frame). Lomiri sees an output-sized surface.
+  3. Fit and centred with black bars; within 1 % of the screen's shape it fills (the four shaped modes
+     do).
+  4. Present does not flip a scaled window: the frame is copied into the window, then scaled. At the
+     output's mode, flips as before.
+  5. Pointer and touch mapped to the window; a touch on a bar goes to the nearest edge.
+  6. The whole buffer damaged.
+
+  A scaled window also follows a turn of the phone. A window made after the mode change gets the
+  property at once (Mir does not reparent windows, so upstream's way of setting it did not reach it).
+- **Live on the Ace 5** (both files bind-mounted over image `70992933...`'s, a Lomiri restart, held
+  sideways). `tools/phone-debug/x11-mode-test.py` does what SDL2 does (RandR `SetCrtcConfig`, the window
+  sized to the mode, fullscreen asked):
+  - 1576x720: the window stayed 1576x720 at 0,0 and fullscreen, scaled to the whole 2780x1264, "filled,
+    sharp" (the maintainer); taps on the corners and edges landed at the window's corners and edges
+    (45,41; 1548,50; 1549,691; 22,381; 1552,299).
+  - 1920x1080: scaled to 2247x1264 at 266,0, bars left and right; corner taps right, a tap on a bar at
+    the window's edge (0,618).
+  - Turned upright and back during 1576x720: 1264x577 with bars above and below, then the full screen.
+  - Back at 2780x1264 each time; no GPU fault.
+- **For UTDeck, with Desk Job:**
+  - First, whether its resolution setting sets a RandR mode at all: its borderless "fullscreen"
+    (`coop_fullscreen`) may only render smaller into a screen-sized window, which this does not touch.
+    Xwayland logs "XWAYLAND: scaling window ..." in Lomiri's journal when it scales.
+  - While scaled, each frame costs two GPU passes: Present's copy of the game's frame (1.1 million
+    pixels at 1576x720) and the scale (3.5 million). The measurement against 2780x1264, which is
+    flipped with no pass, says whether the trade pays.
+  - A Vulkan or GL client while scaled was not tested in the port (Xwayland's ordinary copy path).
+
+## P16. Touch controls for X11 games (asked 2026-12-03)
+
+UTDeck's stage 8.3 puts an on-screen gamepad over a game: a finger on one of its controls works UTDeck's virtual
+pad (a uinput Xbox 360 controller the game reads like a real one), every other finger stays the game's mouse. For
+Windows games this works on the Ace 5 since 2026-12-03 (Celeste played by touch). Which finger is on which control
+can only be decided where the touches arrive, before the program sees them, since a finger on a control must not
+also be a click: for Windows games that is UTDeck's Wine (its Wayland driver, UTDeck's Wine patch 0035). An X11
+game (an x86-64 Linux game under FEX, such as Desk Job) gets its touches from the port's Xwayland
+(`touch_handle_down`, `_up`, `_motion`, `_cancel` in `hw/xwayland/xwayland-input.c`, which turn each `wl_touch`
+point into an XI2 touch and, for the first finger, the emulated pointer), so the same sorting is asked there.
+
+**Asked: Xwayland sorts the fingers as UTDeck's Wine does** (the same files, rules and messages, so one helper
+serves both). Xwayland is started once for the session, not per game, so it finds UTDeck's files by fixed names
+in `$XDG_RUNTIME_DIR/utdeck-input/`, which UTDeck's input helper keeps while a game runs:
+- `touch`: the helper's datagram socket (`AF_UNIX`, `SOCK_DGRAM`);
+- `touch.on`: present while the controls are on;
+- `touch.layout`: the layout (UTDeck writes it there for this; the format and the rule for where a finger counts
+  as on a control are in UTDeck's `tools/ut-probe/touch-default.layout`: `NAME SHAPE CX CY SIZE [LABEL]` a line,
+  the centre in fractions of the picture, the size in picture heights; round within 0.6 SIZE, pill within 1.1
+  SIZE sideways and 0.6 SIZE up or down, dpad within 0.55 SIZE both ways, stick within 0.75 SIZE, first line
+  wins); read again when it changes;
+- `menu.hold`: present while UTDeck's in-game menu holds the input.
+
+In `touch_handle_down`, for a surface of an `xwl_window`, with the socket present:
+1. **The menu holds the input** (`menu.hold`): the finger goes to the helper as control `*`.
+2. **The controls are on** (`touch.on`): the point (surface coordinates, against the window's size) is looked up
+   in the layout; on a control, the finger goes to the helper under that control's name.
+3. **The controls are off** (no `touch.on`): the finger stays the client's, and Xwayland sends `s` (show the menu
+   button for 3 s); a finger that lands on the layout's `menu` control within those 3 s goes to the helper as
+   `menu`.
+A finger that goes to the helper gets no `XI_TouchBegin` (so no emulated pointer either); its moves and up go to
+the helper too, and none of its events to the client, until it lifts. Messages, one datagram each, no answer
+awaited (`MSG_DONTWAIT`): `d ID NAME X Y W H` (down at X,Y of a W x H window), `m ID X Y`, `u ID`, `c` (the
+compositor cancelled every touch), `s`. Without the socket nothing changes. UTDeck's Wine patch 0035
+(`dlls/winewayland.drv/wayland_pointer.c`, `utdeck_touch_*`) is the same logic for Wine, to copy from.
+
+**For UTDeck (stage 7.5, L16):** the helper writes `touch.layout`; the x86 system's MangoHud gets UTDeck's
+patches 0007-0009 (the menu, the settings reread, the controls' drawing) and Steam's container gets the
+variables they read; the in-game menu is turned on for Steam Linux games. UTDeck then checks with Desk Job: the
+controls drawn, each control works the virtual pad, a finger elsewhere is the mouse, the menu opens from "=" and
+works by touch, and the controls step aside for a real controller (and, there, whether the game follows the real
+pad when the virtual one goes: SDL numbers its controllers its own way). No hardware is touched: only where
+touches go.
 
 ## A correction to the port's notes
 

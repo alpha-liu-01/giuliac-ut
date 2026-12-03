@@ -3,10 +3,13 @@
 # starts for X11 programs) with this directory's patches, shipped in the rootfs overlay
 # (overlay/system/usr/bin/Xwayland), replacing the packaged one. The patches add a glamor backend
 # for libhybris with DRI3 (X11 drawing on the GPU, and GPU clients' buffers taken without a copy);
-# it is used only when Xwayland runs without -shm (device-info's XwaylandShm: false).
+# it is used only when Xwayland runs without -shm (device-info's XwaylandShm: false). They also
+# give X11 games lower resolutions without the compositor's wp_viewporter, which Mir lacks: modes
+# of the screen's shape, and a window in such a mode scaled to the output by Xwayland itself
+# (xwayland-0005).
 # tools/build-rootfs.sh stops if the root filesystem's packaged Xwayland is not the build these
 # patches were made for. See docs/stage3-display-performance.md, items 19 and 20 (UTDeck's port
-# item P7).
+# items P7 and P15).
 #
 #   sh tools/xwayland/build.sh                     patched, installed into the overlay
 #   OUT=/some/dir sh tools/xwayland/build.sh       patched, somewhere else (a live test)
