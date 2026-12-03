@@ -203,6 +203,22 @@ for q in "qt5 af0545bad0f3b815f0ce4a419f8e06ea8799a0f910d588b8a8962ca7ac12a372" 
 	[ "$got" = "${q#* }" ] ||
 		{ echo "the root filesystem's $QPA is $got, not the build tools/qtubuntu's patch was made for" >&2; exit 1; }
 done
+# Qt WebEngine's core library (Chromium included), built on this computer by
+# tools/qtwebengine/build.sh (about 25 minutes; at 185 MB it is over GitHub's limit for a file, so
+# it is not in overlay/): Chromium's frame timer at the screen's refresh rate
+# (docs/stage3-display-performance.md, items 19 and 20). It replaces the packaged one and was built
+# from the package's own source, so a different package stops the build: the installed resource
+# packs and Qt WebEngine Quick and Widgets libraries must belong to the same build.
+QWECORE=usr/lib/aarch64-linux-gnu/libQt6WebEngineCore.so.6.10.2
+QWECORE_STOCK_SHA=b0ba2bccc5a4fbd2de165d8ac770c2d6e91b0dd04a3c75ec6d5be9aa619427a3
+got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QWECORE" | sha256sum | cut -d' ' -f1)
+[ "$got" = "$QWECORE_STOCK_SHA" ] ||
+	{ echo "the root filesystem's $QWECORE is $got, not the build tools/qtwebengine's patches were made for" >&2; exit 1; }
+QWECORE_BUILT=$ROOT/out/qtwebengine/libQt6WebEngineCore.so.6.10.2
+[ -f "$QWECORE_BUILT" ] || { echo "no $QWECORE_BUILT: run tools/qtwebengine/build.sh" >&2; exit 1; }
+mkdir -p "$GEN/$(dirname "$QWECORE")"
+install -m 644 "$QWECORE_BUILT" "$GEN/$QWECORE"
+echo "Qt WebEngine core library: $(sha256sum "$GEN/$QWECORE" | cut -d' ' -f1)"
 # hci_vhci.ko for bluebinder (giuliac-vhci.service): not among the stock modules, so it is
 # built against the same kernel build as boot.img (out/kernel, tools/build-kernel.sh); its
 # symbol checksums match the stock bluetooth.ko's (docs/stage4-hardware.md, item 2). The stock

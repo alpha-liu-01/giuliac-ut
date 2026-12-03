@@ -1,0 +1,25 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:40:00 -0500
+Subject: [PATCH] media: include the hybris camera header the hybris capture device uses
+
+video_capture_device_hybris.cc (UBports' 0001 patch) calls
+android_camera_get_device_info(), android_camera_set_preview_size() and
+others, declared in camera_compatibility_layer_capabilities.h, without
+including it. It compiles only when a file that does include it comes
+first in the same jumbo unit; with the jumbo unit starting at this file,
+the build stops. Include it here. No change to what is compiled.
+---
+ src/3rdparty/chromium/media/capture/video/linux/video_capture_device_hybris.cc | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/src/3rdparty/chromium/media/capture/video/linux/video_capture_device_hybris.cc
++++ b/src/3rdparty/chromium/media/capture/video/linux/video_capture_device_hybris.cc
+@@ -18,6 +18,8 @@
+ 
+ #include "media/capture/video/linux/video_capture_device_hybris.h"
+ 
++#include <hybris/camera/camera_compatibility_layer_capabilities.h>
++
+ #include "base/logging.h"
+ #include "base/functional/callback.h"
+ #include "base/task/single_thread_task_runner.h"

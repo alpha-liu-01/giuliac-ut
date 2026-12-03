@@ -2827,6 +2827,92 @@ Chromium stays on its free-running 60 Hz timer. Scrolling is unchanged, the same
 clocks. Fixing that is still the Qt WebEngine change of the section above (Chromium's frames started
 by Qt Quick's frame loop).
 
+### Items 19 and 20: Qt WebEngine rebuilt, Chromium's frames at the panel's rate (2026-12-03)
+
+Where the 60 Hz comes from (Qt WebEngine 6.11.2's source): each web view has its own Chromium
+compositor (`RenderWidgetHostViewQt::m_uiCompositor`, a `ui::Compositor`) with its own display, paced
+by a synthetic timer (viz's `DelayBasedBeginFrameSource`, made in `RootCompositorFrameSinkImpl`). The
+timer takes its rate from vsync parameters (`SetDisplayVSyncParameters`), which on Linux come from the
+display's output surface. Qt WebEngine's output device (`NativeSkiaOutputDevice`) hands its frames to
+Qt Quick and reports each swap with no interval and no vsync flag, so nothing ever sets the rate and the
+timer keeps Chromium's default, 60 Hz. UBports' patch 0002 passes `QScreen` changes to Chromium's
+display list, which is not the timer. Qt's frame loop is never involved.
+
+Change (`tools/qtwebengine/qtwebengine-0001-Run-Chromium-s-frame-timer-at-the-screen-s-refresh-rate.patch`):
+`RenderWidgetHostViewQt::updateScreenInfo()` gives the view's compositor the window's screen rate
+(`QScreen::refreshRate()`, 120 here since the Qt 6 plugin of the section above) as its vsync interval,
+and the Qt Quick item calls it again when the window's screen, or that screen's rate, changes (a switch
+in System Settings). Only the rate is set, not the timer's phase: Qt only draws when a Chromium frame
+arrives, so Qt's swap times include Chromium's own delay, and a timer started from them would feed back
+on itself. The classes other libraries see (`RenderWidgetHostViewQtDelegateItem`,
+`RenderWidgetHostViewQtDelegateClient`, exported) keep their layout; the view class is the core
+library's own.
+
+Source and build (`tools/qtwebengine/build.sh`, `tools/qtwebengine/Dockerfile`): the source the
+installed package (`libqt6webenginecore6` `6.11.2+dfsg-3ubports1~ut24.04.2`, 2026-10-24) was built from:
+Debian's `qt6-webengine_6.11.2+dfsg.orig.tar.xz` (sha256 `060cb7ba...`, the one in Debian's `.dsc`),
+UBports' packaging at `bfdd4f6` and its 23 patches (all with no fuzz), then ours. Cross-built for
+arm64 in Docker against the UBports 24.04-2.x libraries and Qt 6.10.2 (the same versions as the phone),
+with `debian/rules`' preparation and configure options. What it took:
+
+- The amd64 Qt tools and CMake files (`QT_HOST_PATH`), and gn built for this computer from the same
+  tree; Chromium builds its other tools for this computer (and V8's snapshot builder for arm64 code)
+  itself.
+- pkg-config: Qt drops it in a cross build unless `PKG_CONFIG_LIBDIR` is set, and its own Snappy lookup
+  searched for pkg-config again and lost the toolchain file's setting, so this toolchain file
+  (`tools/qtwebengine/aarch64.cmake`) has no pkg-config line and pkg-config comes from `$PKG_CONFIG`.
+- The tools Chromium builds for this computer use this computer's copies of the system libraries (ICU,
+  NSS and others). NSS, NSPR and libevent's `-dev` packages cannot be installed for both
+  architectures, so the image gives this computer's pkg-config small `.pc` files of its own for them.
+- Qt picks an "embedded" build when cross-compiling, which drops printing and PDF, WebRTC and
+  extensions, so the library's interface would not match the installed Qt WebEngine Quick and Widgets
+  libraries; it is turned off. The feature set then matches the package's (read from its `-dev`
+  packages' configuration headers) except two: no V8 context snapshot (making it runs an arm64
+  program; V8's startup snapshot is built into the library instead, and the installed
+  `v8_context_snapshot.bin` is not read) and no LTO (`debian/rules` asks for it; it changes no
+  interface).
+- UBports' `video_capture_device_hybris.cc` uses `camera_compatibility_layer_capabilities.h` without
+  including it, and built only when another file brought it in first in the same jumbo unit (Chromium
+  compiles files in groups). Here the group started with it, so the build stopped:
+  `tools/qtwebengine/qtwebengine-0002-media-include-the-hybris-camera-header-the-capture-device-uses.patch`
+  adds the include.
+
+The `WebEngineCore` target builds in about 25 minutes on 56 cores (after a configure of under a
+minute). The stripped library (`out/qtwebengine/libQt6WebEngineCore.so.6.10.2`, sha256 `117d855c...`,
+184.9 MB against the package's 184.5 MB, the V8 snapshot inside) against the installed one
+(`b0ba2bcc...`): the same SONAME and libraries; the same 1909 exported symbols with the same versions;
+two new imports from Qt Gui (`QWindow::screenChanged` and `QWindow`'s meta-object, the patch's); the
+four resource packs it makes byte-identical to the installed ones. It is over GitHub's 100 MB limit
+for a file, so it is not in `overlay/`. A second build from nothing by `tools/qtwebengine/build.sh`
+(in another directory) gave a library of the same size, sections and exported symbols, but not
+bit-identical (`1dcbbd06...`): about 28 KB differ, almost all in Qt's generated meta-object code
+(moc output) and the tables laid out after it, the order Qt's generated files were built in; the
+image uses the build tested on the phone.
+
+Live (2026-12-03, the panel at 120 Hz, the image with the Qt 6 plugin; Morph on the scroll test page,
+six touch flings through Chromium's remote debugging, Qt's render-loop log; the session's environment
+restored and compared after each launch; the new library a tmpfs copy bind-mounted over the installed
+one while that Morph ran, Morph and its three `QtWebEngineProcess` children mapping it from tmpfs,
+device `00:20`; then Morph closed, the mount removed, the installed file back, `b0ba2bcc...`):
+
+| Library | Chromium's BeginFrame interval | Page's `requestAnimationFrame` | Chromium's frame gaps in 120 Hz periods (1, 2, 3, 4, 5) | Qt's frame gaps during the flings, 1 period |
+| --- | --- | --- | --- | --- |
+| installed | 16666 us | 60.0 a second (623 intervals, all 16.7 ms) | 66, 180, 63, 5, 1 | 185 of 451 (median 14.8 ms) |
+| rebuilt | **8333 us** | **120.0 a second** (1102 intervals, 8.3 to 8.5 ms) | **807, 9**, 0, 0, 0 | **931 of 952** (median 8.3 ms) |
+
+Qt's swaps took 7 to 8 ms (each waits for the panel's vsync), so each Qt frame is one refresh. No
+abort, no Chromium `FATAL`, no GPU fault. Chromium's draw and swap took 0.25 ms (median) per frame. The
+same scripted flings scrolled 7927 px instead of 3904: each scripted touch event returns when the next
+frame is out, so at 120 Hz the script's finger moved faster and its flings started faster; it says
+nothing about scrolling physics.
+
+So Morph's pages now scroll and animate at the panel's 120 Hz, one Chromium frame per refresh.
+
+Into the image (the maintainer's decision, 2026-12-03): built on this computer, not kept in git.
+`tools/build-rootfs.sh` takes `out/qtwebengine/libQt6WebEngineCore.so.6.10.2` (stopping with "run
+tools/qtwebengine/build.sh" when it is missing) and stops if the root filesystem's packaged library is
+not `b0ba2bcc...`, the build the patches and the installed resource packs belong to.
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -3306,6 +3392,44 @@ Android build.
   development mode (`giuliac-usb-dev`) took over; the USB network is back at `10.15.19.82`. Morph,
   launched once with only the scene-graph log on: "Animation Driver: using vsync: 8.33 ms", no
   plugin fallback, no abort.
+- 2026-12-03: items 19 and 20, Qt WebEngine rebuilt from the installed package's source
+  (`tools/qtwebengine/`, patches 0001 and 0002): Chromium's frame timer at the screen's rate. Live (the
+  library bind-mounted from tmpfs while one Morph ran, then removed): BeginFrame every 8333 us, the
+  page at 120.0 frames a second, 98 % of Qt's frames one refresh apart (41 % before), no abort, no GPU
+  fault. The library (`117d855c...`) is in `out/qtwebengine/`, built locally (not in git);
+  `tools/build-rootfs.sh` puts it in the image and stops if it is missing or the packaged library
+  changes.
+- 2026-12-03: image `70992933...` (`ubuntu.img`; `userdata-ut.img` `ad657157...`): the `54951bbe...`
+  image's contents with Qt WebEngine's core library `117d855c...` (root's, mode 644; the `.so.6` link
+  unchanged); the Qt 6 plugin `677ac933...`, the Qt 5 plugin `a4c48278...`, `qtwebengine-gpu.sh`
+  `493c2931...`, Mir `7768ed43...`, qtmir's server library `735ab781...`, the QML plugin
+  `2ac27622...`, `Shell.qml` `5fe42c34...`, Xwayland `dd538515...` and the resource packs unchanged.
+  To check after its reboot: Morph and Notes (Qt 5 WebEngine, not changed) open pages; Morph's page
+  at 120 frames a second; no abort, no GPU fault. Sent over ssh on the USB network (`10.15.19.82`).
+  Installed (2026-12-03): the image's files in place (Qt WebEngine's core library `117d855c...`), no
+  bind mount, Lomiri on the image's Mir and qtmir with no restart, X11 on `:0`, the session's Chromium
+  flags with `--display=none`, no GPU fault, no new kind of error against the previous boot; failed
+  units: `console-setup.service` as before. Morph, opened by the maintainer, running on the new library
+  with its four `QtWebEngineProcess` children, no abort, no Chromium `FATAL`, no core dump.
+  Measured (2026-12-03, three runs of the scroll test, the library from the image): Chromium's
+  BeginFrame every 8333 us in each, the page's frames 107.1, 109.8 and 110.1 a second (median 8.3 ms;
+  95 to 123 of about 1050 intervals one refresh late), against 120.0 with no late frame in the tmpfs
+  test. The late frames are the page's own: 15 to 32 main-thread frames over 8 ms, all painting
+  (`ProxyMain::BeginMainFrame` median 1.4 to 1.95 ms against 0.96 ms in the tmpfs test), with no
+  page faults (0 to 4 major faults per process) and the CPUs 95 % idle. Sampled in the third run: the
+  renderer's main thread on the small cores (0, 1) and the middle ones (5, 6), and every cluster at
+  or near its lowest clock (medians 556, 614, 499 and 672 MHz against maxima of 2266 to 3302): 1 to 2
+  ms of work every 8.3 ms is too little load for WALT to raise the clocks, so painting a new section
+  sometimes misses the refresh. Not the library's doing (the tmpfs test ran the same file); the CPU
+  clocks while scrolling are a separate item (Android raises them on touch through its power HAL,
+  which nothing does here; scripted DevTools input would not reach it either).
+  Found: adbd crashed (SIGSEGV, 15:36:00) during one of the test's adb calls; systemd restarted it,
+  but its USB function was unmounted on the way, the gadget detached from the USB controller (`UDC`
+  empty, "USB_STATE=DISCONNECTED"), and the new adbd waits for a bind that does not come ("timed out
+  while waiting for FUNCTIONFS_BIND"), with usb-moded still reporting `giuliac_dev`. adb and the USB
+  network were gone; the test finished over Wi-Fi (ssh on port 22, the same host key). A replug of the
+  cable (the maintainer) brought the gadget back, in usb-moded's `rndis_adb` mode (tethering, the phone
+  at `10.42.0.1`). Why adbd crashed is not known yet.
 
 ## Sources
 

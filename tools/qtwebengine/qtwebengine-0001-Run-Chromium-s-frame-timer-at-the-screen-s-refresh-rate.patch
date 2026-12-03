@@ -1,0 +1,71 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:30:00 -0500
+Subject: [PATCH] Run Chromium's frame timer at the screen's refresh rate
+
+Each web view's Chromium compositor paces its frames with a synthetic
+timer (viz's DelayBasedBeginFrameSource). Nothing in Qt WebEngine gives
+it the screen's vsync parameters: Qt draws the frames, and the output
+device reports swaps without an interval, so the timer keeps Chromium's
+60 Hz default whatever the screen runs at. On a 120 Hz panel the page
+then animates and scrolls at 60 frames a second, and its frames drift
+against the panel's, so Qt shows them 1, 2 or 3 refresh periods apart.
+
+Give the view's compositor the window's screen refresh rate
+(QScreen::refreshRate()) whenever its screen information is updated, and
+update it when the window's screen or that screen's rate changes.
+
+Measured on the OnePlus Ace 5 (Ubuntu Touch 24.04-2.x, panel at 120 Hz,
+Morph): the page's frames came every 16.67 ms; Qt's render loop showed
+them 1, 2, 3 or 4 refresh periods apart.
+---
+ src/core/render_widget_host_view_qt.cpp               |  9 +++++++++
+ src/core/render_widget_host_view_qt_delegate_item.cpp | 13 +++++++++++++
+ 2 files changed, 22 insertions(+)
+
+--- a/src/core/render_widget_host_view_qt.cpp
++++ b/src/core/render_widget_host_view_qt.cpp
+@@ -959,6 +959,15 @@
+     if (!window)
+         return false;
+ 
++    // Chromium's frame timer at the screen's refresh rate. Nothing reports vsync to Chromium's
++    // display here (Qt draws its frames), so its timer otherwise stays at the 60 Hz default
++    // whatever the screen runs at, and its frames drift against a faster panel's.
++    if (QScreen *qscreen = window->screen()) {
++        const qreal rate = qscreen->refreshRate();
++        if (rate >= 1.0 && rate <= 1000.0)
++            m_uiCompositor->SetDisplayVSyncParameters(base::TimeTicks(), base::Seconds(1.0 / rate));
++    }
++
+     display::ScreenInfos newScreenInfos = screenInfosFromQtForUpdate(window->screen());
+ 
+     // We always want to use the scale from our current window
+--- a/src/core/render_widget_host_view_qt_delegate_item.cpp
++++ b/src/core/render_widget_host_view_qt_delegate_item.cpp
+@@ -10,6 +10,7 @@
+ #include <QtCore/qthread.h>
+ #include <QtGui/qevent.h>
+ #include <QtGui/qguiapplication.h>
++#include <QtGui/qscreen.h>
+ #include <QtGui/qwindow.h>
+ #include <QtQuick/qsgimagenode.h>
+ #include <rhi/qrhi.h>
+@@ -352,6 +353,18 @@
+                                                &RenderWidgetHostViewQtDelegateItem::onAfterFrameEnd,
+                                                Qt::DirectConnection));
+             m_windowConnections.append(connect(value.window, SIGNAL(xChanged(int)), SLOT(onWindowPosChanged())));
++            // The screen's refresh rate is Chromium's frame rate (updateScreenInfo()): polish again
++            // when the window's screen, or its rate, changes
++            if (QScreen *screen = value.window->screen())
++                m_windowConnections.append(connect(screen, &QScreen::refreshRateChanged, this,
++                                                   [this] { polish(); }));
++            m_windowConnections.append(connect(value.window, &QWindow::screenChanged, this,
++                                               [this](QScreen *screen) {
++                if (screen)
++                    m_windowConnections.append(connect(screen, &QScreen::refreshRateChanged, this,
++                                                       [this] { polish(); }));
++                polish();
++            }));
+             m_windowConnections.append(
+                     connect(value.window, SIGNAL(yChanged(int)), SLOT(onWindowPosChanged())));
+             m_windowConnections.append(connect(
