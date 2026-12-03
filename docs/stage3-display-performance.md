@@ -2707,6 +2707,72 @@ A window that sets `_NET_WM_STATE` FULLSCREEN before mapping (the probe's `prest
 fullscreen at 2780x1264 too. UTDeck's ask 2 (Mir restoring fullscreen after the shell) is not needed.
 In image `5006d032...` the same day.
 
+### Items 19 and 20: Morph closing at its first page (2026-12-03)
+
+Morph (Qt 6 WebEngine 6.10.2, Chromium 140) showed its home page for a moment and closed, every start
+(10 of 10 on image `5006d032...`). It last worked on 2026-12-01, before Xwayland had DRI3. Chromium
+stopped itself on purpose (`skia_output_surface_impl.cc:1272`, exit by SIGTRAP): it could not make a
+Skia surface in BGRA (`color_type=6`, no GL format for it).
+
+**Cause: `c761e81`, image `612d5204...`.** Lomiri gives every app `DISPLAY=:0`, as it did before, and
+Chromium inside Qt WebEngine opens that display at start whatever Qt's platform plugin is. Qt WebEngine
+then picks its X11 pixmap path (`NativePixmapSupportType::kX11Pixmap`) when the X server has both DRI3
+and GLX (`NativePixmapEGLX11Binding::CanImportNativeGLXPixmap()`). Ubuntu's Xwayland ran with `-shm`
+and had no DRI3, so Chromium fell through to UBports' own path: GPU buffers allocated with gralloc and
+read through `EGL_ANDROID_image_native_buffer` ("Using EGL_ANDROID_image_native_buffer path (libhybris
+gralloc)"). The port's Xwayland offers DRI3 for X11 games, so Chromium took the X11 path, which asks for
+BGRA and needs the EGL driver to read X pixmaps; the Android driver does neither. Nothing in Mir, qtmir
+or Lomiri took part.
+
+Live (session environment changed in memory only, then restored; Morph started from ssh, with
+`qt.webengine.compositor` logging):
+
+| | `DISPLAY=:0` (as shipped) | no `DISPLAY` |
+| --- | --- | --- |
+| Native pixmap type | `X11Pixmap` | `None` |
+| Buffers | (none: abort) | RGBA_8888, gralloc, read as `EGL_NATIVE_BUFFER_ANDROID` |
+| Morph | closed after the first frame | runs, loads and scrolls |
+
+**Fix: `patches/lxc-android-config/0001`**, applied by `build-rootfs.sh` to lxc-android-config's
+`/etc/profile.d/qtwebengine-gpu.sh` (the file that sets `QTWEBENGINE_CHROMIUM_FLAGS`; `lightdm-session`
+reads `/etc/profile`, which reads `profile.d`, and the session's environment comes from it). It adds
+`--display=none`, Chromium's switch for the X display to open. "none" is no display name, so the
+connection fails the way it does with no `DISPLAY` (Chromium logs "X connection error received." and
+goes on) and the gralloc path is kept. Only Qt WebEngine reads that variable: X11 programs keep
+`DISPLAY` and DRI3. A second file in `profile.d` would have depended on the order bash's glob sorts in
+under the session's locale, so the packaged file is patched instead, without fuzz. Rejected: taking
+`DISPLAY` from the session (X11 apps started from Lomiri need it), Xwayland without DRI3 or GLX (UTDeck's
+GPU path), `QTWEBENGINE_FORCE_USE_GBM=0` (a debugging switch that turns off more than the X11 path).
+
+Live (the patched flags set in the session's environment in memory, `DISPLAY` kept at `:0`, then
+restored): Morph "Native Pixmap Support Type: None", RGBA gralloc buffers, pages loaded and scrolled
+(the maintainer); Notes' note page (Qt 5 WebEngine, `import QtWebEngine 1.7`) worked before and with
+the flag; no abort, no crash, no GPU fault.
+
+**Morph's smoothness, measured on the way** (Chromium's remote debugging on `127.0.0.1:9222` through an
+ssh tunnel, a long local test page, six touch flings, a Chromium trace; Qt's render-loop log):
+
+- Chromium is nearly idle: about 0.8 ms of the page's main thread and 0.4 ms of drawing and swapping
+  per frame; GPU rasterization and compositing on (ANGLE on the Adreno's GLES driver). All 624 frame
+  intervals 16.7 ms, none late.
+- Chromium paces itself with a free-running 60 Hz timer (`DelayBasedBeginFrameSource`, 16666 us), not
+  the panel's vsync. Morph's Qt 6 also takes the panel for 60 Hz ("Animation Driver: using vsync: 16.67
+  ms"): Morph loads the packaged Qt 6 `ubuntumirclient` plugin (`qtubuntu-qt6`), and the refresh rate
+  fix of item 3 went into the Qt 5 one only. Qt WebEngine passes Qt's rate on to Chromium as the
+  display's frequency (`desktop_screen_qt.cpp`); whether that reaches Chromium's timer is not known.
+- Morph's window shows those frames on the panel's 120 Hz vsync, and the two clocks drift. Of 307
+  frame gaps during the flings, 170 were 2 refresh periods (8.33 ms each), 71 were 1, 61 were 3 and 5
+  were 4. The motion judders though nothing counts as dropped.
+- Video is decoded in software only (FFmpeg, libvpx, dav1d; `video_decode: disabled_software`), and
+  keeps up: 1080p60 H.264 1 frame dropped of 662, VP9 and AV1 0 of 720, 4K60 VP9 3 of 720 (about one
+  core of decoding, a quarter core of Chromium's GPU thread copying frames). The phone's decoder
+  (`msm_vidc`, `/dev/video32`) is not used.
+- So a faster Chromium would not help; Chromium's frames started by Qt Quick's own frame loop would
+  (a change in Qt WebEngine's `src/core`, so a rebuild of UBports' package, Chromium included). Before
+  that: the Qt 6 plugin with item 3's patch, which also gives Morph's own animations their real speed.
+- Found: DevTools' `Input.synthesizeScrollGesture` crashed Morph (SIGSEGV); touch events sent through
+  `Input.dispatchTouchEvent` did not.
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -3150,6 +3216,21 @@ Android build.
   daily timers, which ran because the boot crossed midnight and fail every midnight on the read-only
   root (they did on 2026-12-02 too: "Read-only file system", and no `/var/log/syslog` to rotate); no
   other new kind of error.
+- 2026-12-03: items 19 and 20, Morph closing at its first page since image `612d5204...`: Chromium in
+  Qt WebEngine took its X11 pixmap path from Xwayland's DRI3 and aborted. `patches/lxc-android-config/0001`
+  adds `--display=none` to `QTWEBENGINE_CHROMIUM_FLAGS`. Live (the session's environment in memory,
+  restored): Morph runs on UBports' gralloc path with `DISPLAY=:0`, Notes' Qt 5 WebEngine page as
+  before, no GPU fault. Morph's smoothness measured: Chromium idle, its free-running 60 Hz timer
+  against the 120 Hz panel makes the judder; Morph's Qt 6 plugin reports 60 Hz.
+- 2026-12-03: image `cddddcbf...` (`ubuntu.img`): the `5006d032...` image's contents with
+  `/etc/profile.d/qtwebengine-gpu.sh` patched (`patches/lxc-android-config/0001`, `493c2931...`, root's,
+  mode 644); Mir `7768ed43...`, qtmir's server library `735ab781...`, the QML plugin `2ac27622...`,
+  `Shell.qml` `5fe42c34...` and Xwayland `dd538515...` unchanged. Sent over ssh on the USB network
+  (adb had gone offline at a USB suspend at 02:28 and not come back; the reboot brought it back).
+  Installed (2026-12-03): boot clean (no new kind of error against the previous boot;
+  `console-setup.service` fails as before), the session's `QTWEBENGINE_CHROMIUM_FLAGS` ending in
+  `--display=none` with `DISPLAY=:0`, Lomiri on the image's Mir and qtmir with no bind mount, X11 on
+  `:0`, no GPU fault. Morph works (the maintainer); its start this boot without an abort.
 
 ## Sources
 

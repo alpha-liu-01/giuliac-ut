@@ -127,6 +127,15 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$BTCONF" >"$OUT/main.conf"
 patch --fuzz=0 -s -o "$GEN/$BTCONF" "$OUT/main.conf" "$ROOT"/patches/bluez/0001-*.patch
 chmod 644 "$GEN/$BTCONF"
 rm -f "$OUT/main.conf"
+# Qt WebEngine's Chromium flags with --display=none, so Chromium does not take its X11 pixmap
+# path from Xwayland's DRI3 and abort at the first page (Morph; docs/stage3-display-performance.md,
+# items 19 and 20); lxc-android-config's own file, no fuzz
+QWGPU=etc/profile.d/qtwebengine-gpu.sh
+mkdir -p "$GEN/$(dirname "$QWGPU")"
+tar -xzf "$ROOTFS_TAR" -O "./$QWGPU" >"$OUT/qtwebengine-gpu.sh"
+patch --fuzz=0 -s -o "$GEN/$QWGPU" "$OUT/qtwebengine-gpu.sh" "$ROOT"/patches/lxc-android-config/0001-*.patch
+chmod 644 "$GEN/$QWGPU"
+rm -f "$OUT/qtwebengine-gpu.sh"
 # System Settings > Brightness with the refresh rate slider (overlay's /usr/share/giuliac/settings/,
 # docs/stage3-display-performance.md, item 3), from the root filesystem's own page; no fuzz
 LSSBRIGHT=usr/share/lomiri-system-settings/qml-plugins/brightness/PageComponent.qml

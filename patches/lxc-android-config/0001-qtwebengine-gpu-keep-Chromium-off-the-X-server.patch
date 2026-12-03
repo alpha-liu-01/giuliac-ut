@@ -1,0 +1,41 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:30:00 -0500
+Subject: [PATCH] qtwebengine-gpu: keep Chromium off the X server
+
+Qt WebEngine's Chromium opens the X display named by DISPLAY, which Lomiri
+sets for every app, and picks its X11 pixmap path (NativePixmapSupportType
+kX11Pixmap) whenever the X server offers both DRI3 and GLX. On the OnePlus
+Ace 5 (giuliac), Xwayland has a hybris backend with DRI3 for X11 games, so
+Chromium took that path, asked for a BGRA surface that Skia cannot make on
+the Android EGL driver, and aborted on purpose right after the first frame
+(skia_output_surface_impl.cc, SIGTRAP): Morph showed its home page for a
+moment and closed. The path cannot work there anyway: the driver cannot read
+X pixmaps.
+
+Pass --display=none (Chromium's X11 display switch). "none" is no display
+name, so the X connection fails as it does with no DISPLAY, and Chromium
+keeps UBports' gralloc path (EGL_ANDROID_image_native_buffer), as it did
+before Xwayland had DRI3. Only Qt WebEngine reads this variable; X11 programs
+keep DISPLAY.
+---
+--- a/etc/profile.d/qtwebengine-gpu.sh
++++ b/etc/profile.d/qtwebengine-gpu.sh
+@@ -3,6 +3,12 @@
+ 
+ DISABLED_FEATURES="--disable-features=WebAuth,WebAuthentication"
+ 
++# Keep Chromium off the X server: Xwayland offers DRI3 (GPU buffers shared with
++# X clients) on this device, so Chromium would take its X11 pixmap path, which
++# the Android EGL driver cannot use, and abort at the first page. "none" is no
++# display name, so Chromium's X connection fails and it keeps the gralloc path.
++X11_FEATURES="--display=none"
++
+ # Set some baseline performance optimizations
+ GPU_FEATURES="--enable-gpu-rasterization"
+ 
+@@ -27,4 +33,4 @@
+     fi
+ fi
+ 
+-export QTWEBENGINE_CHROMIUM_FLAGS="$GPU_FEATURES $MEDIA_FEATURES $DISABLED_FEATURES"
++export QTWEBENGINE_CHROMIUM_FLAGS="$GPU_FEATURES $MEDIA_FEATURES $DISABLED_FEATURES $X11_FEATURES"
