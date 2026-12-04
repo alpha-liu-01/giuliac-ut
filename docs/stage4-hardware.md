@@ -26,7 +26,7 @@ From stage 2 and the maintainer:
 | **Charging** | charging indicator, battery percentage; time estimates fixed (UPower patch) (item 9); no offline charging mode (the phone boots on a charger, as on ColorOS) |
 | Wi-Fi | working (ssh over Wi-Fi); stays connected with the screen off (Wake-on-WLAN) (item 11) |
 | **Suspend** | the phone suspends with the screen off, Wi-Fi and Bluetooth on, and wakes for traffic (item 11) |
-| USB | networking, ssh and adb (`giuliac_dev`, development images); MTP untested |
+| USB | networking, ssh and adb (`giuliac_dev`, development images); MTP and MTP with adb (item 18, 2026-12-04) |
 | Storage | userdata grown to the whole partition (stage 2) |
 | **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound and ringback, SMS, MMS (Wi-Fi on or off) work (item 1); other call audio routes, SIM 2 open |
 | **Bluetooth** | adapter, toggle, flight mode, earbuds (media) and keyboard work (item 2); call audio over Bluetooth: item 3 |
@@ -52,6 +52,8 @@ From stage 2 and the maintainer:
 8. The alert slider, IR, NFC.
 9. Charging: battery percentage, offline charging (read only, never configured).
 10. Power: deep sleep, battery life, thermal profiles; AppArmor.
+
+Items 11 to 17 were added as they came up; item 18 (MTP) on 2026-12-04.
 
 ## 1. Baseband
 
@@ -2784,6 +2786,99 @@ To check after the next image: the library from boot, the recording rate, a call
 does not use this source, but the microphone is the same), the Voice Recorder, and the game with its
 voice chat (the maintainer).
 
+## 18. MTP: the phone's files on a computer (2026-12-04)
+
+The maintainer, while preparing the first public alpha: MTP was missed; back to stage 4 to fix it.
+MTP (Media Transfer Protocol) is how a computer's file manager browses a phone's files over USB.
+The status table had "MTP untested", and `90-device-specific-config.ini` hid the MTP modes and set
+the default USB mode to "charging only", so a computer saw no files at all.
+
+### What is seen
+
+- Ubuntu Touch's `mtp-server` (a user service, started and stopped by
+  `mtp-server-usb-moded-watcher` when usb-moded enters or leaves `mtp` or `mtp_adb`) speaks MTP
+  through one file, `/dev/mtp_usb`. That file comes from Android's old kernel gadget function
+  `f_mtp`.
+- This GKI 6.1 kernel has no `f_mtp`: Google removed it from its common kernels after 4.9, and Android
+  runs MTP over FunctionFS (`CONFIG_USB_F_FS=y`, which the kernel has) with its own userspace
+  server. UBports' other GKI ports have the same gap; the Pixel 6a port hides the MTP modes, which
+  this port copied.
+- usb-moded itself is ready: UBports' `10-ubports-defaults.ini` sets the default mode `mtp` and
+  `function_mtp = mtp.mtp`, a configfs function named `mtp`. This usb-moded can also run MTP over
+  FunctionFS (Sailfish OS's way, `ffs.mtp` mounted at `/dev/mtp` for Sailfish's `buteo-mtp`), but
+  UBports' `mtp-server` cannot speak FunctionFS.
+- `mtp-server` offers storage only while the phone is unlocked: it follows Lomiri's greeter ("device
+  was unlocked, adding storage"), so MTP as the default mode exposes nothing on the lock screen.
+- `/dev/mtp_usb` gets `root:plugdev 0660` from Ubuntu Touch's own `85-android.rules`, and `phablet`
+  is in `plugdev`. halium-gki's `70-qcom-common.rules` names a group `mtp` that does not exist; the
+  later rule wins, and udev logged nothing about it.
+
+Two ways to fix it: give the kernel an `f_mtp` again (as a module, so `boot.img` stays as it is), or
+teach `mtp-server` FunctionFS (Android's `MtpFfsHandle`). The first is smaller and keeps UBports'
+`mtp-server` and usb-moded configuration as they are; a UBports forum post reports the same for
+another Halium 16 port on GKI 6.1 (`function_mtp = mtp.gs0`). Chosen: the module.
+
+### The module: Qualcomm's `f_mtp` on 6.1
+
+- Source: Qualcomm's `drivers/usb/gadget/function/f_mtp.c` and `include/uapi/linux/usb/f_mtp.h`
+  from msm-4.19 (CodeLinaro `clo/la/kernel/msm-4.19`, branch `kernel.lnx.4.19.r20-rel` at
+  `87ebecca`, 2022-11-01), the newest Qualcomm kernel that still carries it (LineageOS's 5.4 and
+  later Qualcomm kernels do not). Google's own last copy is from 4.9. The copies in OnePlus's and
+  Xiaomi's sm8250 kernels are the same file with the OEM's changes; Qualcomm's is the base here.
+  Kept unchanged in `kernel/mtp/`.
+- The port, `kernel/mtp/0001-usb-gadget-f_mtp-build-for-Linux-6.1-as-an-external-module.patch`:
+  - `vfs_read()` and `vfs_write()` on kernel buffers no longer work in 6.1 (`set_fs()` is gone):
+    `kernel_read()` and `kernel_write()` instead;
+  - a negative transfer length is refused (as later Android kernels do);
+  - the debug log goes to the kernel's debug messages, as Qualcomm's IPC log is a vendor module;
+  - removed: the debugfs transfer statistics, the 32-bit ioctls (`mtp-server` is 64-bit), the
+    ChipIdea limit (6.1's gadget has no `is_chipidea`), the exported MTP/PTP helpers (no `f_ptp`).
+- Every symbol it needs is exported by this kernel (`usb_function_register`, `config_ep_by_speed`,
+  `usb_os_desc_prepare_interf_dir`, `kernel_read` and the others; the kernel does not trim unused
+  exports). `tools/build-mtp.sh` builds it as `ntsync.ko` is built: an external module against
+  `out/kernel`, no warnings allowed (the kernel builds with `CONFIG_WERROR`), the vermagic checked,
+  debug info stripped, signed with the build's key. `usb_f_mtp.ko` `8eaf3312...`, 49 KB; the build
+  gives the same bytes again.
+- Loaded at boot by `giuliac-mtp.service` (in `usb-moded.service.wants`), before usb-moded, which
+  makes its `mtp.mtp` function as it starts. Loading only registers the function.
+- `90-device-specific-config.ini`: the MTP modes allowed and no longer hidden, and no `mode=` line, so
+  UBports' default `mtp` applies; `overlay-devel`'s `91-giuliac-devel.ini` allows them too.
+  Development images still switch to `giuliac_dev` when the session starts.
+
+### Live test (2026-12-04, with the maintainer's OK)
+
+The module loaded from `/home/phablet`, the two usb-moded files as tmpfs copies bind-mounted over the
+image's, usb-moded restarted (`tools/phone-debug/mtp-test.sh`). The test ran over Wi-Fi, since MTP
+mode ends the `giuliac_dev` USB network. From the computer, `tools/phone-debug/mtp-host-test.py`
+(ctypes over the computer's own libmtp, so no MTP tools to install) opened a session, listed the
+storage, sent a file of random data to `Documents`, read it back, compared and deleted it.
+
+| Test | Result |
+| --- | --- |
+| Module load, usb-moded restart | `mtp.mtp` made; `/dev/mtp_usb` `root:plugdev 0660` |
+| `mtp` mode | the computer sees `1209:0002` "OnePlus Ace 5", interface `MTP`; `mtp-server` started |
+| Session | model `PKG110`; one storage, 215.4 GiB (25.8 free); Documents, Music, Videos, Pictures, Downloads |
+| 4 MiB, 64 MiB, 1 GiB | identical after the round trip; to the phone 34 to 38 MiB/s, from it 28 to 30 MiB/s |
+| `mtp_adb` mode | interfaces `MTP` and `ADB Interface`; `adb shell` works; 16 MiB identical |
+| Kernel log | no oops or BUG line |
+
+- The link was USB 2.0 (480 Mbit/s, this computer's port), so the rates are about the cable's limit.
+- `mtp-server` exits when the computer ends its session (its read gets an I/O error as the gadget
+  goes offline) and systemd starts it again (`Restart=always`); one restart per session, as it is
+  made to work.
+- The first run failed by the test client's fault: it asked libmtp for its "unknown" file type before
+  `LIBMTP_Init()`, got 0, which is a folder, so `mtp-server` made a folder and then refused the data
+  ("Expected SendObjectInfo before SendObject"). It exited, and each restart read the rest of that
+  transfer as malformed requests until systemd's start limit. The stray folder was removed, the client
+  fixed (type 45, "Unknown filetype", read after `LIBMTP_Init()`), and a fresh `mtp-server` worked from
+  the next mode switch.
+- After the test: `giuliac_dev` again, the image's files, no tmpfs left; the module stays loaded until
+  the next reboot.
+
+To check after the next image: `giuliac-mtp.service` loaded before usb-moded; a computer's file manager
+(GNOME Files, Dolphin, Windows Explorer) sees the phone with the screen unlocked and nothing while it is
+locked; copying in both directions; a development image still on `giuliac_dev`.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -2961,3 +3056,16 @@ voice chat (the maintainer).
   the gaps 0 to 2, 40 rounds of format changes and suspends without a fault.
 - 2026-11-28: image `e527a0f0...`: item 17's reader thread from boot (`droid-source-rd`, realtime), boot
   clean; the recording 100.0 to 100.4 % at 44.1 kHz, 48 kHz and 11025 Hz.
+- 2026-12-04: item 18 (MTP), found missing before the first public alpha: Qualcomm's `f_mtp` ported to 6.1
+  as an external module (`usb_f_mtp.ko` `8eaf3312...`), loaded before usb-moded; the MTP modes allowed
+  again, with UBports' default `mtp`. Live: 4 MiB to 1 GiB round trips identical, `mtp_adb` with adb,
+  no kernel error.
+- 2026-12-04: development image with item 18: `ubuntu.img` `9422ecb5...`, `userdata-ut.img` `c28a8a07...`
+  (read back from it: `usb_f_mtp.ko` `8eaf3312...`, `giuliac-mtp.service` linked in
+  `usb-moded.service.wants`, both usb-moded files); sent over USB (checksum checked on the phone).
+- 2026-12-04: installed (a boot at 00:26): the module, its unit, both usb-moded files, Xwayland and Mir
+  read back from the phone the same as the image; `giuliac-mtp.service` done at 2.7 s, usb-moded started
+  at 5.6 s and made `mtp.mtp`; `console-setup` the only failed unit; no error kind that the boot before
+  did not have; no GPU fault. The maintainer chose MTP in System Settings (it was on USB tethering):
+  that turned developer mode off, as a mode without adb does, and turning it on again gave `mtp_adb`;
+  MTP worked from the maintainer's computer.

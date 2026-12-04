@@ -4,15 +4,20 @@
 #   out/rootfs/userdata-ut.img  ext4 for the userdata partition, with ubuntu.img at its root
 #                               (UBports' "legacy" layout; the Halium initramfs grows it to the
 #                               whole partition on the first boot)
+# A release build writes the same two files to out/rootfs-release/ instead, so that
+# tools/update-rootfs.sh (which sends out/rootfs/ubuntu.img) never sends a release image to the
+# development phone, which would lose sudo without the passcode and the development USB mode.
 # The steps follow UBports' system-image order: root filesystem, Halium image, device tarball
 # (halium-gki's overlay, then ours), the libhybris packages (as the Pixel 6a port), then the
-# variant files (devel: adb without authorization, ssh key, kernel messages in the journal).
+# variant files (devel only: overlay-devel/, which has adb without authorization, sudo without the
+# passcode and the giuliac_dev USB mode, then this computer's ssh key, and in userdata-ut.img the
+# flag that selects that USB mode; docs/stage5-release.md).
 # Usage: sh tools/build-rootfs.sh [devel|release]   (default devel)
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$ROOT/third_party
 VARIANT=${1:-devel}
-OUT=$ROOT/out/rootfs
+case "$VARIANT" in release) OUT=$ROOT/out/rootfs-release ;; *) OUT=$ROOT/out/rootfs ;; esac
 TREE=$OUT/tree
 ROOTFS_TAR=$T/rootfs/ubuntu-touch-android9plus-rootfs-arm64.tar.gz
 HALIUM_TAR=$T/rootfs/halium_halium_arm64.tar.xz
@@ -248,6 +253,11 @@ chmod 644 "$GEN/usr/lib/modules/giuliac/hci_vhci.ko"
 # built and signed by tools/build-ntsync.sh against the same kernel build. Loaded at every boot by
 # giuliac-ntsync.service, once the session is up, with a guard against a boot loop.
 OUT="$GEN/usr/lib/modules/giuliac" sh "$ROOT/tools/build-ntsync.sh" >/dev/null
+# usb_f_mtp.ko, the MTP gadget function behind /dev/mtp_usb and usb-moded's MTP modes
+# (docs/stage4-hardware.md, item 18): Qualcomm's f_mtp ported to 6.1, built and signed by
+# tools/build-mtp.sh against the same kernel build. Loaded at every boot by giuliac-mtp.service,
+# before usb-moded.
+OUT="$GEN/usr/lib/modules/giuliac" sh "$ROOT/tools/build-mtp.sh" >/dev/null
 # bluetooth.ko with kernel/bluetooth/*.patch (bonded game controllers no longer drop 5 s after
 # they reconnect: docs/stage4-hardware.md, item 16), in place of the stock system_dlkm one
 # through the Halium overlay (a file bind on /android/system_dlkm, which the container's
@@ -374,6 +384,24 @@ for dir in "$ROOT/overlay/system" "$GEN"; do
 		case "$mode" in *[2367][0-7]|*[2367]) echo "group/other-writable in ubuntu.img: /${f#./} ($mode)" >&2; exit 1 ;; esac
 	done
 done
+# Release images: none of the development files. A file the root filesystem also has (such as
+# /etc/default/adbd) may be there, with the root filesystem's own content.
+if [ "$VARIANT" = release ]; then
+	(cd "$ROOT/overlay-devel/system" && find . ! -type d) | while read -r f; do
+		if $DEBUGFS -R "cat /${f#./}" "$OUT/ubuntu.img" 2>/dev/null | cmp -s - "$ROOT/overlay-devel/system/$f"; then
+			echo "development file in a release ubuntu.img: /${f#./}" >&2
+			exit 1
+		fi
+	done
+	for f in /etc/ssh/authorized_keys.d/phablet /etc/sudoers.d/90-giuliac-devel \
+		/usr/lib/systemd/system/giuliac-usb-dev.service; do
+		if has "$f"; then
+			echo "development file in a release ubuntu.img: $f" >&2
+			exit 1
+		fi
+	done
+	echo "release: no development files in ubuntu.img"
+fi
 $DEBUGFS -R "stat /var/lib/lxc/android/android-rootfs.img" "$OUT/ubuntu.img" 2>/dev/null | sed -n 's/.*\(User: .*\)/\1/p' | head -1
 /usr/sbin/dumpe2fs -h "$OUT/ubuntu.img" 2>/dev/null | grep -E '^(Filesystem features|Block count|Free blocks)'
 

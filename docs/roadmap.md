@@ -281,6 +281,9 @@ Waydroid, AppArmor mediation, long-run tests (battery, no reboot).
 
 Done when: someone else can install and update the port from published instructions.
 
+**Started 2026-12-03** ([stage5-release.md](stage5-release.md)) for the first public alpha:
+debugging features checked, and the first release build made.
+
 ### Stage 6: UTDeck and dolphin-ut on giuliac
 
 **Merged into stage 3 on 2026-11-27** (the maintainer;

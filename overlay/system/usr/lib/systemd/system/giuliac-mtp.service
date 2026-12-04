@@ -1,0 +1,18 @@
+[Unit]
+# The MTP gadget function (usb_f_mtp.ko, this kernel build's, tools/build-mtp.sh): usb-moded makes its
+# configfs function (mtp.mtp) when it starts, and mtp-server reads /dev/mtp_usb, so it is loaded
+# first (docs/stage4-hardware.md, item 18). Loading only registers the function; nothing runs until
+# a computer opens an MTP session.
+Description=Load the MTP gadget function for usb-moded
+DefaultDependencies=no
+After=local-fs.target
+Before=usb-moded.service
+ConditionPathExists=!/sys/module/usb_f_mtp
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/insmod /usr/lib/modules/giuliac/usb_f_mtp.ko
+
+[Install]
+WantedBy=usb-moded.service
