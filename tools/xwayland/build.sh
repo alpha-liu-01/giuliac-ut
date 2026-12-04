@@ -6,10 +6,11 @@
 # it is used only when Xwayland runs without -shm (device-info's XwaylandShm: false). They also
 # give X11 games lower resolutions without the compositor's wp_viewporter, which Mir lacks: modes
 # of the screen's shape, and a window in such a mode scaled to the output by Xwayland itself
-# (xwayland-0005).
+# (xwayland-0005); and a picture a game presents smaller than its fullscreen window scaled to the
+# window (xwayland-0006).
 # tools/build-rootfs.sh stops if the root filesystem's packaged Xwayland is not the build these
 # patches were made for. See docs/stage3-display-performance.md, items 19 and 20 (UTDeck's port
-# items P7 and P15).
+# items P7, P15 and P17).
 #
 #   sh tools/xwayland/build.sh                     patched, installed into the overlay
 #   OUT=/some/dir sh tools/xwayland/build.sh       patched, somewhere else (a live test)

@@ -2999,6 +2999,94 @@ game draws 3.5 million pixels and is flipped with no pass. UTDeck measures wheth
 In the overlay: Xwayland `e8593637...` and Mir `f83c989f...`, from `tools/xwayland/build.sh` and
 `tools/mir1/build.sh` run from clean sources: byte for byte the live-tested builds.
 
+### Items 19 and 20: P17, a picture smaller than its fullscreen window (2026-12-03)
+
+Asked from UTDeck (`stage6-port-items-for-giuliac-ut.md`, P17), after P15. Aperture Desk Job offered
+P15's four screen-shaped sizes, and at 1576x720 held 30 fps at 5.9 to 6.2 W (8 to 10 W at 2780x1264),
+but its picture showed 1:1 in the top left corner with black around it, in every display mode of the
+game, and a 16:9 size the same.
+
+**Why.** UTDeck read it on the Ace 5: the game's window stays `2780x1264+0+0` and fullscreen, with no
+`_XWAYLAND_RANDR_EMU_MONITOR_RECTS`, and Xwayland never logged a scaling line. Desk Job sets no RandR
+mode: it keeps a screen-sized window and only makes its Vulkan swapchain (the images it presents)
+smaller. Such a picture cannot be flipped (it is not the window's size), so Present copies it into the
+window at 0,0, 1:1. A game made for the Steam Deck can do this because gamescope, its compositor,
+scales a picture smaller than its window to the screen.
+
+**`xwayland-0006`** (`tools/xwayland/`), Xwayland only, on P15's scaling:
+1. **Noticing it.** At each Present that is copied rather than flipped (`xwl_present_execute`, before
+   `present_execute_copy`), Xwayland looks at the presented pixmap. A window is *content-scaled* when
+   it is a client's top-level window covering its output (at the output's position with its size,
+   which a fullscreen window is) and its last two copied Presents were pixmaps smaller than the window,
+   at offset 0,0. Once scaling, a Present of another smaller size is taken at once. Any other Present
+   ends it: one of the window's size, another offset, a window that no longer covers its output (also
+   checked when the window moves or is resized and when the output changes). A Present of part of the
+   picture (an update region smaller than the pixmap) neither starts nor ends it.
+2. **Scaling.** P15's path: buffers of the window's size (here the output's), filled once with opaque
+   black, RENDER's Composite with a bilinear filter and padded edges, reused after Lomiri releases them,
+   the whole buffer damaged, opaque for depth 24. The source rectangle is the presented size at 0,0 of
+   the window's pixmap (P15's is the whole window); the rest of the window's pixmap is not shown. Fitted
+   and centred with bars, filling the screen within 1 % of its shape, as P15. The code that fits and
+   sets the scaling is now shared by both. Logged as "XWAYLAND: scaling window 0x... presented WxH to
+   ..." (P15's says "from WxH").
+3. **Input unchanged.** The window really is the output's size, so pointer and touch stay in its
+   coordinates; the game maps them to its picture itself, as under gamescope.
+4. **Leaving it.** New buffers and the whole window damaged, as P15. `xwl_present_check_flip()` still
+   refuses every scaled window, so the first Present of the window's size is copied, ends the scaling,
+   and the next one flips.
+5. **P15 first:** a window in an emulated mode is scaled by its mode, and the content rule is not
+   looked at for it.
+
+**Live test** (`tools/phone-debug/xwayland-present-scale-test.sh`, new: only Xwayland bind-mounted over
+image `c64c9b22...`'s from a tmpfs, Lomiri restarted once, the maintainer's OK; held sideways). The
+client, `tools/phone-debug/x11-present-scale-test.py` (new), does what Desk Job's swapchain does: a
+borderless screen-sized window made fullscreen, its frames allocated from `/dev/dma_heap/system` and
+given to the server with DRI3 `PixmapFromBuffers` (as Turnip's), three of the window's size and three of
+the asked size, each with stripes, a white frame, yellow corner squares and a magenta square moving
+across. It presents them at 30 a second: 2 s at the window's size, then the asked size, then 3 s at the
+window's size again, and counts Present's completion reports ("flip"; Xwayland reports a copy as
+"skip").
+
+| Run | Completed | Xwayland's line | Taps (window coordinates) | Seen (the maintainer) |
+| --- | --- | --- | --- | --- |
+| 2780x1264, 1576x720 for 30 s, 2780x1264 | 60 flip; 895 skip; 89 flip and 1 skip | "scaling window 0x400000 presented 1576x720 to 2780x1264 at 0,0 of 2780x1264", then "no longer scaling" | (none tapped) | filled the screen, right |
+| 2780x1264, 1920x1080 for 20 s, 2780x1264 | 60 flip; 596 skip; 89 flip and 1 skip | "... presented 1920x1080 to 2247x1264 at 266,0 of 2780x1264", then "no longer scaling" | the picture's corners 302,39; 339,1197; 2461,1228; 2537,36; the bars 159,659 and 2607,654 | centred with bars left and right, right |
+
+The taps arrive in the screen-sized window's coordinates (the picture spans 266 to 2513 across), as
+asked. P15 checked again on the same Xwayland (`x11-mode-test.py`, 1576x720 for 10 s): "scaling window
+... from 1576x720", taps mapped into the 1576x720 window (45,34; 62,697; 1543,694; 1551,48), the window
+back at 2780x1264 after it. No GPU fault in any run.
+
+**Not tested yet:** Desk Job itself (UTDeck's run: its journal line, the picture, the numbers against
+2780x1264). A Vulkan client's swapchain smaller than its window may also get `VK_SUBOPTIMAL_KHR` from
+Mesa's X11 code; that is the game's to handle (Desk Job already presents so).
+
+**The cost while scaled** is P15's: Present's copy of the picture into the window (1.1 million pixels at
+1576x720) and the scale (3.5 million), against a flip at 2780x1264.
+
+**Desk Job, read on the phone the same evening** (read only, the game running at 1576x720 on the test
+Xwayland, borderless fullscreen: `game/steampal/cfg/video.txt` has `coop_fullscreen` 1, `fullscreen` 0;
+"steampal" is Valve's name for the Steam Deck). Still drawn 1:1 in the top left corner, and no scaling
+line. A read-only watcher (Present's completion and idle reports on the game's window, each idle pixmap's
+size read with `GetGeometry`) showed why: the game presents **six swapchain images of 2780x1264**, the
+window's size, and every one is flipped (90 of 90 in 3 s). The swapchain is not smaller; the game draws its
+1576x720 picture into the top left of window-sized images. So P17's rule, which looks for pixmaps smaller
+than the window, never sees one. The cause is in Vulkan's X11 surface, in UTDeck's Mesa 26.3
+(`wsi_common_x11.c`, `x11_surface_get_capabilities`): it reports `currentExtent`, `minImageExtent` and
+`maxImageExtent` all equal to the window's size, so the only swapchain a game may make is the window's
+size, and Mesa makes its images at the size asked (`chain->extent = pCreateInfo->imageExtent`). Desk Job
+apparently clamps its own size to that range and keeps drawing at its own resolution (P14's write faults
+were the same habit: 2780x1264 drawn into 1192-row images). Mesa's Wayland surface instead reports an
+undefined `currentExtent` and `minImageExtent` 1x1, so the program picks the size, and gamescope on the
+Steam Deck lets a game's swapchain be smaller than its window too, then scales it. The game's SDL (2.x, in
+`game/bin/linuxsteamrt64`) has no Xwayland case and changes no mode in borderless fullscreen, so P15 does
+not apply either. What would reach it: UTDeck's Mesa, on Xwayland, reporting the extents as its Wayland
+surface does (`minImageExtent` 1x1, at most the window's size), so the game can make a 1576x720 swapchain,
+which P17 then scales. Not tried yet.
+
+In the overlay: Xwayland `91156847...`, from `tools/xwayland/build.sh` run from clean sources with
+`xwayland-0001` to `0006`: the live-tested build.
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -3545,6 +3633,29 @@ Android build.
   the Bluetooth adapter and its paired devices, at the moment bluetoothd started (17:49:35) while
   PulseAudio was already asking it for them; a start-up race, with PulseAudio and its Bluetooth
   modules running and Bluetooth active afterwards. Unrelated to P15.
+- 2026-12-03: items 19 and 20, P17 (asked from UTDeck): a picture smaller than its fullscreen window.
+  Desk Job sets no RandR mode at its lower sizes; it presents a smaller swapchain into its screen-sized
+  window, which Present copied 1:1 into the top left corner. Xwayland (`xwayland-0006`, `91156847...`)
+  now scales such a picture to the window with P15's scaling (two copied Presents smaller than a window
+  covering its output, at 0,0, start it; a Present of the window's size ends it and flips again); input
+  stays in the window's coordinates. Live (Xwayland bind-mounted over image `c64c9b22...`'s, one Lomiri
+  restart, `x11-present-scale-test.py` with DRI3 frames): 1576x720 filled the screen, 1920x1080 with bars
+  of 266 pixels, flips before and after; P15's RandR path unchanged; no GPU fault. In the overlay; the
+  bind mount stays until the next reboot (the maintainer's choice).
+- 2026-12-03: image `8bdc2a4e...` (`ubuntu.img`; `userdata-ut.img` `f9f1f2eb...`): the `c64c9b22...`
+  image's contents with Xwayland `91156847...` (`xwayland-0001` to `0006`, root's, mode 755); Mir
+  `f83c989f...`, qtmir's server library `735ab781...` and Qt WebEngine's core library `117d855c...`
+  unchanged. To check after its reboot: no bind mount left, Xwayland on `:0` from the image's file,
+  `x11-present-scale-test.py` scaling 1576x720 ("presented 1576x720" in Lomiri's journal), no GPU fault.
+  Sent over ssh on the USB network, at `10.15.19.82`, port 8022 (the development mode), its checksum
+  checked on the phone.
+  Installed (2026-12-03, a boot at 19:42): Xwayland `91156847...` from the image, Mir `f83c989f...` and
+  qtmir's server library `735ab781...` as before, no bind mount left. Xwayland started on `:0` (without
+  `-shm`) from the image's file at the first client; the resolution list, read upright, 22 modes as after
+  `c64c9b22...`. `x11-present-scale-test.py`, held sideways (the maintainer's OK): 60 flips, then 299
+  copies at 1576x720 scaled ("presented 1576x720 to 2780x1264 at 0,0"), then 1 copy and 89 flips; taps in
+  the screen-sized window's coordinates. No GPU fault. Failed units: `console-setup.service` only. No new
+  kind of error against the six boots before. The USB network at `10.15.19.82` in the development mode.
 
 ## Sources
 
