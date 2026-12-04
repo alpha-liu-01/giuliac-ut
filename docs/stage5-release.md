@@ -131,3 +131,19 @@ it replaces the set of 2026-12-03.
   `91-giuliac-devel.ini`; `ADBD_SECURE=1`; `userdata-ut.img` holds `lost+found` and `ubuntu.img` only.
 - Not booted yet, like the set before it; the checks listed above still apply, with USB in MTP mode
   and the phone's files shown on a computer only while it is unlocked.
+
+## v0.1.0-alpha.1 published (2026-12-04)
+
+The release set with MTP, published as a GitHub pre-release on the maintainer's request, tag
+`v0.1.0-alpha.1` on commit `975a622` (the tree the set was built from). The repository is private, so
+for now only its collaborators see it.
+
+- One archive, `giuliac-ut-v0.1.0-alpha.1.tar.xz` (763,925,376 bytes, `xz -9`; SHA-256 `ca538d1c...`,
+  also as `giuliac-ut-v0.1.0-alpha.1.tar.xz.sha256`): a folder `giuliac-ut-v0.1.0-alpha.1/` with
+  `boot.img`, `init_boot.img`, `userdata-ut.img` and `SHA256SUMS`. The userdata image is stored as a
+  plain file, not a sparse one, so that 7-Zip on Windows unpacks it correctly; its zeros cost almost
+  nothing compressed.
+- Checked before the upload: `xz -t`, and each image unpacked from the archive matched `SHA256SUMS`.
+  After it: GitHub's digest of the uploaded archive and a fresh download both `ca538d1c...`.
+- The release text says that this release image has not been booted yet.
+- `INSTALL.md` now describes the archive (unpack, then check); that edit came after the tag.

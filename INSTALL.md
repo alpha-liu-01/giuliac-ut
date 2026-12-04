@@ -1,6 +1,6 @@
 # Installing Ubuntu Touch on the OnePlus Ace 5 (giuliac)
 
-Last updated 2026-12-03, for the first public alpha.
+Last updated 2026-12-04, for the first public alpha (v0.1.0-alpha.1).
 
 > **This erases everything on the phone.** Back up your photos, messages and files first. Installing
 > an alpha release of an unofficial port carries some risk: follow the steps in order, and stop if a
@@ -30,7 +30,8 @@ Last updated 2026-12-03, for the first public alpha.
   crDroid releases (12.13, 12.14, 13.x) change them.
 - A computer with a recent version of Android's **platform tools** (`adb` and `fastboot`), and a
   USB-C cable.
-- The release files, from this repository's Releases page:
+- The release archive from this repository's Releases page, `giuliac-ut-<version>.tar.xz` (about
+  730 MiB), and 9 GiB of free disk space to unpack it. It holds:
 
   | File | Size | Goes to |
   | --- | --- | --- |
@@ -47,15 +48,20 @@ In crDroid, open Settings > About phone and check:
 
 If it shows another version, install crDroid 12.12 first.
 
-## 2. Check the downloaded files
+## 2. Unpack and check the files
 
-In the folder with the release files, on Linux or macOS:
+On Linux or macOS (on Windows, 7-Zip unpacks `.tar.xz` in two steps):
 
 ```sh
+sha256sum -c giuliac-ut-<version>.tar.xz.sha256   # the archive, if you downloaded its checksum
+tar -xJf giuliac-ut-<version>.tar.xz
+cd giuliac-ut-<version>
 sha256sum -c SHA256SUMS
 ```
 
-Every file must say `OK`. If one does not, download it again.
+(On macOS without `sha256sum`, use `shasum -a 256 -c` instead.) Every file must say `OK`. If one
+does not, download the archive again. Run the `fastboot`
+commands below from this folder.
 
 ## 3. Start the bootloader and check the slot
 
