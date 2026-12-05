@@ -141,6 +141,15 @@ tar -xzf "$ROOTFS_TAR" -O "./$QWGPU" >"$OUT/qtwebengine-gpu.sh"
 patch --fuzz=0 -s -o "$GEN/$QWGPU" "$OUT/qtwebengine-gpu.sh" "$ROOT"/patches/lxc-android-config/0001-*.patch
 chmod 644 "$GEN/$QWGPU"
 rm -f "$OUT/qtwebengine-gpu.sh"
+# /etc/environment with libhybris' static TLS setting, for the PAM sessions that get it nowhere else:
+# adb shell 'command' (adbd-pam-session) and ssh with a command (docs/utcapture-port-items.md,
+# item C2); no package's file, no fuzz
+ENVF=etc/environment
+mkdir -p "$GEN/$(dirname "$ENVF")"
+tar -xzf "$ROOTFS_TAR" -O "./$ENVF" >"$OUT/environment"
+patch --fuzz=0 -s -o "$GEN/$ENVF" "$OUT/environment" "$ROOT"/patches/environment/0001-*.patch
+chmod 644 "$GEN/$ENVF"
+rm -f "$OUT/environment"
 # System Settings > Brightness with the refresh rate slider (overlay's /usr/share/giuliac/settings/,
 # docs/stage3-display-performance.md, item 3), from the root filesystem's own page; no fuzz
 LSSBRIGHT=usr/share/lomiri-system-settings/qml-plugins/brightness/PageComponent.qml

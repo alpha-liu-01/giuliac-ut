@@ -1,0 +1,26 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:45:00 -0500
+Subject: [PATCH] environment: static TLS for libhybris in every PAM session
+
+libhybris needs glibc.rtld.optional_static_tls=4096 (its linker and the
+Android libraries use static TLS). lxc-android-config sets it for
+systemd's system and user managers and, in /etc/profile.d, for login
+shells. A command run with adb shell 'command' gets neither: adbd starts
+it through adbd-pam-session, whose PAM session reads only
+/etc/security/pam_env.conf and /etc/environment, and no login shell runs.
+So every libhybris program failed there with "cannot allocate memory in
+static TLS block". The same holds for ssh with a command.
+
+Set it in /etc/environment, which pam_env reads for every PAM session
+(adbd, sshd, login, LightDM, sudo) and which Ubuntu also hands to the
+systemd user manager (/usr/lib/environment.d/99-environment.conf); the
+value is the one already set everywhere else.
+---
+--- a/etc/environment
++++ b/etc/environment
+@@ -1 +1,5 @@
+ PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
++# Static TLS for libhybris, as systemd's managers and login shells get it from lxc-android-config,
++# for the PAM sessions that read this file and nothing else: adb shell 'command', ssh with a command
++# (giuliac, docs/utcapture-port-items.md, item C2)
++GLIBC_TUNABLES="glibc.rtld.optional_static_tls=4096"

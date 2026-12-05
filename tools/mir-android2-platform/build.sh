@@ -10,7 +10,8 @@
 #
 # mir-android2-platform at the commit the packaged 1.8.0~20260320103600.20~72f96d2 was built from
 # (72f96d2), plus mir-android2-platform-*.patch (the display configuration read again when the
-# refresh rate changes), cross-built for Ubuntu 24.04 arm64 against the UBports 24.04-2.x libraries
+# refresh rate changes; one EGLImage per buffer and display, so screen capture sessions no longer
+# leak GPU memory, docs/utcapture-port-items.md, item C1), cross-built for Ubuntu 24.04 arm64 against the UBports 24.04-2.x libraries
 # in Docker (no root, no qemu), as stone-ut's tools/upstream/build-mir-android2-platform.sh.
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)

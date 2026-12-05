@@ -1,0 +1,126 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:30:00 -0500
+Subject: [PATCH] compositor: release a screencast session's GL context after each capture
+
+A screencast session's renderer made the session's GL context current on the IPC thread that
+created the session, and every capture left it current on the thread that ran it. Nothing released
+it. When the session ended, its renderer and display buffer freed their GL objects and the context
+was destroyed, but the driver defers destroying a context that a thread still has current, so the
+session's GPU memory was never given back: its depth renderbuffer (2 bytes a pixel of the capture
+size) and the context's own state. With the nested shell's EGLImages (mir-android2-platform's
+mga::Buffer), the system compositor of the OnePlus Ace 5 refused every new session with
+EGL_BAD_ALLOC after 30 to 60 sessions, until it was restarted.
+
+Make the context current only for the time of a capture, release it after (also when the capture
+throws), and release it once the session is set up. The teardown order is written out in the
+destructor: the renderer, then the display buffer, each with the context current, then the context.
+
+ScreencastDisplayBuffer::bind() and set_renderbuffer_size() attached the colour texture and the
+depth buffer to whichever framebuffer was bound, which was the session's own only because it stayed
+bound in the context between captures. release_current() binds the framebuffer that was bound
+before, so both now bind the session's framebuffer first. A capture also has its context current
+before set_renderbuffer_size(), which runs before the renderer makes the context current.
+
+Tested on the OnePlus Ace 5 (SM8650, Ubuntu Touch 24.04-2.x), with mir-android2-platform's fix for
+the EGLImages: over 69 sessions, ended normally, with SIGTERM, with SIGKILL and as --query, the
+system compositor held the depth buffers and context memory of at most two sessions at any time
+(the same amount after 20 sessions as after 60; once, two minutes after the last session, none at
+all). Before, it kept every session's. All sessions started, and the captures show the screen.
+---
+--- a/src/server/compositor/compositing_screencast.cpp
++++ b/src/server/compositor/compositing_screencast.cpp
+@@ -90,15 +90,28 @@
+         scene->register_compositor(this);
+         if (virtual_output)
+             virtual_output->enable();
++
++        // The renderer made the session's GL context current on this thread; leave it current on
++        // none (see capture()).
++        display_buffer->release_current();
+     }
+     ~ScreencastSessionContext()
+     {
+         scene->unregister_compositor(this);
++
++        // In this order, on whichever thread drops the session: the renderer frees its programs
++        // and textures with the session's context current, then the display buffer frees its
++        // texture, depth buffer and framebuffer the same way, releases the context and destroys
++        // it. As no thread keeps the context current between captures, it can be made current
++        // here and is destroyed at once.
++        display_buffer_compositor.reset();
++        display_buffer.reset();
+     }
+ 
+     std::shared_ptr<mg::Buffer> capture()
+     {
+         std::lock_guard<decltype(mutex)> lk(mutex);
++        CurrentContext const current{*display_buffer};
+         if (queue_size != display_buffer->renderbuffer_size())
+             display_buffer->set_renderbuffer_size(queue_size);
+ 
+@@ -116,6 +129,7 @@
+     void capture(std::shared_ptr<mg::Buffer> const& buffer)
+     {
+         std::lock_guard<decltype(mutex)> lk(mutex);
++        CurrentContext const current{*display_buffer};
+         if (buffer->size() != display_buffer->renderbuffer_size())
+             display_buffer->set_renderbuffer_size(buffer->size());
+        
+@@ -147,6 +161,29 @@
+     }
+ 
+ private:
++    // The session's GL context is current only while a capture runs, and released after it, also
++    // when the capture fails. Captures run on whichever IPC thread got the request; a context left
++    // current on one of them stays current there after the session is gone, and the driver defers
++    // destroying a context until no thread has it current, so the session's GPU memory (its depth
++    // buffer, the context's own state) was never freed. It also gives set_renderbuffer_size() the
++    // current context it needs before the renderer makes one current.
++    struct CurrentContext
++    {
++        explicit CurrentContext(ScreencastDisplayBuffer& display_buffer)
++            : display_buffer{display_buffer}
++        {
++            display_buffer.make_current();
++        }
++        ~CurrentContext()
++        {
++            display_buffer.release_current();
++        }
++        CurrentContext(CurrentContext const&) = delete;
++        CurrentContext& operator=(CurrentContext const&) = delete;
++
++        ScreencastDisplayBuffer& display_buffer;
++    };
++
+     std::mutex mutex;
+     std::shared_ptr<Scene> const scene;
+     QueueingSchedule free_queue;
+--- a/src/server/compositor/screencast_display_buffer.cpp
++++ b/src/server/compositor/screencast_display_buffer.cpp
+@@ -136,6 +136,9 @@
+         current_buffer = free_queue.next_buffer();
+ 
+     auto texture_target = as_texture_target(current_buffer.get());
++    // Our framebuffer first: the attachment below goes to whichever framebuffer is bound, and
++    // release_current() binds the one that was bound before.
++    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+     glBindTexture(GL_TEXTURE_2D, color_tex);
+     texture_target->bind_for_write();
+     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+@@ -143,7 +146,6 @@
+ 
+     auto const buf_size = current_buffer->size();
+ 
+-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+     glViewport(0, 0, buf_size.width.as_uint32_t(), buf_size.height.as_uint32_t());
+ }
+ 
+@@ -212,6 +214,7 @@
+     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16,
+                           size.width.as_uint32_t(),
+                           size.height.as_uint32_t());
++    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                               GL_RENDERBUFFER, depth_buffer);
+ 

@@ -75,6 +75,8 @@ Sizes are changed lines in the patch. "Applies" is against the branch named, on 
 | No log line on every subsurface frame | `tools/mir1/` 0001 | mir1 packaging (24.04-2.x) | applies (no commits since our version); Mir 2 not checked | 4 |
 | A refresh rate change reaches a still screen (the composer's refresh request); its 1.5 s guard fixed a black screen after wake that the patch itself caused | `tools/mir-android2-platform/` 0002 | mir-android2-platform (24.04-2.x) | applies on top of 0001; part of the refresh rate stack (corrected 2026-12-04, see Done) | 36 |
 | Mir follows a live refresh rate change | `tools/mir-android2-platform/` 0001 | mir-android2-platform (24.04-2.x) | applies | 65 |
+| Screen capture sessions no longer leak the system compositor's GPU memory (every capture failed after 30 to 60 sessions; UTCapture's C1, added 2026-12-04) | `tools/mir-android2-platform/` 0003, `tools/mir1/` 0006 | mir-android2-platform (main and 24.04-2.x, both still at `72f96d2`); mir1 packaging (24.04-2.x, still at `5e637dbb`) | both apply; tested live; Mir 2 not checked | 23, 38 |
+| libhybris programs run with `adb shell 'command'` or ssh with a command (UTCapture's C2, added 2026-12-04) | `patches/environment/` 0001 | lxc-android-config or adbd's packaging (neither can ship `/etc/environment`, which no package owns; a `pam_env` line in adbd's PAM files would do) | not offered; tested live | 4 |
 | Qt apps animate at the panel's real rate | `tools/qtubuntu/` 0001 | qtubuntu (main) | applies (file unchanged since our version) | 15 |
 | Web views at the panel's rate | `tools/qtwebengine/` 0001 | qt6-webengine packaging (ubports/latest) | not checked (now 6.11.3) | 21 |
 | Refresh rate slider in System Settings | `patches/lomiri-system-settings/` 0001 | lomiri-system-settings (main, 24.04-2.x) | applies to main; needs a device service behind it (D) | 7 |
@@ -191,6 +193,12 @@ entry. Read from the release image first: lxc-android-config's own `hybris-stati
 `glibc.rtld.optional_static_tls=4096` for login shells, system services and user services. Not yet in
 an image; the next boot check should see Lomiri, the Android services and libhybris programs start as
 before.
+
+Boot check (2026-12-04, the image installed at 22:18):
+- The three files are absent.
+- systemd's manager has `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096` from lxc-android-config.
+- Lomiri, the vendor composer and `mirscreencast` (a libhybris client) run.
+- **Done.**
 
 ### The qtmir merge requests (finding 2, first order item 1)
 

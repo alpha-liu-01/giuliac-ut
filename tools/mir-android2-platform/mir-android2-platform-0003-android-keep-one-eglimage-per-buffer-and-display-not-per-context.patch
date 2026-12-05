@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:00:00 -0500
+Subject: [PATCH] android: keep one EGLImage per buffer and display, not per
+ context
+
+mga::Buffer kept the EGLImage it binds in a map keyed by the current
+EGLDisplay and EGLContext, and destroyed the images only with the
+buffer. Every new GL context that binds a long-lived buffer therefore
+added one more image, kept until the buffer dies, and the map also kept
+the entries of contexts already destroyed.
+
+Each screencast session makes a GL context of its own (a
+ScreencastDisplayBuffer), and its renderer binds every buffer it
+composites. In the system compositor those include the nested shell's
+frame buffers, which live as long as the shell. So every screencast
+session left one image per such buffer behind, about 13.8 MB of GPU
+memory a session on the OnePlus Ace 5 (SM8650, Adreno 750), until new
+sessions failed with EGL_BAD_ALLOC after 30 to 60 of them.
+
+An EGLImage belongs to its display (EGL_KHR_image_base): it is created
+here with EGL_NO_CONTEXT, and any context of that display can bind it.
+Key the map by the display alone, so a buffer has one image per display
+however many contexts bind it.
+
+Tested on the OnePlus Ace 5 (SM8650, Ubuntu Touch 24.04-2.x), with a
+fix in Mir for the rest of the leak: the system compositor's EGLImage
+memory stayed the same, to the byte, over 69 screencast sessions, where
+it had grown by 14.2 MB a session; the captures show the screen.
+---
+ src/platforms/android/server/buffer.cpp | 17 ++++++-----------
+ src/platforms/android/server/buffer.h   |  6 ++++--
+ 2 files changed, 10 insertions(+), 13 deletions(-)
+
+diff --git a/src/platforms/android/server/buffer.cpp b/src/platforms/android/server/buffer.cpp
+index 2ccab2c..54bb2f2 100644
+--- a/src/platforms/android/server/buffer.cpp
++++ b/src/platforms/android/server/buffer.cpp
+@@ -60,8 +60,7 @@ mga::Buffer::~Buffer()
+ {
+     for(auto& it : egl_image_map)
+     {
+-        EGLDisplay disp = it.first.first;
+-        egl_extensions->eglDestroyImageKHR(disp, it.second);
++        egl_extensions->eglDestroyImageKHR(it.first, it.second);
+     }
+ }
+ 
+@@ -106,13 +105,9 @@ void mga::Buffer::do_bind(std::unique_lock<std::mutex> const&)
+ {
+     native_buffer->ensure_available_for(mga::BufferAccess::read);
+ 
+-    DispContextPair current
+-    {
+-        eglGetCurrentDisplay(),
+-        eglGetCurrentContext()
+-    };
++    EGLDisplay const current_display = eglGetCurrentDisplay();
+ 
+-    if (current.first == EGL_NO_DISPLAY)
++    if (current_display == EGL_NO_DISPLAY)
+     {
+         BOOST_THROW_EXCEPTION(std::runtime_error("cannot bind buffer to texture without EGL context"));
+     }
+@@ -124,18 +119,18 @@ void mga::Buffer::do_bind(std::unique_lock<std::mutex> const&)
+     };
+ 
+     EGLImageKHR image;
+-    auto it = egl_image_map.find(current);
++    auto it = egl_image_map.find(current_display);
+     if (it == egl_image_map.end())
+     {
+         image = egl_extensions->eglCreateImageKHR(
+-                    current.first, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
++                    current_display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
+                     native_buffer->anwb(), image_attrs);
+ 
+         if (image == EGL_NO_IMAGE_KHR)
+         {
+             BOOST_THROW_EXCEPTION(mg::egl_error("error binding buffer to texture"));
+         }
+-        egl_image_map[current] = image;
++        egl_image_map[current_display] = image;
+     }
+     else /* already had it in map */
+     {
+diff --git a/src/platforms/android/server/buffer.h b/src/platforms/android/server/buffer.h
+index e3b9d1d..477d1ef 100644
+--- a/src/platforms/android/server/buffer.h
++++ b/src/platforms/android/server/buffer.h
+@@ -124,8 +124,10 @@ private:
+     void secure_for_render(std::unique_lock<std::mutex> const&);
+     std::shared_ptr<HybrisGralloc> hybris_gralloc;
+ 
+-    typedef std::pair<EGLDisplay, EGLContext> DispContextPair;
+-    std::map<DispContextPair,EGLImageKHR> egl_image_map;
++    /* One image per display: an EGLImage belongs to its display, not to the
++     * context that was current when it was made, and any context of that
++     * display can bind it. */
++    std::map<EGLDisplay,EGLImageKHR> egl_image_map;
+ 
+     std::mutex mutable content_lock;
+     std::shared_ptr<android::NativeBuffer> native_buffer;
+-- 
+2.53.0
+

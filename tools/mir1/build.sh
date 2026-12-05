@@ -9,7 +9,9 @@
 # mir1-0002; and a landscape X screen while Lomiri shows landscape, with screen-sized X11 windows
 # made fullscreen; UTDeck's P7 follow-up; mir1-0003; the state an X11 client asks for while its
 # window is mapped kept; UTDeck's P14; mir1-0004; a fullscreen X11 window kept at the size of its
-# client's emulated mode, a game's lower resolution; UTDeck's P15; mir1-0005).
+# client's emulated mode, a game's lower resolution; UTDeck's P15; mir1-0005). Also a screen capture
+# session's GL context released after each capture, so the system compositor frees the session's GPU
+# memory when it ends (docs/utcapture-port-items.md, item C1; UTCapture; mir1-0006).
 #
 #   sh tools/mir1/build.sh                          patched, installed into the overlay
 #   OUT=/some/dir sh tools/mir1/build.sh            patched, somewhere else (a live test)
