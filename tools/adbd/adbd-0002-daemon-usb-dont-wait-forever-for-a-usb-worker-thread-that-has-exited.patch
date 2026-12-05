@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:40:00 -0500
+Subject: [PATCH] daemon/usb: don't wait forever for a USB worker thread that
+ has exited
+
+When the host goes away (the cable is unplugged, the computer
+suspends), the monitor thread gets FUNCTIONFS_DISABLE and stops the
+worker thread: StopWorker() interrupts it with SIGUSR1 every 100 ms
+until pthread_kill(worker, 0) returns ESRCH, then joins it. Bionic
+returns ESRCH once a thread has exited. glibc 2.34 and later returns 0
+for a thread that has exited and not been joined yet, so on Ubuntu
+the loop never ends: the monitor thread sends signals forever, the
+connection's destructor waits to join it, and adbd never opens its
+FunctionFS endpoints again. adb stays gone after every
+unplug, until adbd is restarted (a USB mode change does that).
+
+Let the worker thread say when it has exited (a flag set by a scope
+guard on all of its return paths), and interrupt it until then.
+
+Tested on the OnePlus Ace 5 (Ubuntu Touch 24.04-2.x, glibc 2.39): with
+the cable unplugged, a build without this patch (StopWorker() as
+packaged) stopped in this loop: no worker thread left, the monitor
+thread sleeping in StopWorker(), the main thread waiting in the
+destructor. With this patch adbd opened its endpoints again at once,
+every time (two unplugs, and the gadget unbound by hand).
+---
+ daemon/usb.cpp | 17 +++++++----------
+ 1 file changed, 7 insertions(+), 10 deletions(-)
+
+diff --git a/daemon/usb.cpp b/daemon/usb.cpp
+index 3699031..d8bb704 100644
+--- a/daemon/usb.cpp
++++ b/daemon/usb.cpp
+@@ -43,6 +43,7 @@
+ #include <android-base/logging.h>
+ #include <android-base/macros.h>
+ #include <android-base/parsebool.h>
++#include <android-base/scopeguard.h>
+ #include "fake_base.h"
+ #include <android-base/thread_annotations.h>
+ 
+@@ -403,6 +404,7 @@ struct UsbFfsConnection : public Connection {
+         CHECK(!worker_started_);
+         worker_started_ = true;
+         worker_thread_ = std::thread([this]() {
++            auto mark_exited = android::base::make_scope_guard([this]() { worker_exited_ = true; });
+             adb_thread_setname("UsbFfs-worker");
+             LOG(INFO) << "UsbFfs-worker thread spawned";
+ 
+@@ -435,8 +437,11 @@ struct UsbFfsConnection : public Connection {
+             return;
+         }
+ 
++        // Interrupt the worker until it has exited. The worker says when it has: glibc's
++        // pthread_kill (2.34 and later) returns 0, not ESRCH, for a thread that has exited and
++        // not been joined yet, so asking pthread_kill would wait here forever.
+         pthread_t worker_thread_handle = worker_thread_.native_handle();
+-        while (true) {
++        while (!worker_exited_) {
+             int rc = pthread_kill(worker_thread_handle, kInterruptionSignal);
+             if (rc != 0) {
+                 LOG(ERROR) << "failed to send interruption signal to worker: " << strerror(rc);
+@@ -444,15 +449,6 @@ struct UsbFfsConnection : public Connection {
+             }
+ 
+             std::this_thread::sleep_for(100ms);
+-
+-            rc = pthread_kill(worker_thread_handle, 0);
+-            if (rc == 0) {
+-                continue;
+-            } else if (rc == ESRCH) {
+-                break;
+-            } else {
+-                LOG(ERROR) << "failed to send interruption signal to worker: " << strerror(rc);
+-            }
+         }
+ 
+         worker_thread_.join();
+@@ -709,6 +705,7 @@ struct UsbFfsConnection : public Connection {
+ 
+     bool worker_started_;
+     std::thread worker_thread_;
++    std::atomic<bool> worker_exited_ = false;
+ 
+     std::atomic<bool> stopped_;
+     std::promise<void> destruction_notifier_;

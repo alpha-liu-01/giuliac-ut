@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 14:30:00 -0500
+Subject: [PATCH] services: keep the sync service's PAM handle until its
+ session is closed
+
+start_pam_session() ended the PAM handle (pam_end) on every path, also
+after the session had opened, and returned the freed handle. When the
+sync service (adb push, adb pull) finished, service_bootstrap_func()
+called pam_setcred() and pam_close_session() on it: a use after free in
+a thread of adbd's own process. Linux-PAM finds no handlers in the freed
+handle and loads its configuration into it again, writing to memory that
+is in use elsewhere by then. adbd segfaults now and then a moment after
+a file sync (or its heap is left damaged), and the session's close never
+runs (no "session closed" in the journal).
+
+Return the handle only when the session is open, and end it in the
+caller after closing the session, in the order adbd-pam-session uses:
+pam_setcred(PAM_DELETE_CRED), pam_close_session(), pam_end(). Also start
+username as NULL: the first error path freed it uninitialized.
+
+When adbd dies, the kernel closes its FunctionFS endpoint 0 and unbinds
+the whole USB gadget, so MTP and USB networking go too, and nothing
+binds it again until the USB mode changes.
+
+Tested on the OnePlus Ace 5 (Ubuntu Touch 24.04-2.x): 300 pushes and 100
+pulls with this patch, no crash, and every one of the 403 sessions
+opened was also closed; the packaged build closed none of its 461.
+The crash itself did not come on demand (420 syncs into /tmp without
+one); it came six times in two days of normal use, a moment after a
+sync each time.
+---
+ services.cpp | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/services.cpp b/services.cpp
+index d1339d6..6e77cff 100644
+--- a/services.cpp
++++ b/services.cpp
+@@ -66,7 +66,7 @@ pam_handle_t* start_pam_session() {
+     gid_t gid;
+     char *tty_tmp, *tty = NULL;
+     const void *item;
+-    char* username;
++    char* username = NULL;
+     pam_handle_t *pamh = NULL;
+     int pam_ret = PAM_SUCCESS;
+     struct pam_conv conv = { 0 };
+@@ -150,6 +150,11 @@ pam_handle_t* start_pam_session() {
+     	goto out;
+     }
+ 
++    // The session stays open while the service runs: the caller closes it and ends the handle.
++    free(tty);
++    free(username);
++    return pamh;
++
+ out:
+     free(tty);
+     free(username);
+@@ -157,7 +162,7 @@ out:
+         pam_end(pamh, pam_ret);
+     }
+ 
+-    return pamh;
++    return nullptr;
+ }
+ 
+ void service_bootstrap_func(std::string service_name, std::function<void(unique_fd)> func,
+@@ -172,7 +177,8 @@ void service_bootstrap_func(std::string service_name, std::function<void(unique_
+ 
+     if (with_pam && pamh) {
+        pam_setcred(pamh, PAM_DELETE_CRED);
+-       pam_close_session(pamh, 0);
++       const int pam_ret = pam_close_session(pamh, 0);
++       pam_end(pamh, pam_ret);
+     }
+ }
+ 

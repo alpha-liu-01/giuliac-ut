@@ -26,7 +26,7 @@ From stage 2 and the maintainer:
 | **Charging** | charging indicator, battery percentage; time estimates fixed (UPower patch) (item 9); no offline charging mode (the phone boots on a charger, as on ColorOS) |
 | Wi-Fi | working (ssh over Wi-Fi); stays connected with the screen off (Wake-on-WLAN) (item 11) |
 | **Suspend** | the phone suspends with the screen off, Wi-Fi and Bluetooth on, and wakes for traffic (item 11) |
-| USB | networking, ssh and adb (`giuliac_dev`, development images); MTP and MTP with adb (item 18, 2026-12-04) |
+| USB | networking, ssh and adb (`giuliac_dev`, development images); MTP and MTP with adb (item 18, 2026-12-04); back by itself after an unplug or an adbd crash (item 19, 2026-12-05, live test) |
 | Storage | userdata grown to the whole partition (stage 2) |
 | **Baseband** | modems, IMEIs, SIM, 5G data, VoLTE calls with sound and ringback, SMS, MMS (Wi-Fi on or off) work (item 1); other call audio routes, SIM 2 open |
 | **Bluetooth** | adapter, toggle, flight mode, earbuds (media) and keyboard work (item 2); call audio over Bluetooth: item 3 |
@@ -53,7 +53,8 @@ From stage 2 and the maintainer:
 9. Charging: battery percentage, offline charging (read only, never configured).
 10. Power: deep sleep, battery life, thermal profiles; AppArmor.
 
-Items 11 to 17 were added as they came up; item 18 (MTP) on 2026-12-04.
+Items 11 to 17 were added as they came up; item 18 (MTP) on 2026-12-04; item 19 (USB lost until a
+mode change) on 2026-12-05.
 
 ## 1. Baseband
 
@@ -2879,6 +2880,152 @@ To check after the next image: `giuliac-mtp.service` loaded before usb-moded; a 
 (GNOME Files, Dolphin, Windows Explorer) sees the phone with the screen unlocked and nothing while it is
 locked; copying in both directions; a development image still on `giuliac_dev`.
 
+## 19. adb, MTP and USB tethering lost until the USB mode is changed (2026-12-05)
+
+The maintainer: the phone often drops off adb, and MTP and USB tethering go with it. Unplugging the
+cable and plugging it in again does not help; switching to another USB mode in System Settings and
+back does. The image was `32343f48...` (C1 and C2 of `docs/utcapture-port-items.md`).
+
+Terms used here:
+- The *gadget* is the USB device the phone shows a computer: a set of functions (adb, MTP, RNDIS
+  networking) under `/sys/kernel/config/usb_gadget/g1`. Writing the controller's name
+  (`a600000.dwc3`) to its `UDC` file *binds* it to the USB controller, and only then does a computer
+  see the phone. usb-moded does this when it enters a mode.
+- adbd's function is *FunctionFS*: adbd itself opens `/dev/usb-ffs/adb/ep0` (endpoint 0, the control
+  endpoint), writes its descriptors there, and then gets events from the kernel on it: `BIND` (the
+  gadget is bound), `ENABLE` (a computer configured it), `DISABLE` (the computer went away).
+
+### What the journal showed
+
+Three faults, which together explain the report.
+
+1. **adbd crashes after a file sync.** Six segfaults (`adbd.service: Main process exited,
+   code=killed, status=11/SEGV`) in two boots, each about a second after a file sync (`adb push` or
+   `adb pull`) opened its PAM session (PAM is the Linux login framework; adbd opens a session for
+   the sync so that encrypted folders can be read). One came right after a directory push into
+   `/home/phablet`, which is the case stone's port noted and did not investigate (stone-ut
+   `docs/roadmap-release.md`, "adbd sometimes segfaults on `adb push`"). Not one of the 49 sessions
+   opened was logged as closed. The cause is in UBports' adbd patch
+   `0020-services-Run-file-sync-operations-in-a-fork-with-PAM.patch`: its `start_pam_session()`
+   ends the PAM handle (`pam_end`) on every path, also after the session opened, and returns the
+   freed handle; when the sync ends, adbd calls `pam_setcred()` and `pam_close_session()` on it, in a
+   thread of its own process. Linux-PAM finds no handlers in the freed handle and loads its
+   configuration into it again, writing into memory that is in use elsewhere by then.
+2. **When adbd dies, the whole gadget is unbound, and nothing binds it again.** The kernel closes
+   adbd's endpoint 0 and unbinds the gadget (FunctionFS does this whenever endpoint 0 closes while
+   the gadget is bound): adb, MTP (`mtp-server`: "request read returned -1: Input/output error" at
+   the same moment) and RNDIS all go. systemd starts adbd again, adbd writes its descriptors and
+   waits for a bind ("timed out while waiting for FUNCTIONFS_BIND, trying again", 837 times in one
+   boot), but only usb-moded binds the gadget, and only when it changes mode. Hence the mode switch
+   as the only way back. On Android the USB gadget HAL (the vendor service that manages the gadget)
+   binds it again whenever adbd's endpoints are back; Ubuntu Touch has nothing in that role.
+3. **adbd stops for good after a disconnect.** At 13:11 the cable was unplugged: adbd got `DISABLE`,
+   began destroying its USB connection and never opened its endpoint again; at the replug USB
+   networking came back (the stuck adbd still held endpoint 0, so the gadget stayed bound) and adb
+   did not. Reproduced on purpose (14:15, with the maintainer unplugging), with adbd's threads read
+   from `/proc`: no worker thread left, the monitor thread sleeping in `StopWorker()`'s loop, the
+   main thread waiting in the connection's destructor for the monitor thread. `StopWorker()`
+   interrupts the worker every 100 ms until `pthread_kill(worker, 0)` returns `ESRCH`. Android's C
+   library returns `ESRCH` once a thread has exited; glibc 2.34 and later returns 0 for a thread that
+   has exited but has not been joined (checked on this computer's glibc 2.43; the phone has 2.39), so
+   the loop never ends. This is also item 1's "adbd got `FUNCTIONFS_ENABLE` and 14 ms later
+   `FUNCTIONFS_DISABLE` ... never got another enable" (2026-11-26).
+
+Also seen: usb-moded stayed in `rndis_adb`, with the gadget bound, while the cable was out (the "usb"
+supply read `online=0` and the Type-C partner was gone), so a replug resets nothing in usb-moded either.
+Not needed for the fix below; noted. (Corrected after the boot check: usb-moded does leave the mode,
+about 10 s after the unplug; the unplugs above were about 10 s or shorter.)
+
+### The fixes
+
+- **adbd, rebuilt with two patches** (`tools/adbd/build.sh`, the package's own source: Android's
+  `packages/modules/adb` at `android-14.0.0_r45` with UBports' `packaging/adbd` at `6391ffe9`,
+  cross-built with Clang as `debian/rules` does). The build without the patches has the same 436
+  dynamic symbols, needed libraries and runpath as the packaged `adbd` (`794973fa...`).
+  - `adbd-0001-services-keep-the-sync-services-pam-handle-until-its-session-is-closed.patch`: the
+    handle is returned only when the session is open, and ended after the session is closed
+    (`pam_setcred(PAM_DELETE_CRED)`, `pam_close_session()`, `pam_end()`, the order adbd-pam-session
+    uses). Also `username` starts as NULL, which the first error path freed uninitialized.
+  - `adbd-0002-daemon-usb-dont-wait-forever-for-a-usb-worker-thread-that-has-exited.patch`: the
+    worker thread sets a flag when it exits (a scope guard, so on every return path), and
+    `StopWorker()` interrupts it until the flag is set.
+  - `overlay/system/usr/bin/adbd` `6ecb71f9...` (built twice from the same patches, the same bytes);
+    `tools/build-rootfs.sh` stops if the root filesystem's adbd is not `794973fa...`.
+- **The gadget bound again by `usb-recheck.py`** (`giuliac-usb-recheck.service`, the watcher of item 1).
+  With 0002, adbd closes endpoint 0 at every disconnect and opens it again at once, as on Android, so
+  every unplug unbinds the gadget (seen in the second unplug test: RNDIS did not come back either).
+  The watcher now also follows the controller's `udc` change events, which come with every bind and
+  unbind, and binds the gadget again within 10 s when it is unbound, usb-moded is settled in a mode
+  whose configuration has adbd's function (`ffs.adb`), and adbd's endpoints are ready
+  (`/dev/usb-ffs/adb/ep1`). It leaves the gadget alone while usb-moded reports `busy`: during a mode
+  change usb-moded starts adbd before it links the mode's functions, and binds the gadget itself
+  afterwards. usb-moded writes the controller's name only when it differs from what is there
+  (`configfs_write_udc()`), so a bind by the watcher never makes its write fail. The same covers a
+  crash: the unbind's event, then adbd's restart, then the bind.
+
+A first version bound the gadget from an `ExecStartPost=` of adbd.service (when adbd starts outside a
+mode change). It worked for crashes and restarts, but not for a disconnect, where adbd does not
+restart; it was replaced by the watcher before it reached an image.
+
+### Live test (2026-12-05, with the maintainer's OK)
+
+Over SSH on the home network (Wi-Fi), so USB could drop without losing the phone. The adbd build and
+`usb-recheck.py` as tmpfs copies bind-mounted over the image's, `giuliac-usb-recheck` restarted, adbd
+restarted (`tools/phone-debug/adbd-usb-fix-test.sh`, which also records usb-moded's mode, the "usb"
+supply, the Type-C partner, the gadget's `UDC` and the controller's state to
+`/run/giuliac-usb-watch.log` on every change).
+
+| Test | Result |
+| --- | --- |
+| Packaged adbd, 420 syncs into `/tmp` (small and 5 MB files, with shells and a parallel stream) | no crash: it does not come on demand (the real ones were directory and multi-MB pushes into `/home/phablet`, which this test did not do) |
+| adbd 0001, 300 pushes and 100 pulls | no crash, no restart; every one of the 403 sessions opened was closed (the packaged adbd: 0 of 461); the pulled 5 MB file identical |
+| adbd restarted outside usb-moded | gadget unbound, bound again, adb and RNDIS back in under a second |
+| adbd killed with SIGSEGV | `UDC` empty ("not attached") at once; bound again, `configured` 1.1 s after the kill; no bind waits |
+| Unplug and replug, adbd with 0001 only | adbd stuck as in fault 3 (threads read from `/proc`); adb gone, RNDIS back |
+| Unplug and replug, adbd with 0001 and 0002, no watcher | adbd opened its endpoint again at once; the gadget was unbound and stayed so: adb and RNDIS gone (bound by hand) |
+| Gadget unbound by hand, with the watcher | bound again 50 ms later (and once more after adbd's own close), adb back |
+| Unplug for 10 s and replug, adbd 0001 and 0002 with the watcher | `DISABLE`, endpoint opened again, gadget bound again 0.1 s later with the cable still out; at the replug the computer saw RNDIS and adb at once, no mode change |
+
+Not tested: MTP mode with the watcher (the test ran in `rndis_adb`; MTP is another function of the
+same gadget, bound the same way), and the image itself.
+
+On the phone until the next reboot: the two bind mounts and their tmpfs (`/run/giuliac-adbd`), the
+recorder (`giuliac-usb-watch`, a transient unit) and its log. In `/home/phablet`: `adbd`,
+`usb-recheck.py`, `adbd-bind-gadget.sh` (the first version) and `adbd-usb-fix-test.sh`.
+
+Image with both (2026-12-05): `ubuntu.img` `07182aff...`, `userdata-ut.img` `69076854...` (log
+`out/build-rootfs-usb.log`); read back from the image: `usr/bin/adbd` `6ecb71f9...` (0755),
+`usb-recheck.py` `91d7bea8...` (0755), the new `giuliac-usb-recheck.service`, and only
+`zz-giuliac-ffs-ready.conf` in `adbd.service.d` (the first version's drop-in is not in it). Sent over
+USB networking (10.42.0.1), checksum checked on the phone. To check after its reboot: adbd and the
+watcher from the image with no mounts; `adb push` and `adb pull` sessions logged as closed; an unplug
+and replug, and a crash (`systemctl kill -s SEGV`), each bring adb back by themselves; MTP mode after
+an unplug.
+
+### The boot check (image `07182aff...`, 2026-12-05, boot at 14:39)
+
+- adbd (`6ecb71f9...`) and `usb-recheck.py` (`91d7bea8...`) read from the image, no mounts; the test
+  leftovers in `/run` gone. Failed units: `console-setup` (always) and `usb-moded-tethering`, the same
+  boot race as on 2026-12-04 (the saved `rndis_adb` started tethering, `giuliac_dev` took over 2 ms
+  later). usb-moded bound the gadget itself at boot; the watcher did nothing then; no bind waits.
+- 60 pushes and 20 pulls (`/tmp`): 80 sessions opened, 80 closed, no crash, the pulled file identical.
+- adbd killed with SIGSEGV (`giuliac_dev`): the watcher bound the gadget 0.7 s after the kill, adb and
+  RNDIS back 1.1 s after it.
+- Unplug for about 15 s and replug, `giuliac_dev` (the maintainer): `DISABLE`, the gadget bound again
+  0.2 s later; usb-moded left the mode 10 s after the unplug (so a longer unplug goes this way); at the
+  replug usb-moded again missed the late `online` (item 1), the watcher replayed it, `giuliac_dev` and
+  adb back about 4 s after the plug-in, by themselves.
+- MTP with adb, set for the session only (`usb_moded_util -s mtp_adb`; the saved mode stayed
+  `giuliac_dev`): unplug and replug (about 17 s): the watcher bound the gadget at the unplug in
+  `mtp_adb`; at the replug usb-moded went back to the saved mode, as it does, so MTP was checked with
+  the gadget unbound by hand instead (the same teardown as at a disconnect): bound again 150 ms later;
+  a 16 MiB file to the phone's Documents and back through KDE's MTP support (`kioclient`, since KDE's
+  `kiod6` held the device and the libmtp client could not open it), identical before and after, then
+  deleted. Back to `giuliac_dev`.
+
+**Done**: adb, MTP and USB networking come back by themselves after an adbd crash or an unplug, without
+a mode change.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -3069,3 +3216,13 @@ locked; copying in both directions; a development image still on `giuliac_dev`.
   did not have; no GPU fault. The maintainer chose MTP in System Settings (it was on USB tethering):
   that turned developer mode off, as a mode without adb does, and turning it on again gave `mtp_adb`;
   MTP worked from the maintainer's computer.
+- 2026-12-05: item 19: adb, MTP and USB tethering lost until a mode change. Three faults: adbd crashes
+  after a file sync (a freed PAM handle in UBports' patch), the gadget left unbound after adbd closes
+  its endpoint, and adbd stuck after every disconnect (glibc's `pthread_kill`). adbd rebuilt with two
+  patches, and `usb-recheck.py` binds the gadget again; crash, restart, unbind and a real unplug all
+  recovered by themselves in the live test.
+- 2026-12-05: image `07182aff...` with the adbd build and the watcher; sent over USB (checksum checked
+  on the phone).
+- 2026-12-05: boot check of `07182aff...`: adbd and the watcher from the image; 80 sync sessions all
+  closed; a simulated crash and two unplugs recovered by themselves; MTP after the gadget was bound
+  again; item 19 done.

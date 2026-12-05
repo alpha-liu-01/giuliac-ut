@@ -204,6 +204,17 @@ XWAYLAND_STOCK_SHA=1fd212e3350847b6672ecf12da035df434566a78c4b50096fb233b1932415
 got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$XWAYLAND" | sha256sum | cut -d' ' -f1)
 [ "$got" = "$XWAYLAND_STOCK_SHA" ] ||
 	{ echo "the root filesystem's $XWAYLAND is $got, not the build tools/xwayland's patches were made for" >&2; exit 1; }
+# adbd: the overlay's copy (tools/adbd/build.sh, two patches: the file sync service no longer uses
+# its PAM handle after freeing it, which made adbd segfault after a push or pull now and then; and
+# after a disconnect adbd opens its USB endpoints again instead of waiting forever for a thread
+# that has exited; docs/stage4-hardware.md, item 19) replaces the packaged one. It was built from
+# the package's own source (1:14.0.0+r45, UBports' packaging at 6391ffe9), so a different package
+# stops the build instead of mixing an older adbd with a newer adbd-pam-session and PAM services.
+ADBD=usr/bin/adbd
+ADBD_STOCK_SHA=794973fa9732ad1ec16d48f030907158857bcf6b79739d654e686848e84e8d4b
+got=$(tar -xzf "$ROOTFS_TAR" -O --wildcards "*$ADBD" | sha256sum | cut -d' ' -f1)
+[ "$got" = "$ADBD_STOCK_SHA" ] ||
+	{ echo "the root filesystem's $ADBD is $got, not the build tools/adbd's patches were made for" >&2; exit 1; }
 # The apps' Qt platform plugins, Qt 5 and Qt 6: the overlay's copies (tools/qtubuntu/build.sh, the
 # screen's refresh rate reaches Qt; docs/stage3-display-performance.md, item 3, and items 19 and 20)
 # replace the packaged ones. Both use Qt's private interfaces, which change with every Qt release,
