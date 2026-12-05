@@ -300,6 +300,13 @@ and runs beside stages 4 and 5:
 4. The display: the three refresh modes switched by the game's frame cap, then Q-Sync.
 5. X11: Xwayland with libhybris glamor, then OpenGL inside X11 programs.
 
+### Stage 7: sharing the changes with other devices
+
+Started 2026-12-04 ([stage7-sharing.md](stage7-sharing.md)): the port's changes to Ubuntu Touch
+itself sorted by who else they help (any device, X11 on the GPU, GKI kernels, kinds of Halium
+devices, UTDeck's interfaces, this phone only), each checked against upstream's current code, with
+a first order for merge requests.
+
 ### Later: the Nothing Phone (3)
 
 When Turnip in upstream Mesa (or a branch UTDeck can pin) knows the Adreno 825, and with UBports'

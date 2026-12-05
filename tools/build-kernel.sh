@@ -1,7 +1,9 @@
 #!/bin/sh
 # Build the Halium kernel for giuliac.
 # Source: LineageOS android_kernel_oneplus_sm8650 at 3127ab97 (the stock kernel's commit) with
-# kernel/patches/ applied (UBports' Halium commits), in third_party/kernel/sm8650.
+# kernel/patches/ (UBports' Halium commits) committed on top, branch giuliac-ut of the port's fork
+# (github.com/alpha-liu-01/android_kernel_oneplus_sm8650), in third_party/kernel/sm8650
+# (tools/fetch-inputs.sh).
 # Config: the device tree's fragments (gki_defconfig, vendor/pineapple_GKI.config,
 # vendor/oplus/pineapple_GKI.config), then kernel/halium-giuliac.config.
 # Compiler: AOSP clang-r563880c, the stock kernel's.

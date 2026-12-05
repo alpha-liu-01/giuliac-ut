@@ -52,21 +52,17 @@ if [ "$WHAT" = all ] || [ "$WHAT" = crdroid ]; then
 fi
 
 if [ "$WHAT" = all ] || [ "$WHAT" = kernel ]; then
-	# The stock kernel's commit, and the module sources its vendor modules came from
-	git_at https://github.com/LineageOS/android_kernel_oneplus_sm8650.git \
-		"$T/kernel/sm8650" 3127ab97bcbbd4a86f7326b48fc3a1fbe6a4c12c
-	git_at https://github.com/LineageOS/android_kernel_oneplus_sm8650-modules.git \
+	# The kernel as built, from the port's forks of LineageOS's trees (branch giuliac-ut in each;
+	# docs/stage5-release.md, "The kernel source repositories"). The kernel: LineageOS's tree at
+	# 3127ab97 (the stock kernel's commit) with kernel/patches/ committed on top, so the release
+	# string's git hash is the released kernel's (6.1.175-halium-g401c752bf56d). Beside it, the
+	# module sources the stock vendor modules came from: 23 Kconfig symlinks of the kernel tree
+	# point into it. LineageOS has since rewritten both branches, and neither pinned commit is
+	# on them any more.
+	git_at https://github.com/alpha-liu-01/android_kernel_oneplus_sm8650.git \
+		"$T/kernel/sm8650" 401c752bf56d690026346e286333d31cb192eaaf
+	git_at https://github.com/alpha-liu-01/android_kernel_oneplus_sm8650-modules.git \
 		"$T/kernel/sm8650-modules" 9c789e62f8f7f76754ff9db257ab08c4e212a6cc
-	# Our patches on a branch of their own (kernel/patches/: UBports' Halium commits and fixes)
-	K=$T/kernel/sm8650
-	if ! git -C "$K" rev-parse -q --verify giuliac-halium >/dev/null; then
-		git -C "$K" checkout -q -b giuliac-halium 3127ab97bcbbd4a86f7326b48fc3a1fbe6a4c12c
-		git -C "$K" -c user.name=fetch-inputs -c user.email=fetch-inputs@localhost \
-			am -q --committer-date-is-author-date "$ROOT"/kernel/patches/*.patch
-		echo "patched kernel/sm8650: $(ls "$ROOT"/kernel/patches/*.patch | wc -l) patches"
-	else
-		echo "ok     kernel/sm8650 branch giuliac-halium (delete it to re-apply kernel/patches/)"
-	fi
 fi
 
 if [ "$WHAT" = all ] || [ "$WHAT" = toolchain ]; then

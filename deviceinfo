@@ -11,10 +11,11 @@ deviceinfo_halium_version="16"
 deviceinfo_ubuntu_touch_release="24.04-2.x"
 
 # Kernel: LineageOS android_kernel_oneplus_sm8650 at 3127ab97 (the stock kernel's commit)
-# with kernel/patches/ (UBports' Halium commits) and kernel/halium-giuliac.config; the stock
+# with kernel/patches/ (UBports' Halium commits) committed on top, as branch giuliac-ut of the
+# port's fork, and kernel/halium-giuliac.config (in this repository, not in the tree); the stock
 # modules load unchanged (docs/stage1-kernel.md). Built by tools/build-kernel.sh.
-deviceinfo_kernel_source="https://github.com/LineageOS/android_kernel_oneplus_sm8650.git"
-deviceinfo_kernel_source_branch="lineage-23.2"
+deviceinfo_kernel_source="https://github.com/alpha-liu-01/android_kernel_oneplus_sm8650.git"
+deviceinfo_kernel_source_branch="giuliac-ut"
 deviceinfo_kernel_defconfig="gki_defconfig vendor/pineapple_GKI.config vendor/oplus/pineapple_GKI.config halium-giuliac.config"
 deviceinfo_kernel_cmdline=""
 deviceinfo_kernel_clang_compile="true"

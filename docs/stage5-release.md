@@ -135,8 +135,8 @@ it replaces the set of 2026-12-03.
 ## v0.1.0-alpha.1 published (2026-12-04)
 
 The release set with MTP, published as a GitHub pre-release on the maintainer's request, tag
-`v0.1.0-alpha.1` on commit `975a622` (the tree the set was built from). The repository is private, so
-for now only its collaborators see it.
+`v0.1.0-alpha.1` on commit `975a622` (the tree the set was built from). The repository is public
+(this log first said private, wrongly), so the release is public too.
 
 - One archive, `giuliac-ut-v0.1.0-alpha.1.tar.xz` (763,925,376 bytes, `xz -9`; SHA-256 `ca538d1c...`,
   also as `giuliac-ut-v0.1.0-alpha.1.tar.xz.sha256`): a folder `giuliac-ut-v0.1.0-alpha.1/` with
@@ -147,3 +147,53 @@ for now only its collaborators see it.
   After it: GitHub's digest of the uploaded archive and a fresh download both `ca538d1c...`.
 - The release text says that this release image has not been booted yet.
 - `INSTALL.md` now describes the archive (unpack, then check); that edit came after the tag.
+
+## The kernel source repositories (2026-12-04)
+
+The maintainer asked whether the port needs a kernel fork of its own on GitHub. It does, for three
+reasons found while checking:
+
+1. **The base commits are gone from LineageOS's branches.** LineageOS has rewritten `lineage-23.2`
+   of both trees since they were fetched. The kernel's `3127ab97` (the stock kernel's commit) is no
+   longer on its branch: 10 commits of its history (among them "arm64: configs: Disable Qualcomm
+   Thermal Limiter" and "PM / freezer: Reduce freeze timeout to 1 second for Android", all of
+   2026-07-19) are not in the rewritten branch. `sm8650-modules`'s `9c789e62` is off its branch too
+   (2 commits). GitHub still serves both by hash, but only as unreferenced objects, which it may
+   drop. `tools/fetch-inputs.sh` fetched them by hash.
+2. **The release string was not reproducible.** `tools/fetch-inputs.sh` applied `kernel/patches/`
+   with `git am` under its own committer name, which gives other commit hashes than the
+   maintainer's branch, and the kernel release string carries the hash (`LOCALVERSION_AUTO`). A
+   fresh build would have been `6.1.175-halium-g<another hash>`, not the released
+   `6.1.175-halium-g401c752bf56d`.
+3. **The release carries GPL binaries.** `boot.img`'s kernel and the four modules in the root
+   filesystem are GPL-2.0, so their source must be available to whoever gets the images. A
+   public tree, tagged per release, is what UBports ports point to in `deviceinfo_kernel_source`
+   (stone's kernel is a fork of crDroid's tree in the same way).
+
+Done, as forks of LineageOS's repositories (public, as all forks of public repositories are):
+
+| Repository | Branch `giuliac-ut` | Tag |
+| --- | --- | --- |
+| [alpha-liu-01/android_kernel_oneplus_sm8650](https://github.com/alpha-liu-01/android_kernel_oneplus_sm8650) | `401c752bf56d690026346e286333d31cb192eaaf`, the local `giuliac-halium` branch the released kernel was built from, pushed as it is (same hashes) | `v0.1.0-alpha.1` |
+| [alpha-liu-01/android_kernel_oneplus_sm8650-modules](https://github.com/alpha-liu-01/android_kernel_oneplus_sm8650-modules) | `9c789e62f8f7f76754ff9db257ab08c4e212a6cc`, unchanged | |
+
+- Checked first: the kernel in the release's `boot.img` is byte for byte `out/kernel`'s `Image`
+  (SHA-256 `f4451f4c...`), and `out/kernel` was built from `401c752bf56d` with no changes (the
+  release string has no `-dirty`).
+- `giuliac-ut` is the default branch of both forks, so their pages show the port's trees.
+- Checked after the push: a fresh fetch of both forks at these commits, as
+  `tools/fetch-inputs.sh` does it, gives a clean tree with `401c752bf56d` as its short hash (the
+  release string's) and `sm8650-modules` at `9c789e62`. 22 of the 23 symlinks resolve; the 23rd,
+  `drivers/soc/oplus/power`, is broken in the original tree too, and the build does not use it.
+- The kernel repository's release `v0.1.0-alpha.1` describes the tree and how to build it, with the
+  full configuration attached (`config-6.1.175-halium-g401c752bf56d`, the `out/kernel/.config` the
+  release was built with), so the kernel can be built from public sources alone.
+- `tools/fetch-inputs.sh` now fetches both trees from the forks at these commits; the `git am`
+  step is gone. `kernel/patches/` stays in this repository as the readable copy of the nine
+  commits. A kernel change from now on is a commit on the fork's `giuliac-ut` branch, then
+  `git format-patch` into `kernel/patches/` and the new hash in `tools/fetch-inputs.sh`.
+- `deviceinfo` now names the fork and branch `giuliac-ut`. `halium-giuliac.config` stays in
+  this repository's `kernel/`, outside the tree, as before.
+- Not in the kernel repository: the sources of the four external modules (`kernel/ntsync/`,
+  `kernel/mtp/`, `kernel/vhci/`, `kernel/bluetooth/`) and the build scripts. They are in this
+  repository, which is public, next to the release; the kernel release names them.

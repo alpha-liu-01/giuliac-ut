@@ -167,6 +167,13 @@ sh tools/qtwebengine/build.sh       # Qt WebEngine's core library (about 25 minu
 sh tools/build-rootfs.sh release    # ubuntu.img and userdata-ut.img (out/rootfs-release)
 ```
 
+The kernel source is the `giuliac-ut` branch of
+[alpha-liu-01/android_kernel_oneplus_sm8650](https://github.com/alpha-liu-01/android_kernel_oneplus_sm8650/tree/giuliac-ut):
+LineageOS's kernel for this phone at the stock kernel's commit, with the patches in
+`kernel/patches/` committed on top. Each release is tagged there with the same name as here. The
+modules built for it (`kernel/ntsync/`, `kernel/mtp/`, `kernel/vhci/`, `kernel/bluetooth/`) are built
+from this repository.
+
 `tools/build-rootfs.sh devel` (the default) builds a development image instead, into
 `out/rootfs/`: adb without authorization, `sudo` without the passcode, USB networking with ssh at
 every boot, and the build computer's ssh key. Never give a development image to anyone else.
