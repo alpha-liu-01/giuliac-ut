@@ -97,7 +97,8 @@ PC games on Ubuntu Touch), and any other app may use them:
   intended, instead of letting the phone get far too hot. Several balance levels let a game choose
   between CPU and GPU headroom.
 - **A "game in front" service** (`io.github.alphaliu01.utdeck.Performance1`): lifts the vendor's
-  clock caps through the vendor's own performance HAL while a game runs, and can set clock ceilings.
+  clock caps through the vendor's own performance HAL while a game runs, and can set clock ceilings
+  and let the GPU driver push a user's idle background processes' GPU memory out to swap.
 - **CPU boost for a user's own threads** (`io.github.alphaliu01.utdeck.Boost1`), and a CPU floor in a
   user's own cgroups, which the kernel otherwise refuses to normal users.
 - **Refresh rate follows a game's frame cap** (`io.github.alphaliu01.utdeck.DisplayTiming1`), so a

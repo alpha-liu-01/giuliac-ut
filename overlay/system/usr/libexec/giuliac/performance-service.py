@@ -57,9 +57,29 @@ its top: it only lowers a clock. Each user limit is the lower of its device's ce
 the top of its table when it has neither. Devices by their cpufreq policy (policy0 the A520s, policy2
 cpu2-4, policy5 cpu5-6, policy7 the X4) and gpu; clocks in kHz for every device.
 
+GPU memory in the background (UTDeck's port item P19, 2026-12-07): the GPU driver (KGSL, the vendor's
+msm_kgsl.ko, kgsl_reclaim.c) keeps a state per process in /sys/class/kgsl/kgsl/proc/PID/state, root's
+only. A process in "background" may have its GPU memory pushed out to swap (zram here) by the driver;
+"foreground" (every process's state at its start) brings it back in at once. The driver reclaims only
+from kswapd, when memory is short, and only the memory a process allocated through KGSL itself and
+not cached (buffers it imports, such as window buffers shared with Xwayland, never go); a process
+that submits GPU work, or touches a reclaimed buffer with the CPU, gets its memory back first. So
+"background" is safe for any process: at worst it is slower to resume. This service sets it for a
+caller's own processes while a game runs and puts "foreground" back afterwards. Never for a process of
+another user, Lomiri's (its unit, Xwayland :0 included), the on-screen keyboard's, a held game's or
+the given game's (or one of their children).
+The driver's own trigger is kswapd, which reaches it only under heavy memory pressure (seen at about
+1.9 GB available of 11 GB). The port's kernel adds /proc/sys/vm/shrink_module (kernel/patches/0010):
+writing a module's name runs that module's shrinkers once, as kswapd would. So after GpuBackground the
+service writes msm_kgsl there, which makes the driver push out the background processes' memory at
+once, within its own limits (the vendor's max_reclaim_limit, 200 MB a process, and
+page_reclaim_per_call, 150 MB a request), and asks again while the amount pushed out still grows (at
+most RECLAIM_ROUNDS times). Without that file (another kernel) the memory goes only when memory is
+short.
+
 On the system bus as io.github.alphaliu01.utdeck.Performance1 (/io/github/alphaliu01/utdeck/Performance1),
 in UTDeck's namespace so that any port can offer it:
-  property Version (u): 2 (1 had no ceilings)
+  property Version (u): 3 (2 had no GpuBackground, 1 no ceilings)
   property Levels (a(us)): each level as (number, name), as above
   property Level (u): the level in force now (1 without a game)
   property Boosting (b): whether the caps are lifted now
@@ -73,10 +93,17 @@ in UTDeck's namespace so that any port can offer it:
     (device, kHz; 0 for none); returns the ceilings as set. The newest hold's ceilings win, as its
     level does (a Hold has none)
   method Release(u id)
+  method GpuBackground(au pids, u pid) -> (u id, au set): each of pids (the caller's own processes
+    that have GPU memory) in KGSL's "background" state until process pid exits (pid 0: until the
+    caller leaves the bus) or GpuForeground(id); returns the processes set (the others are refused,
+    each with a line in the journal; an error if none is left). A process named in two calls stays
+    in the background until both end
+  method GpuForeground(u id): those processes back in "foreground"
   signal org.freedesktop.DBus.Properties.PropertiesChanged when Level, Boosting or Ceilings changes
 Started by D-Bus on the first call (giuliac-performance.service); it ends 5 minutes after the last
-hold, once no bridge is left. Its state is in /run/giuliac-performance.json, so that a restart (or
-ExecStopPost, with --reset, after a crash) releases a lock, a level and user limits it left behind.
+hold and the last GpuBackground, once no bridge is left. Its state is in /run/giuliac-performance.json,
+so that a restart (or ExecStopPost, with --reset, after a crash) releases a lock, a level, user limits
+and processes in the background it left behind.
 From a shell: busctl call io.github.alphaliu01.utdeck.Performance1 /io/github/alphaliu01/utdeck/Performance1
 io.github.alphaliu01.utdeck.Performance1 Hold uu 1 0 (held while busctl runs: use a pid instead).
 """
@@ -117,6 +144,13 @@ DEVICES = {"cpu-cluster0": ("policy0", CPUFREQ % 0 + "scaling_max_freq", 1),
 BY_NAME = {v[0]: k for k, v in DEVICES.items()}
 BRIDGE_CHECK_S = 1
 ANDROID = ["lxc-attach", "-n", "android", "--"]
+KGSL_PROC = "/sys/class/kgsl/kgsl/proc/%d/"
+SHRINK_MODULE = "/proc/sys/vm/shrink_module"   # the port's kernel (kernel/patches/0010)
+KGSL_MODULE = "msm_kgsl"
+RECLAIM_ROUNDS, RECLAIM_WAIT_MS = 8, 1000
+# the session's own units, never put in the background: Lomiri (its Xwayland :0 runs in its unit) and
+# the on-screen keyboard, which draws over a game; apps run in scopes, never in these
+SESSION_UNITS = ("maliit-server.service",)
 
 
 def log(msg):
@@ -467,6 +501,78 @@ def set_level(level, bridge=None):
         raise RuntimeError("thermal-engine did not start again")
 
 
+def proc_start(pid):
+    """A process's start time (clock ticks after boot), so that a pid used again is not taken for it;
+    None once it has ended."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def proc_status(pid, key):
+    with open("/proc/%d/status" % pid) as f:
+        for line in f:
+            if line.startswith(key + ":"):
+                return line.split()[1:]
+    return []
+
+
+def proc_unit(pid):
+    """The last part of a process's cgroup (its systemd unit or scope)."""
+    with open("/proc/%d/cgroup" % pid) as f:
+        for line in f:
+            if line.startswith("0::"):
+                return line.strip().rsplit("/", 1)[-1]
+    return ""
+
+
+def proc_ancestors(pid):
+    """pid and its parents up to init."""
+    out = []
+    while pid > 1 and pid not in out:
+        out.append(pid)
+        try:
+            pid = int(proc_status(pid, "PPid")[0])
+        except (OSError, IndexError, ValueError):
+            break
+    return out
+
+
+def gpu_state(pid):
+    return read_text(KGSL_PROC % pid + "state")
+
+
+def set_gpu_state(pid, start, state):
+    """Write KGSL's state of a process, if it is still the process started at start."""
+    if proc_start(pid) != start:
+        return False
+    try:
+        write_text(KGSL_PROC % pid + "state", state)
+    except OSError as e:
+        log("GPU state of process %d not set to %s: %s" % (pid, state, e))
+        return False
+    return True
+
+
+def gpu_mem_mb(pid):
+    """A process's GPU memory now: (allocated by KGSL, of which pushed out, imported), in MB."""
+    def mb(name):
+        try:
+            return int(read_text(KGSL_PROC % pid + name)) / 1048576
+        except (OSError, ValueError):
+            return 0.0
+    return (mb("gpumem_mapped") + mb("gpumem_unmapped"), mb("gpumem_reclaimed"), mb("imported_mem"))
+
+
+def foreground_all(procs):
+    """Put back "foreground" for processes left in the background (pid -> start time)."""
+    for pid, start in procs.items():
+        if set_gpu_state(int(pid), start, "foreground"):
+            log("process %s back in the GPU's foreground" % pid)
+
+
 def save(state):
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
@@ -494,6 +600,8 @@ def reset(hal_factory=PerfHal):
     if state.get("limited"):
         end_user_limits(state["limited"])
         log("user limits put back after a previous run: %s" % " ".join(state["limited"]))
+    if state.get("background"):
+        foreground_all(state["background"])
     try:
         os.unlink(STATE)
     except OSError:
@@ -517,9 +625,11 @@ def main_service():
             self.bridge = Bridge(self.limits)
             self.bridge_timer = None
             self.level = 1
-            self.holds = {}          # id -> (level, ceilings, unwatch)
+            self.holds = {}          # id -> (level, ceilings, unwatch, pid)
             self.order = []          # ids, oldest first
             self.next_id = 1
+            self.backs = {}          # GpuBackground id -> ({pid: start time}, unwatch)
+            self.back_refs = {}      # (pid, start time) -> how many GpuBackground ids name it
             self.idle = None
             self.rearm()
 
@@ -527,8 +637,27 @@ def main_service():
             if self.idle is not None:
                 GLib.source_remove(self.idle)
                 self.idle = None
-            if not self.holds:
+            if not self.holds and not self.backs:
                 self.idle = GLib.timeout_add_seconds(IDLE_S, self.idle_end)
+
+        def watch(self, pid, sender, end):
+            """Call end(why) once process pid exits (pid 0: once sender leaves the bus); returns the
+            function that stops watching."""
+            if pid > 0:
+                try:
+                    pidfd = os.pidfd_open(pid)
+                except OSError as e:
+                    raise dbus.exceptions.DBusException("process %d: %s" % (pid, e.strerror),
+                                                        name=INTERFACE + ".Error.InvalidProcess")
+                src = GLib.io_add_watch(pidfd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                                        lambda *a: (end("process %d ended" % pid), False)[1])
+
+                def unwatch():
+                    GLib.source_remove(src)
+                    os.close(pidfd)
+                return unwatch
+            match = self.bus.watch_name_owner(sender, lambda owner: owner or end("%s left the bus" % sender))
+            return match.cancel
 
         def idle_end(self):
             if self.bridge.held:
@@ -538,7 +667,8 @@ def main_service():
 
         def save_state(self):
             save({"handle": self.handle, "client": self.keeper.pid if self.keeper else 0,
-                  "level": self.level, "limited": self.limits.touched()})
+                  "level": self.level, "limited": self.limits.touched(),
+                  "background": {str(p): s for p, s in self.back_refs}})
 
         def check_bridge(self):
             left = self.bridge.check()
@@ -552,7 +682,7 @@ def main_service():
                                for d, v in sorted(self.limits.ceiling.items())], signature="(su)")
 
         def props(self):
-            return {"Version": dbus.UInt32(2),
+            return {"Version": dbus.UInt32(3),
                     "Levels": dbus.Array([dbus.Struct((dbus.UInt32(n), dbus.String(s)), signature="us")
                                           for n, s in LEVELS], signature="(us)"),
                     "Level": dbus.UInt32(self.level),
@@ -643,24 +773,9 @@ def main_service():
                 raise dbus.exceptions.DBusException("no level %d (1 to %d)" % (level, len(LEVELS)),
                                                     name=INTERFACE + ".Error.InvalidLevel")
             hid = self.next_id
-            if pid > 0:
-                try:
-                    pidfd = os.pidfd_open(pid)
-                except OSError as e:
-                    raise dbus.exceptions.DBusException("process %d: %s" % (pid, e.strerror),
-                                                        name=INTERFACE + ".Error.InvalidProcess")
-                src = GLib.io_add_watch(pidfd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
-                                        lambda *a: (self.release_hold(hid, "process %d ended" % pid), False)[1])
-
-                def unwatch():
-                    GLib.source_remove(src)
-                    os.close(pidfd)
-            else:
-                match = self.bus.watch_name_owner(
-                    sender, lambda owner: owner or self.release_hold(hid, "%s left the bus" % sender))
-                unwatch = match.cancel
+            unwatch = self.watch(pid, sender, lambda why: self.release_hold(hid, why))
             self.next_id += 1
-            self.holds[hid] = (level, ceilings, unwatch)
+            self.holds[hid] = (level, ceilings, unwatch, pid)
             self.order.append(hid)
             log("hold %d: level %d%s for %s" % (
                 hid, level, "".join(", %s %d kHz" % (DEVICES[d][0], v) for d, v in sorted(ceilings.items())),
@@ -683,6 +798,127 @@ def main_service():
         def Release(self, hid):
             if not self.release_hold(int(hid), "Release"):
                 raise dbus.exceptions.DBusException("no hold %d" % hid, name=INTERFACE + ".Error.NoHold")
+
+        def refusal(self, p, uid, games):
+            """Why process p may not go to the GPU's background (None: it may)."""
+            if p <= 1:
+                return "not a process"
+            try:
+                if uid != 0 and any(int(u) != uid for u in proc_status(p, "Uid")):
+                    return "not the caller's"
+                if not os.path.isdir(KGSL_PROC % p):
+                    return "no GPU memory"
+                unit = proc_unit(p)
+                if (unit.startswith("lomiri") and unit.endswith(".service")) or unit in SESSION_UNITS:
+                    return "the session's own (%s)" % unit
+                if games & set(proc_ancestors(p)):
+                    return "a game's"
+            except OSError:
+                return "no such process"
+            return None
+
+        @dbus.service.method(INTERFACE, in_signature="auu", out_signature="uau", sender_keyword="sender")
+        def GpuBackground(self, pids, pid, sender=None):
+            pid = int(pid)
+            uid = int(self.bus.get_unix_user(sender))
+            games = {h[3] for h in self.holds.values() if h[3] > 0} | ({pid} if pid > 0 else set())
+            procs, refused = {}, []
+            for p in dict.fromkeys(int(v) for v in pids):
+                start = proc_start(p) if p > 0 else None
+                why = "no such process" if start is None else self.refusal(p, uid, games)
+                if why is None and proc_start(p) != start:
+                    why = "no such process"
+                if why:
+                    refused.append("%d %s" % (p, why))
+                else:
+                    procs[p] = start
+            if refused:
+                log("GPU background: refused process %s" % ", ".join(refused))
+            if not procs:
+                raise dbus.exceptions.DBusException(
+                    "no process to put in the background (%s)" % ", ".join(refused),
+                    name=INTERFACE + ".Error.InvalidProcess")
+            bid = self.next_id
+            unwatch = self.watch(pid, sender, lambda why: self.end_background(bid, why))
+            self.next_id += 1
+            done = {}
+            for p, start in procs.items():
+                key = (p, start)
+                if key in self.back_refs or set_gpu_state(p, start, "background"):
+                    self.back_refs[key] = self.back_refs.get(key, 0) + 1
+                    done[p] = start
+                    mem, out, imported = gpu_mem_mb(p)
+                    log("process %d (%s) in the GPU's background: %.1f MB, %.1f MB of it pushed out, "
+                        "%.1f MB imported" % (p, read_text("/proc/%d/comm" % p), mem, out, imported))
+            if not done:
+                unwatch()
+                raise dbus.exceptions.DBusException("no process put in the background (see the journal)",
+                                                    name=INTERFACE + ".Error.Failed")
+            self.backs[bid] = (done, unwatch)
+            self.start_reclaim(bid)
+            log("GPU background %d: %s until %s" % (bid, " ".join(str(p) for p in done),
+                                                    "process %d ends" % pid if pid > 0 else sender + " leaves"))
+            self.save_state()
+            self.rearm()
+            return (dbus.UInt32(bid), dbus.Array([dbus.UInt32(p) for p in done], signature="u"))
+
+        def start_reclaim(self, bid):
+            """Ask the driver to push out the background processes' memory now (see the top)."""
+            if not os.path.exists(SHRINK_MODULE):
+                log("GPU background %d: no %s in this kernel; the driver pushes the memory out only "
+                    "when memory is short" % (bid, SHRINK_MODULE))
+                return
+            rounds = {"asked": 0, "last": -1.0}
+
+            def step():
+                entry = self.backs.get(bid)
+                if entry is None:
+                    return False
+                pushed = {p: gpu_mem_mb(p)[1] for p in entry[0]}
+                total = sum(pushed.values())
+                if rounds["asked"] and (total <= rounds["last"] + 0.05 or rounds["asked"] >= RECLAIM_ROUNDS):
+                    log("GPU background %d: %.1f MB pushed out after %d requests (%s)" % (
+                        bid, total, rounds["asked"],
+                        ", ".join("%d %.1f MB of %.1f" % (p, v, gpu_mem_mb(p)[0]) for p, v in pushed.items())))
+                    return False
+                rounds["last"] = total
+                try:
+                    write_text(SHRINK_MODULE, KGSL_MODULE)
+                except OSError as e:
+                    log("GPU background %d: reclaim not asked: %s" % (bid, e))
+                    return False
+                rounds["asked"] += 1
+                return True
+
+            if step():
+                GLib.timeout_add(RECLAIM_WAIT_MS, step)
+
+        def end_background(self, bid, why):
+            entry = self.backs.pop(bid, None)
+            if entry is None:
+                return False
+            procs, unwatch = entry
+            unwatch()
+            for p, start in procs.items():
+                key = (p, start)
+                self.back_refs[key] -= 1
+                if self.back_refs[key] > 0:
+                    continue
+                del self.back_refs[key]
+                if set_gpu_state(p, start, "foreground"):
+                    mem, out, _ = gpu_mem_mb(p)
+                    log("process %d back in the GPU's foreground: %.1f MB, %.1f MB of it pushed out when "
+                        "asked back" % (p, mem, out))
+            log("GPU background %d ended: %s" % (bid, why))
+            self.save_state()
+            self.rearm()
+            return True
+
+        @dbus.service.method(INTERFACE, in_signature="u", out_signature="")
+        def GpuForeground(self, bid):
+            if not self.end_background(int(bid), "GpuForeground"):
+                raise dbus.exceptions.DBusException("no GpuBackground %d" % bid,
+                                                    name=INTERFACE + ".Error.NoHold")
 
         @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
         def Get(self, interface, name):
@@ -707,6 +943,8 @@ def main_service():
     <method name="Hold"><arg name="level" type="u" direction="in"/><arg name="pid" type="u" direction="in"/><arg name="id" type="u" direction="out"/></method>
     <method name="HoldProfile"><arg name="level" type="u" direction="in"/><arg name="ceilings" type="a(su)" direction="in"/><arg name="pid" type="u" direction="in"/><arg name="id" type="u" direction="out"/><arg name="set" type="a(su)" direction="out"/></method>
     <method name="Release"><arg name="id" type="u" direction="in"/></method>
+    <method name="GpuBackground"><arg name="pids" type="au" direction="in"/><arg name="pid" type="u" direction="in"/><arg name="id" type="u" direction="out"/><arg name="set" type="au" direction="out"/></method>
+    <method name="GpuForeground"><arg name="id" type="u" direction="in"/></method>
     <property name="Version" type="u" access="read"/>
     <property name="Levels" type="a(us)" access="read"/>
     <property name="Level" type="u" access="read"/>
@@ -735,6 +973,7 @@ def main_service():
         service.apply()
     service.bridge.end_all()
     service.limits.end_all()
+    foreground_all({p: s for p, s in service.back_refs})
     try:
         os.unlink(STATE)
     except OSError:

@@ -1633,6 +1633,214 @@ read-only root as on earlier boots). The engine's active settings at boot are th
 62 °C rules, the X4's 66 °C rule and the five battery rules. The vendor's caps and every user limit at
 the top; `giuliac-performance.service` inactive and activatable.
 
+### Item 12: GPU memory in the background (2026-12-07, UTDeck's port item P19)
+
+**The ask.** UTDeck's stage 8.8 keeps Steam's interface running on the GPU (on a rootful Xwayland of
+UTDeck's) during games. UTDeck already frees Steam's ordinary memory then (its cgroup's
+`memory.reclaim`), but not its GPU memory: 42 MB with no window, up to 688 MB after Big Picture, in
+UTDeck's measurements. *KGSL* is Qualcomm's GPU driver (the vendor's `msm_kgsl.ko`). It keeps a state
+per process in `/sys/class/kgsl/kgsl/proc/PID/state`: "foreground" (every process's state at its
+start) or "background". The file is root's only. UTDeck asked for three things:
+1. a way to set its own processes "background" while a game runs;
+2. the memory given back at once;
+3. what the driver can push out, and where it goes.
+
+**Read in the driver first.** The port has the vendor's open GPU driver sources:
+`third_party/kernel/sm8650-modules/qcom/opensource/graphics-kernel/`, files `kgsl_reclaim.c` and
+`kgsl.c`. The module is the vendor's and is not rebuilt. The phone has the same files and settings:
+`state`, `gpumem_reclaimed`, `max_reclaim_limit` and `page_reclaim_per_call`.
+
+What can go:
+- Only memory the process allocated through KGSL itself. Mesa's own buffers and the vendor GL's
+  textures qualify.
+- Not secure memory, and not some CPU-cached kinds (the rule is in `kgsl.c`, after
+  `kgsl_allocate_user`).
+- Never imported buffers: the dma-bufs counted in `imported_mem`, such as window buffers shared with
+  an Xwayland or Lomiri, and Turnip's shareable images.
+- Never a buffer mapped into a sparse binding (a VBO), or one the CPU has touched since it was pushed
+  out. The driver marks such a buffer to stay.
+
+How much:
+- At most `max_reclaim_limit` pages a process. The vendor sets 51200 pages, which is 200 MB; the
+  driver's own default is 7680 pages, 30 MB.
+- Each time the driver runs, it takes `page_reclaim_per_call` pages in all: 38400, which is 150 MB,
+  shared among the background processes.
+
+Where it goes: KGSL's buffers are shmem pages, and the driver hands them straight to swap through the
+vendor kernel's `reclaim_shmem_address_space()`. Swap here is zram (6 GB), which keeps pages
+compressed in RAM. So the RAM given back is what the compression saves.
+
+When it happens:
+- Only in a pass of kswapd, the kernel's background reclaimer. The driver's shrinker (the callback
+  the kernel calls to ask a driver for memory) checks `current_is_kswapd()`. So `memory.reclaim`,
+  `drop_caches` and direct reclaim never reach it.
+- Even in kswapd, the kernel calls a shrinker only once its scan count reaches 128. That count is the
+  shrinker's size shifted down by kswapd's priority, which starts at 12 and drops only when a pass
+  frees too little. With one background process at 200 MB, the count reaches 128 at priority 9.
+
+Coming back:
+- "foreground" brings everything back at once, in a work item.
+- A background process that submits GPU work gets everything back before the work runs
+  (`kgsl_reclaim_to_pinned_state()` in each submit path).
+- A CPU touch brings a single buffer back.
+
+So "background" is safe for any process, but only an idle one stays out.
+
+**Ask 1: `Performance1` version 3** (`performance-service.py`), two calls:
+- `GpuBackground(au pids, u pid) -> (u id, au set)` puts each of `pids` in "background". They stay
+  there while process `pid` runs, or while the caller is on the bus when `pid` is 0, or until
+  `GpuForeground(id)`. The call returns the processes it set.
+- It refuses these, each with a journal line:
+  - another user's process;
+  - one without GPU memory;
+  - the session's own: Lomiri's unit (`lomiri*.service`, which holds Lomiri's Xwayland `:0`) and the
+    on-screen keyboard's (`maliit-server.service`). Apps run in scopes, so this never catches them,
+    and UTDeck's own rootful Xwayland is allowed;
+  - the given `pid`, the process of any `Hold`, and the children of either.
+- It returns an error if nothing is left to set. A process named by two calls stays in the
+  background until both end.
+- `GpuForeground(u id)` ends it.
+- "foreground" comes back when the game ends, when the caller leaves the bus, at `GpuForeground`,
+  at the service's idle end, and through `--reset` after a crash. The state file records each process
+  with its start time, so a pid used again by another process is never touched.
+- The service also ends 5 minutes after its last background, not only after its last hold.
+
+**Ask 2: not possible with the vendor's driver as it is.** Nothing outside the driver can make it
+reclaim at once: the reclaim function is internal and runs only from kswapd. Three ways would work:
+- a port-built `msm_kgsl.ko` with a trigger: this replaces the vendor's GPU driver, and the port has
+  never rebuilt a vendor module;
+- a kernel change that runs the shrinker as kswapd;
+- a higher `max_reclaim_limit`: the shrinker would be reached sooner because its count grows, but
+  that changes a vendor value.
+
+The maintainer chose the kernel change (see "Ask 2: the kernel change" below).
+
+**Host check.** The service ran on the computer's session bus, with fake KGSL files for `sleep`
+processes:
+- It refused the game, a process without GPU memory, a stand-in `lomiri` unit, a missing pid and
+  pid 1.
+- A process named by two calls stayed in the background until both ended.
+- "foreground" came back at the game's end, at the caller's leaving, at `GpuForeground`, through
+  `--reset` after a SIGKILL, and at the idle end.
+
+**Live test on the Ace 5** (the maintainer's OK; nothing on storage):
+- **Setup.** `tools/phone-debug/gpu-background-test.sh` bind-mounted the new script from a tmpfs and
+  stopped the idle service, so that D-Bus started the new one.
+- **Test process.** `tools/phone-debug/gpu-background-client.py` is phablet's own GL process with no
+  window: 264 MB of KGSL memory in 64 textures, then idle.
+- **Pressure.** `tools/phone-debug/memory-pressure.py` takes memory zram cannot compress, in 256 MB
+  steps, down to 800 MB available, and reads `/proc/vmstat` and `gpumem_reclaimed` at each step.
+
+| Test | Result |
+| --- | --- |
+| `GpuBackground` of Lomiri, Lomiri's Xwayland, the keyboard, a root process and the game (a `sleep`) | all refused, each with its reason; an error, since none was left |
+| `GpuBackground` of the test process, held by the `sleep` | set; `Version` 3; Lomiri's state stayed "foreground"; the state file lists it |
+| pressure from 8.5 GB available (6.9 GB of page cache) | nothing pushed out while kswapd dropped the cache to 1.5 GB (`slabs_scanned` 0: no shrinker called); at 1.9 GB available the shrinkers were called and the driver pushed out 199.5 MB within 0.6 s, its 200 MB limit, of the 264 MB |
+| the `sleep` ended | "foreground"; all 199.5 MB back within 2 s |
+| pressure again, from 7.5 GB free (the cache already gone) | the 800 MB floor reached before kswapd ran: nothing pushed out |
+| a second test process, held by the first: the first named too | the first refused as "a game's" |
+| the service killed with SIGKILL | `--reset` (its `ExecStopPost`) put the process back in "foreground" and removed the state file |
+| `GpuForeground(id)` | "foreground" at once |
+
+There was no GPU fault in the kernel log. Afterwards the test was removed: the image's script
+(`9412cc17...`) is back and no tmpfs is left. Not tested: a background process that draws getting
+its memory back. That is read in the driver only; the pressure run with the drawing process never
+got far enough to reclaim.
+
+**What it means for UTDeck.** On a phone with memory to spare, "background" moves nothing. The
+driver gives the memory up only when kswapd struggles, which is when the memory is needed. In the
+test, that came after 6.6 GB of the 8.5 GB available had been taken. At most 200 MB goes per process,
+and only from a process that has stopped drawing, so Steam's windows closed first matter most. UTDeck
+passes pids as seen outside any container, and reads `gpumem_reclaimed` for what moved. (Written
+before the kernel change below, which makes the memory move at the call.)
+
+**Ask 2: the kernel change (the maintainer's choice, the same day).**
+
+Two simpler kernel ways were ruled out first:
+- *The kernel's shrinker debug files* (`CONFIG_SHRINKER_DEBUG`, whose `scan` file calls one
+  shrinker): off in this kernel. Turning it on adds fields to `struct shrinker`, which the vendor's
+  compiled modules (KGSL among them) lay out without them. Even then the call would not come from
+  kswapd.
+- *A request handled inside kswapd's own loop:* `kswapd()` is exported and its loop carries Android
+  vendor hooks, so changing it could surprise the vendor's code.
+
+What was done, `kernel/patches/0010` (`mm/vmscan.c` only, 139 lines added):
+- **The file.** `/proc/sys/vm/shrink_module`, root only. Writing a module's name runs that module's
+  shrinkers once: each counts its objects, then is asked to scan all of them.
+- **How it runs.** From a short-lived kernel thread (`kswapd_shrink`) with kswapd's flags
+  (`PF_KSWAPD`, `PF_MEMALLOC`), so KGSL's `current_is_kswapd()` check passes.
+- **Which shrinkers.** The module of a shrinker is the module its `scan_objects` belongs to
+  (`__module_address`). Shrinkers that work per memory cgroup are left out (KGSL's does not).
+- **What it reports.** The write returns once the calls are done, or fails with `ENOENT` if the
+  module has no such shrinker. Reading the file gives the last request: the module, the shrinkers
+  called, the objects counted, and the objects reported freed.
+- **What it leaves alone.** kswapd itself and every other shrinker, and every structure.
+- **Through KGSL.** One request takes up to the vendor's `page_reclaim_per_call` (150 MB in all,
+  shared among the background processes). The 200 MB limit per process stays.
+
+Checked on the computer:
+- The kernel built with no new warning.
+- `vmlinux.symvers` and `Module.symvers` (15664 exported symbols with their checksums) are byte for
+  byte the released kernel's, so the vendor's modules and the port's own load as before.
+- The patch applies to the fork's `401c752bf` and reverses cleanly. `checkpatch` finds only the
+  sign-off lines: no Signed-off-by, by the maintainer's rule, and `Co-Authored-By` in this form.
+- The kernel is built from the uncommitted tree, so its release string is
+  `6.1.175-halium-g401c752bf56d-dirty`. With symbol checksums on, the kernel compares only the part
+  of a module's version string after the release, so modules still load.
+- Image `131060129b9c...`; `out/images/boot.img` `e0923ab4...`.
+
+The service:
+- After `GpuBackground`, `performance-service.py` writes `msm_kgsl` to the file.
+- It asks again every second while the amount pushed out still grows, at most 8 times.
+- It logs the result: "GPU background N: X MB pushed out after K requests".
+- On a kernel without the file, it logs that the memory moves only when memory is short.
+- The host check ran this loop against a scratch file and passed again, with every earlier case.
+
+**On the phone.** This phone does not boot a kernel from RAM with the Halium ramdisk (stage 2, "RAM
+boot was the dead end"), so the maintainer flashed the test kernel to `boot_a` (`out/images/boot.img`
+`e0923ab4...`). The way back is the release's `boot.img` (`29bde690...`, in `out/release-staging/`),
+which `boot_a` held before.
+
+The boot check (boot at 13:49):
+- The kernel `6.1.175-halium-g401c752bf56d-dirty`, with `/proc/sys/vm/shrink_module` (`-rw-------`
+  root).
+- The same 518 modules as on the boot before, compared by name, with KGSL and ntsync among them;
+  `/dev/ntsync` is there.
+- Failed units: `console-setup.service` only.
+- 47 kinds of error message, against 51 and 53 in the two boots before, and none that is in neither.
+- No GPU fault. Wi-Fi and mobile data connected.
+
+The file by hand, as root:
+- `nosuchmodule`: `ENOENT`, read back as `nosuchmodule 0 0 0`.
+- An empty line: `EINVAL`.
+- `msm_kgsl` with nothing in the background: 30 ms, read back as `msm_kgsl 1 0 0`, meaning one
+  shrinker found and nothing counted.
+- As phablet: permission denied.
+
+The reclaim, with the new service bind-mounted as before (the maintainer's OK). Two test GL
+processes of 264 MB each, one idle and one drawing every 10 s, were put in "background" with one
+`GpuBackground`, held by a `sleep` as the game. No memory pressure.
+
+| When | Idle process | Drawing process |
+| --- | --- | --- |
+| 2 s after the call | 75 MB pushed out | 75 MB pushed out (the first request's 150 MB, shared) |
+| 4 s after | 199.5 MB, its 200 MB limit | 0: it drew at 10 s and took its memory back while still "background" |
+| the service | "199.5 MB pushed out after 3 requests" | |
+| the `sleep` ended | "foreground", all back within 3 s | "foreground" |
+
+Swap went from 0 to 200 MB and back to 1 MB. No GPU fault. The test was removed afterwards: the
+image's script is back and no tmpfs is left. The phone stays on the test kernel. Keeping it means
+committing 0010 on the fork's `giuliac-ut` branch, rebuilding (a release string without `-dirty`),
+the new hash in `tools/fetch-inputs.sh`, and the four external modules rebuilt for that string.
+
+Found
+on the way: `tools/make-halium-images.sh` today makes an `init_boot.img` whose files are the
+release's but whose archive headers differ (`d501d539...` against `41a48e35...`, most likely the
+built files' times). So `out/images/init_boot.img` was put back to the release's, and only `boot.img`
+is for this test.
+
+In the overlay for the next image: `performance-service.py` `65a778ec...` (version 3).
+
 ### 13. UTDeck's runtime and app
 
 Goal: UTDeck installed as on the other phones: the runtime (Wine, FEX, Box64, DXVK, VKD3D-Proton),
@@ -3761,6 +3969,18 @@ Android build.
   phone).
 - 2026-12-06: boot check of `17b04117...`: Xwayland from the image, no new error kind, no GPU fault; taps
   reach X11 windows as before with no helper running.
+- 2026-12-07: item 12, P19 (asked from UTDeck): `Performance1` version 3 puts a caller's processes in
+  KGSL's "background" while a game runs (`GpuBackground`, `GpuForeground`); live-tested with a test GL
+  process and memory pressure (199.5 MB pushed out, only once kswapd struggled; all back at the game's
+  end); immediate reclaim not possible with the vendor's driver; in the overlay (`da0ecfa6...`).
+- 2026-12-07: item 12, P19 ask 2, the maintainer's choice of a kernel change: `kernel/patches/0010`
+  adds `/proc/sys/vm/shrink_module` (one module's shrinkers run once as kswapd); built, symbol lists
+  identical to the release's; the service asks KGSL to reclaim through it (`65a778ec...`). Not on the
+  phone: it needs `boot_a` flashed (no RAM boot on this phone).
+- 2026-12-07: the maintainer flashed the test kernel (`boot.img` `e0923ab4...`) to `boot_a`. Boot
+  check: the same 518 modules, no new error kind, no GPU fault. P19 live: an idle background process
+  had 199.5 MB pushed out within 3 s of `GpuBackground`, with no memory pressure; a drawing one took
+  its memory back at its next frame; all back when the game ended.
 
 ## Sources
 

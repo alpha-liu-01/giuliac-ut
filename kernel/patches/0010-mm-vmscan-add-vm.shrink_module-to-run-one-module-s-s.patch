@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:45:00 -0500
+Subject: [PATCH] mm: vmscan: add vm.shrink_module to run one module's
+ shrinkers as kswapd
+
+Writing a module's name to /proc/sys/vm/shrink_module (root only) runs
+the shrinkers that module registered once, from a short-lived kernel
+thread with kswapd's flags (PF_KSWAPD | PF_MEMALLOC): each counts its
+objects and is asked to scan all of them. Memcg-aware shrinkers are left
+out. The write fails with ENOENT when the module has no such shrinker.
+Reading the file gives the last request: the module, the shrinkers
+called, the objects counted and the objects reported freed.
+
+Qualcomm's GPU driver (msm_kgsl, its process reclaim) pushes the GPU
+memory of processes marked "background" in
+/sys/class/kgsl/kgsl/proc/PID/state out to swap only from its shrinker,
+and only when current_is_kswapd(). kswapd reaches that shrinker only
+under heavy memory pressure: on a OnePlus Ace 5 with 11 GB, at about
+1.9 GB available, after the page cache was gone. This lets a root
+service that marks a game's idle helper processes "background" have
+their GPU memory pushed out when it asks, within the driver's own
+limits.
+
+kswapd and every other shrinker are untouched, and no structure
+changes: vmlinux.symvers and Module.symvers stay identical, so the
+vendor's modules load as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mm/vmscan.c | 139 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 139 insertions(+)
+
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 74a933fa0..3ba14903e 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1057,6 +1057,145 @@ unsigned long shrink_slab(gfp_t gfp_mask, int nid,
+ 
+ EXPORT_SYMBOL_GPL(shrink_slab);
+ 
++#if defined(CONFIG_SYSCTL) && defined(CONFIG_MODULES)
++/*
++ * vm.shrink_module: run the shrinkers that one module registered, once, as kswapd runs them.
++ *
++ * Writing a module's name to /proc/sys/vm/shrink_module asks each shrinker of that module (by the
++ * module its scan_objects belongs to; memcg-aware shrinkers are left out) to count its objects and
++ * then to scan all of them, once, from a short-lived kernel thread with kswapd's flags
++ * (PF_KSWAPD | PF_MEMALLOC). The write returns once the scan calls have returned, or fails with
++ * ENOENT if the module has no such shrinker. Reading gives the last request: the module's name,
++ * the shrinkers called, the objects they counted, and the objects they reported freed.
++ *
++ * Why: some vendor drivers reclaim only when called by kswapd. KGSL (msm_kgsl's process reclaim)
++ * pushes the GPU memory of processes marked "background" out to swap only from its shrinker, and
++ * only when current_is_kswapd(); kswapd reaches that shrinker only under heavy memory pressure.
++ * This lets root (here: a service that marks a game's idle helper processes "background") ask for
++ * that reclaim when it is wanted, within the driver's own limits. kswapd itself and every other
++ * shrinker are untouched, and no structure changes.
++ */
++struct shrink_module_req {
++	char name[MODULE_NAME_LEN];
++	unsigned int shrinkers;
++	unsigned long counted;
++	unsigned long freed;
++	struct completion done;
++};
++
++static DEFINE_MUTEX(shrink_module_lock);
++static char shrink_module_last[MODULE_NAME_LEN + 64];
++
++static bool shrinker_of_module(struct shrinker *shrinker, const char *name)
++{
++	struct module *mod;
++	bool match;
++
++	preempt_disable();
++	mod = __module_address((unsigned long)shrinker->scan_objects);
++	match = mod && !strcmp(mod->name, name);
++	preempt_enable();
++	return match;
++}
++
++static int shrink_module_thread(void *data)
++{
++	struct shrink_module_req *req = data;
++	struct shrinker *shrinker;
++
++	/* as kswapd(): a shrinker that works only for kswapd checks PF_KSWAPD */
++	current->flags |= PF_MEMALLOC | PF_KSWAPD;
++	down_read(&shrinker_rwsem);
++	list_for_each_entry(shrinker, &shrinker_list, list) {
++		int nid;
++
++		if ((shrinker->flags & SHRINKER_MEMCG_AWARE) ||
++		    !shrinker_of_module(shrinker, req->name))
++			continue;
++		req->shrinkers++;
++		for_each_node_state(nid, N_MEMORY) {
++			struct shrink_control sc = {
++				.gfp_mask = GFP_KERNEL,
++				.nid = (shrinker->flags & SHRINKER_NUMA_AWARE) ? nid : 0,
++			};
++			unsigned long count, ret;
++
++			count = shrinker->count_objects(shrinker, &sc);
++			if (count && count != SHRINK_EMPTY) {
++				sc.nr_to_scan = count;
++				sc.nr_scanned = count;
++				ret = shrinker->scan_objects(shrinker, &sc);
++				req->counted += count;
++				if (ret != SHRINK_STOP)
++					req->freed += ret;
++			}
++			if (!(shrinker->flags & SHRINKER_NUMA_AWARE))
++				break;
++		}
++	}
++	up_read(&shrinker_rwsem);
++	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
++	complete(&req->done);
++	return 0;
++}
++
++static int shrink_module_handler(struct ctl_table *table, int write, void *buffer,
++				 size_t *lenp, loff_t *ppos)
++{
++	struct shrink_module_req req = {};
++	struct ctl_table t = *table;
++	struct task_struct *tsk;
++	int ret;
++
++	mutex_lock(&shrink_module_lock);
++	if (!write) {
++		t.data = shrink_module_last;
++		t.maxlen = sizeof(shrink_module_last);
++		ret = proc_dostring(&t, 0, buffer, lenp, ppos);
++		goto out;
++	}
++	t.data = req.name;
++	t.maxlen = sizeof(req.name);
++	ret = proc_dostring(&t, 1, buffer, lenp, ppos);
++	if (ret)
++		goto out;
++	if (!req.name[0]) {
++		ret = -EINVAL;
++		goto out;
++	}
++	init_completion(&req.done);
++	tsk = kthread_run(shrink_module_thread, &req, "kswapd_shrink");
++	if (IS_ERR(tsk)) {
++		ret = PTR_ERR(tsk);
++		goto out;
++	}
++	wait_for_completion(&req.done);
++	snprintf(shrink_module_last, sizeof(shrink_module_last), "%s %u %lu %lu", req.name,
++		 req.shrinkers, req.counted, req.freed);
++	if (!req.shrinkers)
++		ret = -ENOENT;
++out:
++	mutex_unlock(&shrink_module_lock);
++	return ret;
++}
++
++static struct ctl_table vm_shrink_module_table[] = {
++	{
++		.procname	= "shrink_module",
++		.mode		= 0600,
++		.proc_handler	= shrink_module_handler,
++	},
++	{}
++};
++
++static int __init shrink_module_init(void)
++{
++	register_sysctl_init("vm", vm_shrink_module_table);
++	return 0;
++}
++late_initcall(shrink_module_init);
++#endif
++
+ static void drop_slab_node(int nid)
+ {
+ 	unsigned long freed;
+-- 
+2.53.0
+
