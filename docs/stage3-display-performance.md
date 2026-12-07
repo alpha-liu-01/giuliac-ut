@@ -1833,6 +1833,43 @@ image's script is back and no tmpfs is left. The phone stays on the test kernel.
 committing 0010 on the fork's `giuliac-ut` branch, rebuilding (a release string without `-dirty`),
 the new hash in `tools/fetch-inputs.sh`, and the four external modules rebuilt for that string.
 
+**Committed and built (the same day, at the maintainer's request).**
+- **The commit.** `101ab54c2109` on the kernel fork (`git am` of 0010, so its author, date and message
+  are the patch's; author and committer the maintainer's GitHub noreply address). Its tree is the
+  tested one, and it was pushed to the fork's `giuliac-ut` branch, a fast-forward from `401c752bf`.
+  The release tag `v0.1.0-alpha.1` stays at `401c752bf`.
+- **The patch file.** `kernel/patches/0010` was regenerated from the commit; only its first line, the
+  hash, changed.
+- **The source pin.** `tools/fetch-inputs.sh` fetches the kernel at `101ab54c2109`.
+- **The kernel.** Rebuilt from the clean tree: `6.1.175-halium-g101ab54c2109`, `Image`
+  `1374288989d0...`. `vmlinux.symvers` and `Module.symvers` are still byte for byte the release's,
+  and there is no new warning.
+- **The boot image.** `out/images/boot.img` is `79d58985...`. `out/images/init_boot.img` was put back
+  to the release's (`41a48e35...`): a fresh one came out `caf3d7ee...`, again differing from the
+  release's in its archive headers only.
+- **The development image.** `ubuntu.img` `b3ca51e8...`, `userdata-ut.img` `1d961dae...`. Read back
+  with `debugfs`:
+  - `performance-service.py` is `65a778ec...` and the D-Bus policy is the new one;
+  - `hci_vhci.ko`, `ntsync.ko`, `usb_f_mtp.ko` and the patched `bluetooth.ko` all carry
+    `vermagic=6.1.175-halium-g101ab54c2109`;
+  - Xwayland is unchanged (`66163a00...`).
+
+**Installed (the maintainer: image installed, `boot.img` flashed to `boot_a`, boot at 14:09).** The
+boot check:
+- **The kernel.** `6.1.175-halium-g101ab54c2109`, with `/proc/sys/vm/shrink_module`.
+- **The files.** `performance-service.py` (`65a778ec...`), Xwayland (`66163a00...`) and the four
+  modules are the image's files, with no bind mount on any of them. No test tmpfs, and no
+  `ubuntu.img.new` left behind.
+- **The modules.** The same 518 as on the release kernel's boot, by name. `ntsync`, `hci_vhci`,
+  `usb_f_mtp` and `bluetooth` are loaded; the loaded `bluetooth` has the image's patched module's
+  `srcversion`. `/dev/ntsync` is there.
+- **The service.** `Performance1` answers `Version` 3 (D-Bus activated).
+- **Health.** Failed units: `console-setup.service` only. 46 kinds of error message, against 49, 51
+  and 53 in the three boots before, and none that is new. No GPU fault. Wi-Fi and mobile data
+  connected; USB in `giuliac_dev` with the gadget bound.
+- **Not repeated:** the reclaim test. The installed script is the file tested on the test kernel,
+  and the kernel's change is the same commit.
+
 Found
 on the way: `tools/make-halium-images.sh` today makes an `init_boot.img` whose files are the
 release's but whose archive headers differ (`d501d539...` against `41a48e35...`, most likely the
@@ -3981,6 +4018,13 @@ Android build.
   check: the same 518 modules, no new error kind, no GPU fault. P19 live: an idle background process
   had 199.5 MB pushed out within 3 s of `GpuBackground`, with no memory pressure; a drawing one took
   its memory back at its next frame; all back when the game ended.
+- 2026-12-07: kernel commit `101ab54c2109` pushed to the fork's `giuliac-ut`; `tools/fetch-inputs.sh`
+  pinned to it; kernel `6.1.175-halium-g101ab54c2109` (`boot.img` `79d58985...`, symbol lists
+  unchanged); image `b3ca51e8...` with the service and the four modules rebuilt for that kernel;
+  sent over USB (checksum checked on the phone).
+- 2026-12-07: installed by the maintainer, `boot_a` flashed with `79d58985...`; boot check clean
+  (the same 518 modules, the four rebuilt modules loaded, `Performance1` version 3, no new error kind,
+  no GPU fault).
 
 ## Sources
 

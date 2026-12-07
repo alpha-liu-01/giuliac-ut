@@ -55,12 +55,13 @@ if [ "$WHAT" = all ] || [ "$WHAT" = kernel ]; then
 	# The kernel as built, from the port's forks of LineageOS's trees (branch giuliac-ut in each;
 	# docs/stage5-release.md, "The kernel source repositories"). The kernel: LineageOS's tree at
 	# 3127ab97 (the stock kernel's commit) with kernel/patches/ committed on top, so the release
-	# string's git hash is the released kernel's (6.1.175-halium-g401c752bf56d). Beside it, the
+	# string's git hash is the built kernel's (6.1.175-halium-g101ab54c2109 since 0010, 2026-12-07;
+	# release v0.1.0-alpha.1 was 6.1.175-halium-g401c752bf56d, tag v0.1.0-alpha.1). Beside it, the
 	# module sources the stock vendor modules came from: 23 Kconfig symlinks of the kernel tree
 	# point into it. LineageOS has since rewritten both branches, and neither pinned commit is
 	# on them any more.
 	git_at https://github.com/alpha-liu-01/android_kernel_oneplus_sm8650.git \
-		"$T/kernel/sm8650" 401c752bf56d690026346e286333d31cb192eaaf
+		"$T/kernel/sm8650" 101ab54c210914050587d00d056ba6ae82aa1efb
 	git_at https://github.com/alpha-liu-01/android_kernel_oneplus_sm8650-modules.git \
 		"$T/kernel/sm8650-modules" 9c789e62f8f7f76754ff9db257ab08c4e212a6cc
 fi
