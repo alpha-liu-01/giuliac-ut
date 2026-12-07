@@ -3508,6 +3508,21 @@ Xwayland was stopped and its file removed from `/tmp`.
 In the overlay: Xwayland `590527b3...`, from `tools/xwayland/build.sh` run from clean sources with
 `xwayland-0001` to `0008`: the live-tested build.
 
+Image with it (2026-12-07): `ubuntu.img` `d79fc655...`, `userdata-ut.img` `485e5a93...` (log
+`out/build-rootfs-p18.log`); read back from the image: `usr/bin/Xwayland` `590527b3...` (0755), and as in
+image `b3ca51e8...`, `performance-service.py` `65a778ec...` and Mir's `libmir1server.so.53` `a78ef364...`.
+Sent over Wi-Fi (`10.0.0.113`), checksum checked on the phone.
+
+**The boot check** (image `d79fc655...`, 2026-12-07, boot at 16:34, kernel `6.1.175-halium-g101ab54c2109`):
+`Xwayland` (`590527b3...`), `performance-service.py` (`65a778ec...`) and Mir (`a78ef364...`) read from the
+image, no mounts over them; `ubuntu.img.new` and the test's `/tmp/giuliac-rootful` gone. Lomiri started
+its `:0` Xwayland from the image's file at a test client's connection (`:0 -rootless ... -terminate`, no
+`-shm`, on the GPU), with no `_XWAYLAND_SHOWN` (rootless, unchanged). 518 modules loaded, ntsync,
+`hci_vhci`, `usb_f_mtp` and `bluetooth` among them; `Performance1` version 3. Failed units:
+`console-setup` only (always); 46 kinds of error line against 47, 49 and 51 the three boots before, none
+new; no GPU fault. Wi-Fi and mobile data connected; USB in `giuliac_dev`, the gadget configured.
+**Done** in the image.
+
 **For UTDeck:** start `Xwayland :50 -geometry 2780x1264 -fullscreen` with `XWAYLAND_HIDDEN=1` and
 `XWAYLAND_APP_ID=utdeck.alphaliu01_utdeck`; set `_XWAYLAND_SHOWN` on the root window (CARDINAL, format
 32, one item) to 1 to show and 0 to hide, and watch the root window's PropertyNotify for Xwayland's own 0
@@ -4115,6 +4130,10 @@ Android build.
   `_XWAYLAND_SHOWN` (`XWAYLAND_HIDDEN`), a close from Lomiri only hiding it (`xwayland-0008`);
   live-tested as a second X server beside Lomiri's; found that a rootful screen has only the X server's
   generic Present (copies, 60 Hz, shown or hidden); in the overlay (`590527b3...`).
+- 2026-12-07: image `d79fc655...` with Xwayland `590527b3...` (P18); sent over Wi-Fi (checksum checked on
+  the phone).
+- 2026-12-07: boot check of `d79fc655...`: Xwayland from the image (Lomiri's `:0` on it), no new error
+  kind, no GPU fault.
 
 ## Sources
 
