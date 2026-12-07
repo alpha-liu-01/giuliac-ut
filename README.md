@@ -72,7 +72,7 @@ mixed.
 ### X11 programs (Xwayland)
 
 Stock Ubuntu Touch runs X11 programs through Xwayland drawing in software on phones like this one.
-Here Xwayland is rebuilt (`tools/xwayland/`, patches 0001 to 0006):
+Here Xwayland is rebuilt (`tools/xwayland/`, patches 0001 to 0008):
 
 - **Drawn on the GPU** through a libhybris backend for glamor (Xwayland's OpenGL renderer), with
   DRI3, so GPU programs hand their frames to Xwayland without a copy.
@@ -84,6 +84,9 @@ Here Xwayland is rebuilt (`tools/xwayland/`, patches 0001 to 0006):
   it to the screen, with touch and mouse input mapped back.
 - **Pictures smaller than their window are scaled up**, for games that keep a fullscreen window but
   render at a lower resolution.
+- **An app's own X screen.** An app can run a rootful Xwayland (the whole X screen as one window) as
+  its own fullscreen window, under its app id, and show or hide it on request; closing its card only
+  hides it, so the X programs on it keep running.
 - **Morph no longer closes at its first page** when an X server is running
   (`patches/lxc-android-config/`).
 

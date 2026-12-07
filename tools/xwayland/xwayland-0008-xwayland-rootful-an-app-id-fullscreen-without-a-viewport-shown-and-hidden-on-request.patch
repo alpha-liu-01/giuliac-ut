@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:00:00 -0500
+Subject: [PATCH] xwayland: rootful, an app id, fullscreen without a viewport,
+ and a window shown and hidden on request
+
+UTDeck runs Steam's interface on a rootful Xwayland of its own (on the
+GPU), all the time, as it ran Steam on Xvfb: also while UTDeck's app is
+closed. Its window is to be UTDeck's, fullscreen, and on the screen only
+while UTDeck shows Steam. Rootful only; a rootless Xwayland is unchanged.
+
+- The app id: XWAYLAND_APP_ID, if set, instead of
+  org.freedesktop.Xwayland, so the compositor counts the window as that
+  app's.
+- Fullscreen without wp_viewporter (Mir 1.8 has none): -fullscreen is
+  kept and the screen is shown as it is, unscaled, instead of being
+  ignored. Right when the screen is the size the compositor gives a
+  fullscreen window (-geometry), which is the caller's to choose; another
+  size is logged ("XWAYLAND: the compositor gives the fullscreen window
+  ...").
+- Shown and hidden on request, with XWAYLAND_HIDDEN set (1: the window
+  starts hidden, 0: shown; unset: as before). The root window's
+  _XWAYLAND_SHOWN (CARDINAL, 1 shown, 0 hidden) says which, and an X
+  client that sets it shows or hides the window. Hidden, the window has
+  no xdg_toplevel and no buffer, so the compositor shows nothing (no
+  window, no card); shown, a new toplevel is made as at a start (app id,
+  fullscreen) with the screen's whole picture. X clients go on while it
+  is hidden and damage is kept for the next show; a rootful screen has
+  no Xwayland Present (it is for rootless ones), so Present copies on the
+  X server's own 60 Hz clock whether the window is shown or not, and no
+  client waits on the hidden surface. A close from the compositor (its
+  card swiped away, its app closed) hides it and sets _XWAYLAND_SHOWN to
+  0, instead of ending the server. The state outlives a server reset (the
+  last client gone). Not with -decorate.
+
+Xwayland logs "XWAYLAND: the rootful window shown (why)" and "hidden".
+---
+ hw/xwayland/xwayland-screen.c |   59 ++++++++++-
+ hw/xwayland/xwayland-screen.h |    8 +
+ hw/xwayland/xwayland-window.c |  217 +++++++++++++++++++++++++++++++++++++-----
+ hw/xwayland/xwayland-window.h |   10 +
+ 4 files changed, 268 insertions(+), 26 deletions(-)
+
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -170,12 +170,21 @@
+     if (rec->win->drawable.pScreen != screen)
+         return;
+ 
++    xwl_screen = xwl_screen_get(screen);
++
++    /* A rootful window shown or hidden on request (a new value only: a
++     * deleted property changes nothing) */
++    if (rec->prop->propertyName == xwl_screen->shown_prop) {
++        if (rec->win == screen->root && xwl_screen->rootful_show_hide &&
++            rec->state == PropertyNewValue)
++            xwl_window_rootful_shown_property(xwl_screen, rec->prop);
++        return;
++    }
++
+     xwl_window = xwl_window_get(rec->win);
+     if (!xwl_window)
+         return;
+ 
+-    xwl_screen = xwl_screen_get(screen);
+-
+     if (rec->prop->propertyName == xwl_screen->allow_commits_prop)
+         xwl_window_update_property(xwl_window, rec);
+ }
+@@ -238,6 +247,7 @@
+     wl_display_disconnect(xwl_screen->display);
+ 
+     screen->CloseScreen = xwl_screen->CloseScreen;
++    free(xwl_screen->rootful_app_id);
+     free(xwl_screen);
+ 
+     return screen->CloseScreen(screen);
+@@ -391,6 +401,10 @@
+         if (!xwl_window->allow_commits)
+             continue;
+ 
++        /* A hidden rootful window keeps its damage until it is shown */
++        if (xwl_window->hidden)
++            continue;
++
+ #ifdef XWL_HAS_GLAMOR
+         if (xwl_screen->glamor && !xwl_glamor_allow_commits(xwl_window))
+             continue;
+@@ -737,6 +751,7 @@
+ xwl_screen_init(ScreenPtr pScreen, int argc, char **argv)
+ {
+     static const char allow_commits[] = "_XWAYLAND_ALLOW_COMMITS";
++    static const char shown[] = "_XWAYLAND_SHOWN";
+     struct xwl_screen *xwl_screen;
+     Pixel red_mask, blue_mask, green_mask;
+     int ret, bpc, green_bpc, i;
+@@ -905,9 +920,39 @@
+         return FALSE;
+     }
+ 
+-    if (xwl_screen->fullscreen && !xwl_screen_has_viewport_support(xwl_screen)) {
+-        ErrorF("missing viewport support in the compositor, ignoring fullscreen\n");
+-        xwl_screen->fullscreen = FALSE;
++    /* Without wp_viewporter (Mir 1.8) the screen cannot be scaled to the
++     * output, so it goes fullscreen as it is: right when the screen is the
++     * size the compositor gives a fullscreen window (-geometry), which is the
++     * caller's to choose.
++     */
++    if (xwl_screen->fullscreen && !xwl_screen_has_viewport_support(xwl_screen))
++        ErrorF("XWAYLAND: no viewport support in the compositor: fullscreen "
++               "without scaling, the screen stays %dx%d\n",
++               xwl_screen->width, xwl_screen->height);
++
++    /* Rootful: the window's app id, and its showing and hiding on request
++     * (XWAYLAND_HIDDEN: 1 starts it hidden, 0 shown).
++     */
++    {
++        const char *app_id = getenv("XWAYLAND_APP_ID");
++        const char *hidden = getenv("XWAYLAND_HIDDEN");
++
++        if (xwl_screen->rootless) {
++            if ((app_id && *app_id) || (hidden && *hidden))
++                ErrorF("XWAYLAND: XWAYLAND_APP_ID and XWAYLAND_HIDDEN are for "
++                       "a rootful Xwayland, ignored\n");
++        }
++        else {
++            if (app_id && *app_id)
++                xwl_screen->rootful_app_id = strdup(app_id);
++
++            if (hidden && *hidden && xwl_screen->decorate)
++                ErrorF("XWAYLAND: XWAYLAND_HIDDEN is ignored with -decorate\n");
++            else if (hidden && *hidden) {
++                xwl_screen->rootful_show_hide = TRUE;
++                xwl_window_rootful_init_shown(strcmp(hidden, "0") == 0);
++            }
++        }
+     }
+ 
+     if (xwl_screen->host_grab && xwl_screen->rootless) {
+@@ -1027,6 +1072,10 @@
+     if (xwl_screen->allow_commits_prop == BAD_RESOURCE)
+         return FALSE;
+ 
++    xwl_screen->shown_prop = MakeAtom(shown, strlen(shown), TRUE);
++    if (xwl_screen->shown_prop == BAD_RESOURCE)
++        return FALSE;
++
+     AddCallback(&PropertyStateCallback, xwl_property_callback, pScreen);
+     AddCallback(&RootWindowFinalizeCallback, xwl_root_window_finalized_callback, pScreen);
+ 
+--- a/hw/xwayland/xwayland-screen.h
++++ b/hw/xwayland/xwayland-screen.h
+@@ -139,6 +139,14 @@
+     struct glamor_context *glamor_ctx;
+ 
+     Atom allow_commits_prop;
++    /* Rootful only. rootful_app_id: the window's app id (XWAYLAND_APP_ID),
++     * NULL for Xwayland's own. rootful_show_hide (XWAYLAND_HIDDEN set): the
++     * window is shown and hidden by _XWAYLAND_SHOWN on the root window
++     * (shown_prop), and a close from the compositor hides it.
++     */
++    char *rootful_app_id;
++    Bool rootful_show_hide;
++    Atom shown_prop;
+ 
+     /* The preferred GLVND vendor. If NULL, "mesa" is assumed. */
+     const char *glvnd_vendor;
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -929,7 +929,10 @@
+ static void
+ xwl_window_rootful_set_app_id(struct xwl_window *xwl_window)
+ {
+-    const char *app_id = "org.freedesktop.Xwayland";
++    const char *app_id = xwl_window->xwl_screen->rootful_app_id;
++
++    if (!app_id)
++        app_id = "org.freedesktop.Xwayland";
+ 
+ #ifdef XWL_HAS_LIBDECOR
+     if (xwl_window->libdecor_frame)
+@@ -1104,16 +1107,44 @@
+     if (width == 0 && height == 0)
+         return;
+ 
++    /* Fullscreen without wp_viewporter: the screen is shown as it is, so a
++     * size of the compositor's other than the screen's is only logged (once
++     * for each size). */
++    if (xwl_screen->fullscreen && !xwl_screen_has_viewport_support(xwl_screen) &&
++        (width != xwl_screen->width || height != xwl_screen->height) &&
++        (width != xwl_window->unscaled_width ||
++         height != xwl_window->unscaled_height)) {
++        ErrorF("XWAYLAND: the compositor gives the fullscreen window %dx%d, "
++               "the screen is %dx%d and is not scaled\n",
++               width, height, xwl_screen->width, xwl_screen->height);
++        xwl_window->unscaled_width = width;
++        xwl_window->unscaled_height = height;
++    }
++
+     if (!xwl_screen->fullscreen) {
+         /* This will be committed by the xdg_surface.configure handler */
+         xwl_window_maybe_resize(xwl_window, width, height);
+     }
+ }
+ 
++static void xwl_window_rootful_set_shown(struct xwl_window *xwl_window,
++                                         Bool shown, const char *why);
++static void xwl_window_rootful_publish_shown(struct xwl_window *xwl_window);
++
+ static void
+ xdg_toplevel_handle_close(void *data,
+                           struct xdg_toplevel *xdg_toplevel)
+ {
++    struct xwl_window *xwl_window = data;
++
++    /* Shown and hidden on request: the window is hidden, the X server and
++     * its clients go on, and _XWAYLAND_SHOWN tells that it was closed. */
++    if (xwl_window->xwl_screen->rootful_show_hide) {
++        xwl_window_rootful_set_shown(xwl_window, FALSE, "closed by the compositor");
++        xwl_window_rootful_publish_shown(xwl_window);
++        return;
++    }
++
+     DebugF("Terminating on compositor request");
+     GiveUp(0);
+ }
+@@ -1124,6 +1155,159 @@
+ };
+ 
+ static Bool
++xwl_window_rootful_create_toplevel(struct xwl_window *xwl_window)
++{
++    struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
++
++    xwl_window->xdg_surface =
++        xdg_wm_base_get_xdg_surface(xwl_screen->xdg_wm_base, xwl_window->surface);
++    if (xwl_window->xdg_surface == NULL) {
++        ErrorF("Failed creating xdg_wm_base xdg_surface\n");
++        return FALSE;
++    }
++
++    xwl_window->xdg_toplevel =
++        xdg_surface_get_toplevel(xwl_window->xdg_surface);
++    if (xwl_window->xdg_toplevel == NULL) {
++        ErrorF("Failed creating xdg_toplevel\n");
++        xdg_surface_destroy(xwl_window->xdg_surface);
++        xwl_window->xdg_surface = NULL;
++        return FALSE;
++    }
++
++    xdg_surface_add_listener(xwl_window->xdg_surface,
++                             &xdg_surface_listener, xwl_window);
++
++    xdg_toplevel_add_listener(xwl_window->xdg_toplevel,
++                              &xdg_toplevel_listener,
++                              xwl_window);
++
++    return TRUE;
++}
++
++/* Whether the rootful window is shown, when it is shown and hidden on
++ * request: -1 until set from XWAYLAND_HIDDEN at the server's start. It
++ * outlives a server reset (the last client gone), which makes the root
++ * window and its surface again.
++ */
++static int rootful_shown = -1;
++
++void
++xwl_window_rootful_init_shown(Bool shown)
++{
++    if (rootful_shown == -1)
++        rootful_shown = shown;
++}
++
++/* Sets _XWAYLAND_SHOWN on the root window to whether the window is shown,
++ * for X clients to read (CARDINAL, 1 shown, 0 hidden). */
++static void
++xwl_window_rootful_publish_shown(struct xwl_window *xwl_window)
++{
++    CARD32 value = !xwl_window->hidden;
++
++    dixChangeWindowProperty(serverClient, xwl_window->window,
++                            xwl_window->xwl_screen->shown_prop, XA_CARDINAL,
++                            32, PropModeReplace, 1, &value, TRUE);
++}
++
++/* Hidden: the toplevel destroyed, so the compositor drops the window, and
++ * no buffer attached. The X server and its clients go on, and damage is
++ * kept for the next show (xwl_screen_post_damage()). A rootful screen has
++ * no Xwayland Present (xwl_present_init() is for rootless ones): Present
++ * copies on the X server's own 60 Hz clock, whether the window is shown or
++ * not, so no client waits on the surface.
++ */
++static void
++xwl_window_rootful_hide(struct xwl_window *xwl_window)
++{
++    xwl_window->hidden = TRUE;
++
++    /* The compositor may never answer it now */
++    if (xwl_window->frame_callback) {
++        wl_callback_destroy(xwl_window->frame_callback);
++        xwl_window->frame_callback = NULL;
++    }
++
++    if (xwl_window->xdg_toplevel)
++        xdg_toplevel_destroy(xwl_window->xdg_toplevel);
++    if (xwl_window->xdg_surface)
++        xdg_surface_destroy(xwl_window->xdg_surface);
++    xwl_window->xdg_toplevel = NULL;
++    xwl_window->xdg_surface = NULL;
++    xwl_window->wl_output_fullscreen = NULL;
++
++    /* No buffer on the surface, for its next xdg_surface */
++    wl_surface_attach(xwl_window->surface, NULL, 0, 0);
++    wl_surface_commit(xwl_window->surface);
++}
++
++/* Shown: a new toplevel, as at a normal start (app id, title, fullscreen at
++ * its first configure), with the screen's whole picture in its next buffer.
++ */
++static Bool
++xwl_window_rootful_show(struct xwl_window *xwl_window)
++{
++    WindowPtr window = xwl_window->window;
++
++    if (!xwl_window_rootful_create_toplevel(xwl_window))
++        return FALSE;
++
++    xwl_window->hidden = FALSE;
++    xwl_window_rootful_update_title(xwl_window);
++    xwl_window_rootful_set_app_id(xwl_window);
++    wl_surface_commit(xwl_window->surface);
++
++    if (window_get_damage(window))
++        DamageDamageRegion(&window->drawable, &window->winSize);
++
++    return TRUE;
++}
++
++static void
++xwl_window_rootful_set_shown(struct xwl_window *xwl_window, Bool shown,
++                             const char *why)
++{
++    rootful_shown = shown;
++
++    if (!xwl_window || xwl_window->hidden == !shown)
++        return;
++
++    if (shown) {
++        if (!xwl_window_rootful_show(xwl_window))
++            return;
++    }
++    else
++        xwl_window_rootful_hide(xwl_window);
++
++    wl_display_flush(xwl_window->xwl_screen->display);
++    ErrorF("XWAYLAND: the rootful window %s (%s)\n",
++           shown ? "shown" : "hidden", why);
++}
++
++/* _XWAYLAND_SHOWN given a new value by a client (or by Xwayland itself) */
++void
++xwl_window_rootful_shown_property(struct xwl_screen *xwl_screen,
++                                  PropertyPtr prop)
++{
++    struct xwl_window *xwl_window = xwl_window_get(xwl_screen->screen->root);
++    Bool shown;
++
++    if (prop->format != 32 || prop->size < 1) {
++        ErrorF("XWAYLAND: _XWAYLAND_SHOWN is not a 32-bit value, ignored\n");
++        return;
++    }
++
++    shown = ((CARD32 *) prop->data)[0] != 0;
++    if (!xwl_window) {
++        rootful_shown = shown;
++        return;
++    }
++
++    xwl_window_rootful_set_shown(xwl_window, shown, "_XWAYLAND_SHOWN");
++}
++
++static Bool
+ xwl_create_root_surface(struct xwl_window *xwl_window)
+ {
+     struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
+@@ -1144,29 +1328,17 @@
+     else
+ #endif
+     {
+-        xwl_window->xdg_surface =
+-            xdg_wm_base_get_xdg_surface(xwl_screen->xdg_wm_base, xwl_window->surface);
+-        if (xwl_window->xdg_surface == NULL) {
+-            ErrorF("Failed creating xdg_wm_base xdg_surface\n");
+-            goto err_surf;
+-        }
+-
+-        xwl_window->xdg_toplevel =
+-            xdg_surface_get_toplevel(xwl_window->xdg_surface);
+-        if (xwl_window->xdg_surface == NULL) {
+-            ErrorF("Failed creating xdg_toplevel\n");
+-            goto err_surf;
+-        }
+-
+         wl_surface_add_listener(xwl_window->surface,
+                                 &surface_listener, xwl_window);
+ 
+-        xdg_surface_add_listener(xwl_window->xdg_surface,
+-                                 &xdg_surface_listener, xwl_window);
+-
+-        xdg_toplevel_add_listener(xwl_window->xdg_toplevel,
+-                                  &xdg_toplevel_listener,
+-                                  xwl_window);
++        /* Shown and hidden on request, starting (or reset) hidden: the
++         * surface without a toplevel until it is shown */
++        if (xwl_screen->rootful_show_hide && rootful_shown == 0) {
++            xwl_window->hidden = TRUE;
++            ErrorF("XWAYLAND: the rootful window starts hidden\n");
++        }
++        else if (!xwl_window_rootful_create_toplevel(xwl_window))
++            goto err_surf;
+     }
+ 
+     xwl_window_rootful_update_title(xwl_window);
+@@ -1287,6 +1459,9 @@
+             xwl_screen->tearing_control_manager, xwl_window->surface);
+     }
+ 
++    if (!xwl_screen->rootless && xwl_screen->rootful_show_hide)
++        xwl_window_rootful_publish_shown(xwl_window);
++
+     return TRUE;
+ 
+ err:
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -141,6 +141,13 @@
+     /* If TRUE, the window buffer format supports scanout with implicit modifier */
+     Bool has_implicit_scanout_support;
+     struct wp_tearing_control_v1 *tearing_control;
++    /* Rootful, shown and hidden on request: no xdg_toplevel, so the
++     * compositor shows nothing, and no buffer is attached.
++     */
++    Bool hidden;
++    /* Rootful fullscreen without wp_viewporter: the last size the compositor
++     * gave that is not the screen's (logged once each) */
++    int unscaled_width, unscaled_height;
+     /* The opaque region last set (rootless depth-24 windows), 0x0 if none */
+     int opaque_width, opaque_height;
+ };
+@@ -164,6 +171,9 @@
+ Bool xwl_window_is_toplevel(WindowPtr window);
+ void xwl_window_check_resolution_change_emulation(struct xwl_window *xwl_window);
+ void xwl_window_rootful_update_title(struct xwl_window *xwl_window);
++void xwl_window_rootful_init_shown(Bool shown);
++void xwl_window_rootful_shown_property(struct xwl_screen *xwl_screen,
++                                       PropertyPtr prop);
+ void xwl_window_rootful_update_fullscreen(struct xwl_window *xwl_window,
+                                           struct xwl_output *xwl_output);
+ void xwl_window_set_window_pixmap(WindowPtr window, PixmapPtr pixmap);

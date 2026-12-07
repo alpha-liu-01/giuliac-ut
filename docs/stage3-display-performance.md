@@ -3430,6 +3430,91 @@ decide: drawing the controls over the whole screen (outside the game's picture) 
 for Wine and X11 alike, and Wine's patch 0035 left on the whole surface (it is already) rather than
 moved into the picture. The X11 test with a game (Desk Job by touch) is UTDeck's stage 7.5, L16.
 
+### Items 19 and 20: P18, a rootful Xwayland that is an app's window (2026-12-07)
+
+Asked from UTDeck (`stage6-port-items-for-giuliac-ut.md`, P18 of 2026-12-06 and its addition of
+2026-12-07). UTDeck's stage 8.8 runs Steam's interface on the GPU on a rootful Xwayland of its own
+(`Xwayland :N -geometry 2780x1264 -fullscreen`; *rootful* = Xwayland shows its whole X screen as one
+Wayland window, unlike Lomiri's rootless `:0`, where each X11 window is a window of its own). Steam lives
+there all the time, as it lived on Xvfb, also while UTDeck's app is closed. Asked:
+1. the window's app id from an environment variable, so it is UTDeck's window;
+2. fullscreen without `wp_viewporter` (Mir 1.8 has none; upstream then ignores `-fullscreen`);
+3. a start hidden on request: X clients run, but there is no window on Lomiri;
+4. shown and hidden while it runs, by something an X client can set;
+5. a close from Lomiri (the card swiped away) hiding the window instead of ending the X server.
+
+**`xwayland-0008`**, Xwayland only; a rootless Xwayland (Lomiri's `:0`) is unchanged:
+- **The app id:** `XWAYLAND_APP_ID`, Xwayland's own `org.freedesktop.Xwayland` without it.
+- **Fullscreen:** `-fullscreen` is kept without a viewport, and the screen is shown unscaled. Asked was
+  "when the screen's size equals the output's", but Mir tells only Lomiri's own Xwayland that the output
+  is turned (`mir1-0003`), so this Xwayland sees the portrait 1264x2780 output and such a check would
+  refuse a landscape screen. Lomiri sizes the window itself (`qtmir-0004` turns a fullscreen window's
+  area while Lomiri is landscape). Logged at the start: "no viewport support in the compositor:
+  fullscreen without scaling, the screen stays 2780x1264"; a size from Lomiri other than the screen's is
+  logged once each ("the compositor gives the fullscreen window ...").
+- **Shown and hidden:** only with `XWAYLAND_HIDDEN` set (1: starts hidden, 0: starts shown); without it,
+  upstream's behaviour (no property, a close ends the server). The root window's `_XWAYLAND_SHOWN`
+  (CARDINAL, 1 shown, 0 hidden) is set by Xwayland at its start and at each change it makes; an X client
+  that writes it shows or hides the window; deleting it changes nothing.
+  - Hidden: the `xdg_toplevel` and `xdg_surface` destroyed and no buffer on the surface. Read in Mir 1.8.3
+    first (`window_wl_surface_role.cpp`, `wl_surface.cpp`): the toplevel is the surface's role, its end
+    removes Lomiri's window, and the same `wl_surface` takes a new one later. Xwayland keeps the surface
+    and its buffers, drops a frame callback Lomiri may never answer now, and keeps the damage.
+  - Shown: a new toplevel as at a start (title, app id, fullscreen at its first configure), the whole
+    screen drawn into its first buffer.
+  - A close from Lomiri (`xdg_toplevel.close`) hides the window and sets `_XWAYLAND_SHOWN` to 0.
+  - The state outlives a server reset. Xwayland resets when its last client leaves (unless `-noreset`),
+    which makes the root window and its surface again, so the state lives outside the screen.
+  - Not with `-decorate` (logged, ignored).
+  - Logged: "XWAYLAND: the rootful window starts hidden", "... shown (_XWAYLAND_SHOWN)", "... hidden
+    (closed by the compositor)".
+
+**Found on the way: a rootful Xwayland has no Present of its own.** Upstream enables Xwayland's Present
+only when rootless (`xwl_screen_init()`: `if (xwl_screen->glamor && xwl_screen->rootless)`). A rootful
+screen gets the X server's generic one: every frame copied into the screen, on a 60 Hz clock of its own
+that never looks at the Wayland surface. The first build also had Present stop flipping onto the hidden
+window and slow its timer to once a second. The test showed frames completing 30 times a second while
+hidden and the MSC (Present's frame counter) going up 60 a second, shown or hidden, and a build with a
+debug line showed Xwayland's Present timer never ran; so those parts were taken out. Slowing the generic
+clock while hidden would make the MSC jump, which clients do not expect, so it is left alone. What that
+means for UTDeck:
+- no client ever waits on the hidden window;
+- a client that keeps drawing while hidden keeps drawing at up to 60 frames a second (into the X screen,
+  not into Wayland buffers), so minimizing Steam's windows inside the screen when it is hidden, as UTDeck
+  plans, is what stops Steam's drawing;
+- nothing is flipped on a rootful screen: every frame is copied once (P7's flips are for `:0`).
+
+**Live on the Ace 5** (the maintainer's OK; UTDeck in front, held sideways). A second, test Xwayland
+from `/tmp` as `:51 -geometry 2780x1264 -fullscreen`, with UTDeck's app id `utdeck.alphaliu01_utdeck`,
+beside Lomiri's `:0` and UTDeck's Steam on Xvfb `:50`, neither touched; Lomiri not restarted
+(`tools/phone-debug/xwayland-rootful-test.sh`). `tools/phone-debug/x11-rootful-show-test.py` made a
+window of the screen's size, presented DRI3 frames as a FIFO swapchain does (30 a second at most), and
+set or watched `_XWAYLAND_SHOWN`:
+
+| Step | Result |
+| --- | --- |
+| Start with `XWAYLAND_HIDDEN=1` | "the rootful window starts hidden", `_XWAYLAND_SHOWN` 0, nothing on Lomiri |
+| Shown, hidden, shown by the property (three runs) | fullscreen with no top bar, in UTDeck's card, gone and back at each change (the maintainer); frames completed at 29.7 a second throughout, all copies; the test Xwayland's CPU 0.14 s per 10 s hidden, 0.25 s shown |
+| A reset with the window shown | it came back shown: Lomiri first gave 2780x1192 (logged), then kept the fullscreen ("Initial window state is fullscreen, not using saved state") |
+| A reset with the window hidden | it came back hidden ("starts hidden") |
+| The card swiped away during a watch | the window gone; `_XWAYLAND_SHOWN` 0 from Xwayland 1.4 s into the watch ("hidden (closed by the compositor)"); the X server (the same process) and the client went on, frames at 29.8 a second; UTDeck's own window stayed (the maintainer) |
+
+No GPU fault; no crash line in the test server's log. Lomiri's "Received a surface count changed event
+from an app that's not in the Launcher model" came with each show, as it does for UTDeck's own windows
+all through this boot (from 15:34, before the test). Not run on its own: a start with
+`XWAYLAND_HIDDEN=0`, which takes the same path as the reset with the window shown. Afterwards the test
+Xwayland was stopped and its file removed from `/tmp`.
+
+In the overlay: Xwayland `590527b3...`, from `tools/xwayland/build.sh` run from clean sources with
+`xwayland-0001` to `0008`: the live-tested build.
+
+**For UTDeck:** start `Xwayland :50 -geometry 2780x1264 -fullscreen` with `XWAYLAND_HIDDEN=1` and
+`XWAYLAND_APP_ID=utdeck.alphaliu01_utdeck`; set `_XWAYLAND_SHOWN` on the root window (CARDINAL, format
+32, one item) to 1 to show and 0 to hide, and watch the root window's PropertyNotify for Xwayland's own 0
+after a close. A reset (Steam's last X connection gone) keeps the state. Not checked in the port: Steam
+on it, Lomiri's landscape rule from UTDeck's desktop file for this window, and whether Lomiri pauses it
+with UTDeck's app.
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -4025,6 +4110,11 @@ Android build.
 - 2026-12-07: installed by the maintainer, `boot_a` flashed with `79d58985...`; boot check clean
   (the same 518 modules, the four rebuilt modules loaded, `Performance1` version 3, no new error kind,
   no GPU fault).
+- 2026-12-07: items 19 and 20, P18 and its addition (asked from UTDeck): a rootful Xwayland with an
+  app id from `XWAYLAND_APP_ID`, fullscreen without a viewport, and its window shown and hidden by
+  `_XWAYLAND_SHOWN` (`XWAYLAND_HIDDEN`), a close from Lomiri only hiding it (`xwayland-0008`);
+  live-tested as a second X server beside Lomiri's; found that a rootful screen has only the X server's
+  generic Present (copies, 60 Hz, shown or hidden); in the overlay (`590527b3...`).
 
 ## Sources
 
