@@ -3087,6 +3087,104 @@ which P17 then scales. Not tried yet.
 In the overlay: Xwayland `91156847...`, from `tools/xwayland/build.sh` run from clean sources with
 `xwayland-0001` to `0006`: the live-tested build.
 
+### Items 19 and 20: P16, UTDeck's touch controls for X11 games (2026-12-06)
+
+Asked from UTDeck (`stage6-port-items-for-giuliac-ut.md`, P16). UTDeck's touch controls are an
+on-screen gamepad over a game: UTDeck's input helper (`utdeck-input.py`) works a virtual pad from the
+fingers on the controls, and UTDeck's MangoHud draws them. A finger on a control must not also be a
+touch or a click for the game, so which finger is on which control has to be decided before the client
+sees the touch. For Windows games UTDeck's Wine does it (its patch 0035); for X11 games it falls to
+the port's Xwayland.
+
+**`xwayland-0007`**, in `hw/xwayland/xwayland-input.c` only, with the same files, rules and messages as
+Wine's patch, so one helper serves both:
+- Xwayland runs for the whole session, so it finds the helper by fixed names in
+  `$XDG_RUNTIME_DIR/utdeck-input/` (UTDeck's helper already writes `touch.layout` there for this):
+  `touch` (the helper's datagram socket), `touch.on` (the controls are on), `touch.layout` (read again
+  when it changes) and `menu.hold` (UTDeck's in-game menu holds the input). Without the socket nothing
+  changes. If the helper does not take a down (a socket left behind), the finger stays the client's.
+- At a finger's down on an X11 window: while the menu holds the input, it goes to the helper as `*`;
+  with the controls on, a finger on a control goes under the control's name; with them off, it stays
+  the client's and the helper is told to show the menu button for 3 s (`s`), and a finger on the
+  layout's `menu` within those 3 s goes to the helper as `menu`.
+- A finger that goes to the helper gets no `XI_TouchBegin` (so no emulated pointer); its moves and up go
+  to the helper too. Messages, one datagram each, no answer awaited: `d ID NAME X Y W H`, `m ID X Y`,
+  `u ID`, `c` (Lomiri cancelled the touches), `s`.
+- Layout names up to 31 characters (UTDeck's key buttons are `key:NAME`), a name given twice taken from
+  its first line as the helper does, and "@" lines (drawing settings) skipped.
+- Logged: "XWAYLAND: UTDeck touch controls: N from ..." when the layout is read.
+
+**Where the controls are: the whole screen (the maintainer's choice, 2026-12-06).** P16 asked for the
+lookup in the game's picture for a window Xwayland scales (P15 and P17), with a finger on a bar on no
+control, because UTDeck's MangoHud draws the controls into the game's own picture. Built that way first
+and live-tested (round 5 below). Seeing a 16:9 picture's controls pulled 19 % toward the middle, the
+maintainer chose controls over the whole screen whatever the game's resolution: fingers are now looked
+up on the window's surface, which for a scaled window is the output's size, bars included, as in
+UTDeck's Wine today. For a screen-shaped picture (P15's four sizes, Desk Job's 1576x720 through P17)
+nothing differs. For a picture with bars, **UTDeck's drawing no longer matches**: MangoHud cannot draw on
+the bars, so the drawn buttons sit inside the picture while their areas are spread over the screen,
+until UTDeck draws the controls outside the game's picture. UTDeck's own notes (stage 8, 2026-12-03)
+had planned the opposite fix for Wine (looking fingers up in the picture); that is now for UTDeck to
+decide again.
+
+**Checks before the phone** (a copy of the new code compiled on the PC with stand-ins for Xwayland's
+types): every flow against a real socket (no socket, a socket with no listener, on, off, hold, a cancel,
+P15 and P17 windows), and the hit rule against the rule as the layout file writes it: 200,000 random
+points on two screen shapes, no difference, all 14 controls hit. The build: no compiler warning in the
+file.
+
+**Live on the Ace 5** (the maintainer's OK; Xwayland bind-mounted from a tmpfs over image's
+`91156847...`, `tools/phone-debug/xwayland-touch-controls-test.sh`, a Lomiri restart for each build).
+`tools/phone-debug/utdeck-touch-recorder.py` stood in for UTDeck's helper (UTDeck's default layout, the
+marker for the round, every datagram printed); the X11 test clients printed the presses the window got,
+and drew the controls' areas (their new `controls` option). Phone sideways unless said:
+
+| Round | Build | Result |
+| --- | --- | --- |
+| Controls on, the first try (no boxes drawn) | picture | the left stick to the helper (one down, 402 moves, an up), no press; the middle a press; taps meant for A and the menu landed 0.13 and 0.07 heights off them, presses, as the rule says |
+| Controls on, held upright | picture | the layout is landscape: in a 1264x2780 picture each control is about 2.2 times bigger against the width, and the boxes covered most of the screen (the maintainer's screenshot); no taps |
+| Controls on | picture | A and the menu to the helper (`a`, `menu`), the left stick twice (83 moves); the middle a press; no press for the others |
+| Controls off | picture | A and the middle: presses, each with `s`; the menu 1.9 s later: to the helper, no press; the menu again 5.8 s after the last `s`: a press and a new `s` |
+| No helper (its recorder had ended) | picture | four taps, four presses: nothing changes without the socket |
+| The menu holds the input | picture | the middle, A and the top: all three to the helper as `*`, no press |
+| P15, 16:9 mode (1920x1080, bars) | picture | A to the helper at 0.858, 0.718 of a 1920x1080 picture; the left bar a press at the window's edge; the middle a press; the stick to the helper |
+| P15, 16:9 mode | whole screen | A to the helper at 2425, 911 of 2780x1264; three taps at the left bar's inner edge `dpad` (one at x 252, on the bar); a tap further left, on no control, a press; the middle a press; the stick to the helper |
+
+No GPU fault, no Lomiri abort. Not run: a P17 window. Its test window came up at 2780x1192 under
+Lomiri's bar instead of fullscreen, twice (19:10 and 19:13), so Xwayland did not scale it; 0007 changes
+only touch input, so that is not this change. Under the whole-screen rule a P17 window is looked up on
+its output-sized surface like the fullscreen window of the rounds above, which the PC checks cover.
+**Found, for later:** why `x11-present-scale-test.py`'s window stays under the bar now (it went
+fullscreen on 2026-12-03); the screen probe's and the mode test's windows went fullscreen the same
+evening. Also learnt: with Lomiri on its home screen the X screen stays portrait even with the phone
+sideways, so a test that needs a landscape mode first needs a window in front (a plain fullscreen one).
+
+The phone keeps the test Xwayland (`66163a00...`) bind-mounted until its next reboot; with no helper
+running it behaves as the image's.
+
+In the overlay: Xwayland `66163a00...`, from `tools/xwayland/build.sh` run from clean sources with
+`xwayland-0001` to `0007`: the live-tested build.
+
+Image with it (2026-12-06): `ubuntu.img` `17b04117...`, `userdata-ut.img` `8186b8e7...` (log
+`out/build-rootfs-p16.log`); read back from the image: `usr/bin/Xwayland` `66163a00...` (0755), and as in
+the image before, `usr/bin/adbd` `6ecb71f9...`, `usb-recheck.py` `91d7bea8...` and the packaged
+`usr/sbin/usb_moded` `9f526143...`. Sent over USB networking (`10.15.19.82`), checksum checked on the
+phone. To check after its reboot: Xwayland from the image with no mount; an X11 window's taps unchanged
+with no helper running.
+
+**The boot check** (image `17b04117...`, 2026-12-06, boot at 19:29): `Xwayland` (`66163a00...`), `adbd`,
+`usb-recheck.py` and `usb_moded` read from the image, no test mounts; the test leftovers in `/tmp` and
+`/run/giuliac-touch` gone. Xwayland started by Lomiri from the image's file (`:0 -rootless ... -terminate`,
+no `-shm`). Failed units: `console-setup` only (always); 46 kinds of error line against 53 the boot
+before, none new; no GPU fault. USB in `giuliac_dev`, the gadget bound. With no UTDeck helper running
+(no `utdeck-input` directory this boot), taps on A's and the menu's places and the middle of a fullscreen
+X11 window all reached the window as presses. **Done** in the image.
+
+**For UTDeck:** nothing to set for the lookup; the helper's files are the ones it keeps already. To
+decide: drawing the controls over the whole screen (outside the game's picture) for games with bars,
+for Wine and X11 alike, and Wine's patch 0035 left on the whole surface (it is already) rather than
+moved into the picture. The X11 test with a game (Desk Job by touch) is UTDeck's stage 7.5, L16.
+
 ## Part F: new ideas
 
 ### 21. NTSync
@@ -3656,6 +3754,13 @@ Android build.
   copies at 1576x720 scaled ("presented 1576x720 to 2780x1264 at 0,0"), then 1 copy and 89 flips; taps in
   the screen-sized window's coordinates. No GPU fault. Failed units: `console-setup.service` only. No new
   kind of error against the six boots before. The USB network at `10.15.19.82` in the development mode.
+- 2026-12-06: items 19 and 20, P16 (asked from UTDeck): fingers on UTDeck's touch controls go to its input
+  helper from Xwayland (`xwayland-0007`); live-tested in rounds with a stand-in helper; the lookup made
+  whole-screen at the maintainer's choice; in the overlay (`66163a00...`).
+- 2026-12-06: image `17b04117...` with Xwayland `66163a00...` (P16); sent over USB (checksum checked on the
+  phone).
+- 2026-12-06: boot check of `17b04117...`: Xwayland from the image, no new error kind, no GPU fault; taps
+  reach X11 windows as before with no helper running.
 
 ## Sources
 

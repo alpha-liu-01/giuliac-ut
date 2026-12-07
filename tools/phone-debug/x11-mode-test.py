@@ -24,7 +24,9 @@ white frame 8 pixels wide on its edges and a yellow square of 48 pixels in each 
 frame should be on the screen's edges (or on the bars' inner edges, for a mode of another shape).
 Then the output's own mode is set back, the window's size printed for 3 s more (it should be the
 screen's again), and the window destroyed. Xwayland forgets the mode by itself when the program
-ends. Nothing is changed on the phone.
+ends. Nothing is changed on the phone. A last argument "controls" also draws the hit areas of
+UTDeck's default touch controls (black boxes, a white square at each centre), for xwayland-0007's
+test (UTDeck's P16): where they are on the whole screen, so parts on the bars are not drawn.
 """
 import ctypes as C
 import struct
@@ -107,7 +109,50 @@ def reply_bytes(ptr):
     return data
 
 
+# "controls": UTDeck's default touch layout (tools/ut-probe/touch-default.layout in UTDeck), each
+# control's hit area drawn as a black box with a white square at its centre, for xwayland-0007's
+# test (UTDeck's P16): (name, shape, centre x and y as fractions of the picture, size in heights)
+CONTROLS = [("lt", "pill", .09, .1, .09), ("lb", "pill", .19, .1, .09), ("rb", "pill", .81, .1, .09),
+            ("rt", "pill", .91, .1, .09), ("menu", "round", .5, .09, .085), ("back", "pill", .43, .21, .075),
+            ("start", "pill", .57, .21, .075), ("y", "round", .86, .42, .13), ("x", "round", .8, .56, .13),
+            ("b", "round", .92, .56, .13), ("a", "round", .86, .7, .13), ("dpad", "dpad", .1, .5, .26),
+            ("ls", "stick", .22, .79, .28), ("rs", "stick", .68, .8, .24)]
+HALF = {"round": (.6, .6), "pill": (1.1, .6), "dpad": (.55, .55), "stick": (.75, .75)}
+
+
+def control_boxes(w, h, screen=None):
+    """(x, y, width, height, colour) of each control's hit area's bounding box, then of its centre's square,
+    in a w x h picture. With screen (its width and height), the controls cover the whole screen, as
+    xwayland-0007 looks fingers up, and the picture is shown fitted and centred on it, as Xwayland scales
+    it (bars, or filling it within 1 % of its shape): each box is drawn where it is on the screen, and
+    the parts on the bars cannot be drawn."""
+    sw, sh = screen or (w, h)
+    k = min(sw / w, sh / h)
+    if abs((w / h) / (sw / sh) - 1) <= 0.01:
+        k = None
+    dw, dh = (sw, sh) if k is None else (w * k, h * k)
+    ox, oy = (sw - dw) / 2, (sh - dh) / 2
+
+    def pic(x, y):
+        return (x - ox) * w / dw, (y - oy) * h / dh
+
+    out = []
+    for _, shape, cx, cy, s in CONTROLS:
+        hx, hy = HALF[shape][0] * s * sh, HALF[shape][1] * s * sh
+        x0, y0 = pic(cx * sw - hx, cy * sh - hy)
+        x1, y1 = pic(cx * sw + hx, cy * sh + hy)
+        out.append((int(x0), int(y0), int(x1 - x0), int(y1 - y0), 0x000000))
+    for _, _, cx, cy, _ in CONTROLS:
+        x, y = pic(cx * sw, cy * sh)
+        out.append((int(x) - 12, int(y) - 12, 24, 24, 0xFFFFFF))
+    return [(max(x, 0), max(y, 0), min(bw + min(x, 0), w - max(x, 0)), min(bh + min(y, 0), h - max(y, 0)), c)
+            for x, y, bw, bh, c in out if x < w and y < h and x + bw > 0 and y + bh > 0]
+
+
 argv = sys.argv[1:]
+controls = "controls" in argv
+if controls:
+    argv.remove("controls")
 display = (argv[0] if argv else ":0").encode()
 want = tuple(int(v) for v in argv[1].split("x")) if len(argv) > 1 else None
 seconds = float(argv[2]) if len(argv) > 2 else 30.0
@@ -208,6 +253,8 @@ def draw(w, h):
              (0xFFFFFF, 0, 0, 8, h), (0xFFFFFF, w - 8, 0, 8, h),
              (0xFFFF00, 0, 0, 48, 48), (0xFFFF00, w - 48, 0, 48, 48),
              (0xFFFF00, 0, h - 48, 48, 48), (0xFFFF00, w - 48, h - 48, 48, 48)]
+    if controls:
+        rects += [(colour, x, y, bw, bh) for x, y, bw, bh, colour in control_boxes(w, h, native if (w, h) != tuple(native) else None)]
     for colour, x, y, rw, rh in rects:
         change_gc(c, gc, 4, (u32 * 1)(colour))
         fill_rect(c, win, gc, 1, C.pointer((i16 * 4)(x, y, rw, rh)))

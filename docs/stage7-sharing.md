@@ -77,8 +77,8 @@ Sizes are changed lines in the patch. "Applies" is against the branch named, on 
 | Mir follows a live refresh rate change | `tools/mir-android2-platform/` 0001 | mir-android2-platform (24.04-2.x) | applies | 65 |
 | Screen capture sessions no longer leak the system compositor's GPU memory (every capture failed after 30 to 60 sessions; UTCapture's C1, added 2026-12-04) | `tools/mir-android2-platform/` 0003, `tools/mir1/` 0006 | mir-android2-platform (main and 24.04-2.x, both still at `72f96d2`); mir1 packaging (24.04-2.x, still at `5e637dbb`) | both apply; tested live; Mir 2 not checked | 23, 38 |
 | libhybris programs run with `adb shell 'command'` or ssh with a command (UTCapture's C2, added 2026-12-04) | `patches/environment/` 0001 | lxc-android-config or adbd's packaging (neither can ship `/etc/environment`, which no package owns; a `pam_env` line in adbd's PAM files would do) | not offered; tested live | 4 |
-| adbd no longer crashes a moment after `adb push` or `adb pull` (a freed PAM handle used again) and no longer stops for good after every unplug (glibc's `pthread_kill`); both took adb, MTP and USB networking away until a mode change (added 2026-12-05; `docs/stage4-hardware.md`, item 19) | `tools/adbd/` 0001, 0002 | adbd packaging (24.04-2.x and latest, both at `6391ffe9`; as changes to its `debian/patches`: 0001 to `0020-services-Run-file-sync-operations-in-a-fork-with-PAM.patch`, 0002 as a new patch) | applies; tested live | 12, 17 |
-| The USB gadget bound again when adbd's endpoints come back (Android's gadget HAL does this; Ubuntu Touch has nothing in that role) | `usb-recheck.py` (the overlay's watcher) | usb-moded (UBports packaging, or Sailfish OS upstream) | not offered: port code in Python; the place for it is usb-moded; tested live | |
+| adbd no longer crashes a moment after `adb push` or `adb pull` (a freed PAM handle used again) and no longer stops for good after every unplug (glibc's `pthread_kill`); both took adb, MTP and USB networking away until a mode change (added 2026-12-05; `docs/stage4-hardware.md`, item 19) | `tools/adbd/` 0001, 0002 | adbd packaging (24.04-2.x and latest, both at `6391ffe9`; as changes to its `debian/patches`: 0001 to `0020-services-Run-file-sync-operations-in-a-fork-with-PAM.patch`, 0002 as a new patch) | offered as !12 and !13 (2026-12-05, see Done); !12 marked ready 2026-12-06, !13 still a draft (it waits for usb-moded !28); tested live | 12, 17 |
+| The USB gadget bound again when adbd's endpoints come back (Android's gadget HAL does this; Ubuntu Touch has nothing in that role) | `usb-recheck.py` (the overlay's watcher) | usb-moded (UBports packaging, or Sailfish OS upstream) | written again in C for usb-moded and offered to UBports as draft !28 (2026-12-06, see Done); Sailfish OS not yet; tested live | 189 |
 | Qt apps animate at the panel's real rate | `tools/qtubuntu/` 0001 | qtubuntu (main) | applies (file unchanged since our version) | 15 |
 | Web views at the panel's rate | `tools/qtwebengine/` 0001 | qt6-webengine packaging (ubports/latest) | not checked (now 6.11.3) | 21 |
 | Refresh rate slider in System Settings | `patches/lomiri-system-settings/` 0001 | lomiri-system-settings (main, 24.04-2.x) | applies to main; needs a device service behind it (D) | 7 |
@@ -309,3 +309,85 @@ on. The report says the quirk's own share was not measured by switching it off a
 
 Not done yet: item 5 (a test report on biometryd !54, which needs a build of it on the phone, so the
 maintainer's OK); the qtmir backports, after !192 and !193 are merged.
+
+## Done (2026-12-05)
+
+### The adbd merge requests
+
+The two adbd fixes of stage 4, item 19 (`tools/adbd/` 0001 and 0002), offered to UBports' adbd packaging
+(gitlab.com/ubports/development/core/packaging/adbd), from the fork `alpha-liu-01/adbd`, as drafts
+against `ubports/latest` (the same commit, `6391ffe9`, as `ubports/24.04-2.x`). Commits under the
+GitLab noreply address; the patch inside 0021 too.
+
+| MR | Branch | What |
+| --- | --- | --- |
+| [!12](https://gitlab.com/ubports/development/core/packaging/adbd/-/merge_requests/12) | `personal/alpha-liu-01/sync-pam-handle` | UBports' own `0020-services-Run-file-sync-operations-in-a-fork-with-PAM.patch` refreshed with the fix (the PAM handle kept until the session is closed); its header kept, the diff regenerated with git so the only change is the fix |
+| [!13](https://gitlab.com/ubports/development/core/packaging/adbd/-/merge_requests/13) | `personal/alpha-liu-01/usb-worker-exit` | a new patch, `0021-daemon-usb-don-t-wait-forever-for-a-USB-worker-thread.patch` (the worker thread's exit flag for `StopWorker()`), added to `series` |
+
+Checks before opening: `dpkg-buildpackage -b` on amd64 (Ubuntu 24.04 with the 24.04-2.x repository and
+the package's build dependencies, in Docker) of each branch, of both merged, and of the unchanged
+branch. All four build, `0020` and `0021` apply, the compiler warnings are the same, and the
+package's dependencies are the same. One `dpkg-shlibdeps` note differs between builds (adbd "could
+avoid" linking libandroid-properties): `property_get` and `property_set` are in both libcutils and
+libandroid-properties, so which one it credits varies; the binaries' undefined symbols are the same.
+The package has no unit tests (its build does not build Android's adb tests; the autopkgtest runs
+`adb help`, which this package does not ship). The arm64 builds tested on the phone are the port's own
+(`tools/adbd/build.sh`).
+
+!13 says plainly that it should land together with a gadget rebind: with it alone, a short unplug or a
+computer's suspend would leave the whole gadget unbound (MTP and USB networking too), where today only
+adb is lost. On this port `usb-recheck.py` does the binding; the right place upstream is usb-moded. Not
+offered yet: that usb-moded change (!13 offers to work on it).
+
+Not done yet: marking !12 and !13 ready (the maintainer's call; !13 waits for the usb-moded side).
+
+## Done (2026-12-06)
+
+### adbd !12 marked ready
+
+The maintainer's call (2026-12-06): [!12](https://gitlab.com/ubports/development/core/packaging/adbd/-/merge_requests/12)
+is marked ready. It stands alone. !13 stays a draft until usb-moded's side (below) can land with it.
+
+### The usb-moded merge request
+
+The gadget binding of stage 4, item 19, written again in C inside usb-moded (the port's watcher does
+it in Python). Offered to UBports' usb-moded packaging
+(gitlab.com/ubports/development/core/packaging/usb-moded) from the new fork `alpha-liu-01/usb-moded`,
+branch `personal/alpha-liu-01/gadget-rebind` (`ae6af5b`), as a draft against `ubports/latest`
+(the same commit, `098e3a9`, as `ubports/24.04-2.x`):
+[!28](https://gitlab.com/ubports/development/core/packaging/usb-moded/-/merge_requests/28), "d/patches:
+Bind the gadget again when the kernel unbinds it". The commit is under the GitLab noreply address.
+
+The package is Sailfish OS's usb-moded (`mer/0.86.0+mer69`) with UBports' `debian/patches`. The MR
+adds `1007-worker-bind-the-gadget-again-when-the-kernel-unbinds-it.patch` (DEP-3 header,
+`Forwarded: no`, 188 lines added and 1 changed in five files):
+
+- usb-moded also watches the `udc` subsystem when it uses configfs.
+- A `udc` change event sets a new request flag for the worker thread. It is not `worker_wakeup()`,
+  which would make a mode switch in progress bail out.
+- The worker binds the gadget again if a mode it set up is active and `UDC` is empty. It retries every
+  200 ms for up to 10 s, quietly while it gets `ENODEV` (the FunctionFS daemon not ready yet), and
+  stops early if a mode is requested.
+
+Checks before opening (Docker, Ubuntu 24.04 with the 24.04-2.x repository):
+
+- `dpkg-buildpackage -b` on amd64 with and without the patch. It applies with no fuzz, both build,
+  and both have the same 68 compiler warnings and the same dependencies.
+- `make check` passes. Its only test is the bundled dbus-gmain's; usb-moded has no unit tests of its
+  own.
+- `dpkg-buildpackage -aarm64 -B`. The unchanged build matches the packaged arm64 binary except for
+  57 bytes (build ID and paths), so the binary tested on the phone differs from the package only by the
+  patch.
+- Live test: `docs/stage4-hardware.md`, item 19, "usb-moded binding the gadget itself".
+
+adbd !13 has a comment pointing to !28, and !28's description says what it is for and that !13 waits
+for it. In !28's description the adbd MRs are written `adbd!12` and `adbd!13`, since a bare `!13` there
+would link to usb-moded's own MR 13.
+
+Not done yet:
+- Sailfish OS upstream (github.com/sailfishos/usb-moded, now at mer71). The change is not specific to
+  UBports, and UBports carried patch 1006 as "pending PR #22" there. It would need porting to mer71 and
+  a build there.
+- Marking !13 and !28 ready, together (the maintainer's call).
+- Retiring the watcher's binder (`usb-recheck.py`), once a usb-moded with !28 is in UBports'
+  repository and in an image.

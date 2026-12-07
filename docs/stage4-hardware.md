@@ -3026,6 +3026,42 @@ an unplug.
 **Done**: adb, MTP and USB networking come back by themselves after an adbd crash or an unplug, without
 a mode change.
 
+### usb-moded binding the gadget itself (2026-12-06)
+
+The watcher's binding, written again in C inside usb-moded, for UBports (`docs/stage7-sharing.md`,
+Done 2026-12-06: usb-moded !28). With configfs, usb-moded also watches the `udc` subsystem. On an
+event its worker thread checks the gadget, after any mode switch in progress and without cutting one
+short. If a mode usb-moded set up is active and `UDC` is empty, it writes the controller's name every
+200 ms for up to 10 s. It stops early if a mode is requested, and logs "gadget could not be bound
+again" when the time runs out. Not in the image: the port keeps the watcher until a usb-moded with
+this is in UBports' repository.
+
+Live test (with the maintainer's OK), over SSH on Wi-Fi: an arm64 cross build of the packaging branch
+(`usb_moded` `91a8ea88...`) as a tmpfs copy bind-mounted over the image's (`9f526143...`, the package's
+binary), and a copy of `usb-recheck.py` with only its binder not started (`tools/phone-debug/
+usbmoded-rebind-test.sh`). The cross build without the patch has the same `.text` size, needed
+libraries and dynamic symbols as the package's binary; 57 bytes differ. adb was timed from the
+computer.
+
+| Test | Result |
+| --- | --- |
+| adbd killed with SIGSEGV (`giuliac_dev`) | usb-moded bound the gadget again after 600 ms; adb back in 0.9 s, RNDIS back; the watcher did nothing |
+| adbd restarted | bound again after 400 ms; adb back in 0.8 s |
+| Gadget unbound by hand | bound at once; adbd then reopened its endpoint (as 0002 does), bound again after 200 ms; adb back in 0.5 s |
+| adbd stopped | 10 s of retries, "gadget could not be bound again", nothing more; adbd started and bound by hand afterwards |
+| Mode changes (`charging_only`, `mtp_adb`, back to `giuliac_dev`) | no bind attempts |
+| adbd killed with SIGSEGV in `mtp_adb` | bound again after 600 ms; adb back in 0.9 s; the MTP storage opened and listed through KDE (`kioclient`; it refused while the phone was locked) |
+| Unplug about 7 s, then about 3 s (the maintainer) | the gadget bound again within 0.2 s of adbd's `DISABLE`; usb-moded left the mode 5.5 s and 1.4 s after the unplug, both before the replug; at the replug the watcher's replay (item 1) brought `giuliac_dev` back |
+| The controller's `soft_connect` set to "disconnect" for 2 s, the cable still powered | adbd reopened, the gadget bound again 0.09 s after the drop and enumerated again by the computer 0.43 s after its disconnect; mode kept, adbd not restarted |
+
+Afterwards `remove`: both files the image's again, the tmpfs and the copies in `/tmp` gone,
+usb-moded, the watcher and adbd active; only `console-setup` failed (always).
+
+How soon usb-moded leaves the mode after an unplug varies: 10 s in the boot check above, and
+1.4 s and 5.5 s here (both counted on the phone from adbd's `DISABLE`). It depends on when the "usb"
+supply reports `online=0`. A replug before then finds the mode kept; this is the case the binding is
+for, together with a host suspend, which `soft_connect` stands in for.
+
 ## Events
 
 - 2026-11-26: document started; item 1 begun.
@@ -3226,3 +3262,7 @@ a mode change.
 - 2026-12-05: boot check of `07182aff...`: adbd and the watcher from the image; 80 sync sessions all
   closed; a simulated crash and two unplugs recovered by themselves; MTP after the gadget was bound
   again; item 19 done.
+- 2026-12-06: item 19: the gadget binding written into usb-moded and offered to UBports (!28); live
+  test of a cross build in tmpfs, with the watcher's binder off: crash, restart, unbind, a data line
+  drop with the cable powered and MTP all recovered by usb-moded alone; adbd stopped gave up after 10 s;
+  restored afterwards.
