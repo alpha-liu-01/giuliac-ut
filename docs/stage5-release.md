@@ -197,3 +197,109 @@ Done, as forks of LineageOS's repositories (public, as all forks of public repos
 - Not in the kernel repository: the sources of the four external modules (`kernel/ntsync/`,
   `kernel/mtp/`, `kernel/vhci/`, `kernel/bluetooth/`) and the build scripts. They are in this
   repository, which is public, next to the release; the kernel release names them.
+
+## v0.1.0-alpha.2 published (2026-12-07)
+
+The maintainer asked for a new release, packaged as v0.1.0-alpha.1 was. Since that release: the
+screen capture leak and `adb shell 'command'` fixes (`docs/utcapture-port-items.md`, C1 and C2), adb,
+MTP and USB tethering lost until the USB mode is changed (stage 4, item 19), UTDeck's touch controls
+for X11 games (P16), `vm.shrink_module` and the background GPU memory (P19, the kernel), and a rootful
+Xwayland that is an app's window (P18).
+
+### The release set
+
+Built from commit `725be3d` (the same as `origin/main`) with `sh tools/build-rootfs.sh release`
+(5 min; log `out/build-rootfs-release-alpha2.log`). The build's own check: no development files.
+
+| File | SHA-256 | Flashed to |
+| --- | --- | --- |
+| `out/images/boot.img` | `79d58985fb55bc712ab5e1527bb01d7275aed38495bd3280bf131f0819269980` | `boot_a` |
+| `out/images/init_boot.img` | `41a48e35c3b7f0872baadd16d84bc02708ceb82ff64a884c17215ca444394362` | `init_boot_a` |
+| `out/rootfs-release/userdata-ut.img` (8 GiB, with `ubuntu.img` at its root) | `4afab83e1d083cda68525119ce6e52a78ffed396013cb9a5daddc863a61818ad` | `userdata` (this erases the user's data) |
+| `out/rootfs-release/ubuntu.img` (6 GiB, inside the one above) | `740983a740b162098aadde6b11035e8996031e8cf7e3b18ae85f0d9e7655fbd9` | |
+
+- `boot.img` and `init_boot.img` are the ones on the phone: the first bytes of `boot_a` and
+  `init_boot_a`, as many as each image has, read on the phone (reading only) with the same SHA-256.
+  The kernel in `boot.img` is byte for byte `out/kernel`'s `Image` (`1374288989d0...`,
+  `6.1.175-halium-g101ab54c2109`, no `-dirty`). `init_boot.img` is v0.1.0-alpha.1's.
+- Read back from the release image, the same as in development image `d79fc655...` (installed and
+  booted clean the same day): Xwayland `590527b3...`, adbd `6ecb71f9...`, `libmir1server.so.53`
+  `a78ef364...`, `graphics-android2.so.16` `6191ef13...`, `performance-service.py` `65a778ec...`,
+  `usb-recheck.py` `91d7bea8...`.
+- The external modules (`ntsync.ko`, `usb_f_mtp.ko`, `hci_vhci.ko`, `bluetooth.ko`) are built for
+  `6.1.175-halium-g101ab54c2109`. Against the development image's they differ only in their
+  `scmversion` (this repository's commit at the build: `725be3d` here, `db407a2` there), the build ID
+  computed over it, and the signature.
+- Also read back: `/etc/default/adbd` has `ADBD_SECURE=1`, `/etc/sudoers.d/` holds only its README,
+  `/etc/ssh/sshd_config.d/` only `50-lxc-android-config.conf`, there is no
+  `/etc/ssh/authorized_keys.d`, and the root of `userdata-ut.img` holds `lost+found` and `ubuntu.img`
+  only.
+
+### The archive and the releases
+
+- `giuliac-ut-v0.1.0-alpha.2.tar.xz` (763,975,520 bytes, `xz -9`; SHA-256 `965117582d58...`, also as
+  `giuliac-ut-v0.1.0-alpha.2.tar.xz.sha256`), packed as v0.1.0-alpha.1's: a folder
+  `giuliac-ut-v0.1.0-alpha.2/` with `boot.img`, `init_boot.img`, `userdata-ut.img` (a plain file, not
+  a sparse one) and `SHA256SUMS`, owned by 0:0. Staged in `out/release-staging/`.
+- Checked before the upload: `xz -t`, and each file unpacked from the archive matched `SHA256SUMS`.
+  After it: GitHub's digest of the uploaded archive and a fresh download both `965117582d58...`.
+- The kernel fork's release `v0.1.0-alpha.2` (pre-release, tag on `101ab54c2109`), with the
+  configuration attached as `config-6.1.175-halium-g101ab54c2109`. It is byte for byte the one of
+  v0.1.0-alpha.1 (`e27ca283...`): the release string comes from the git hash, not the configuration.
+- This repository's release `v0.1.0-alpha.2` (pre-release, tag on `725be3d`). Its text lists what is
+  new, and says that this release image has not been booted yet. It first said that installing it
+  erases the phone also when coming from v0.1.0-alpha.1; corrected on 2026-12-09 (below).
+- `INSTALL.md` at the tag still says "for the first public alpha (v0.1.0-alpha.1)" in its first
+  line; its steps are the same for this release.
+
+## The licence, and a stray file (2026-12-09)
+
+The maintainer asked for an MIT licence if the dependencies allow it, for the stray file to be removed,
+and for `INSTALL.md` to name the new release.
+
+- **The stray file.** Commit `1acafbc` (P16) added a file named `-` at the root of the repository: the
+  phone's own `usb_moded` (`9f526143...`, the package's binary), left by the usb-moded rebind test. It
+  was never in an image. Removed.
+- **What the licence can cover.** Read first: every tracked binary (all 21 are in `NOTICE.md`, apart
+  from that file), every patch file, and every file with a copyright header. Found missing from
+  `NOTICE.md` and added there, each with the licence of what it changes:
+  - `kernel/patches/0009` and `0010` (the maintainer's, on kernel files): GPL-2.0.
+  - the ofono-binder-plugin-ext-qti ringback patch: GPL-2.0, the package's licence for its
+    `qti_radio_ext` sources (`qti_radio_ext_aidl.c` is not named in its copyright file).
+  - the Halium initramfs patch and the initramfs's `ORDER` list with the port's line:
+    GPL-3.0-or-later, initramfs-tools-halium's.
+- **The licence.** `LICENSE` holds the MIT licence's standard text, copyright alpha-liu-01, so that
+  GitHub recognises it. Its scope is in `NOTICE.md`'s first paragraph and in the README: the
+  repository is MIT except the files `NOTICE.md` lists, which keep their projects' licences. Nothing
+  in the dependencies prevents this: the build scripts, configuration and documents written for the
+  port are separate works, and every file taken from or based on a GPL, LGPL, BSD or vendor file stays
+  under that file's licence.
+- `docs/stage6-port-items-for-giuliac-ut.md` and `docs/utcapture-port-items.md` were written in UTDeck's
+  and UTCapture's repositories to be copied in. They were first listed in `NOTICE.md` under those
+  projects' licences; the maintainer put them under the MIT licence with the rest.
+- **`INSTALL.md`** names v0.1.0-alpha.2, and the README's status line too.
+
+### Updating from v0.1.0-alpha.1 without a wipe (2026-12-09)
+
+The release text first said that v0.1.0-alpha.2 needs a wipe even from v0.1.0-alpha.1, as the kernel
+changed. The maintainer: flashing the kernel does not need a wipe (their phone has not been wiped since
+Ubuntu Touch was first installed). Only flashing `userdata` erases data; `boot_a` holds the kernel
+alone. What `INSTALL.md`'s update lacked was a kernel step and a file to update from:
+
+- **An update archive**, `giuliac-ut-v0.1.0-alpha.2-update.tar.xz` (759,197,352 bytes, `xz -9`; SHA-256
+  `b24a4941...`, also as `.sha256`): a folder `giuliac-ut-v0.1.0-alpha.2-update/` with `boot.img`,
+  `ubuntu.img` and `SHA256SUMS`. `ubuntu.img` was dumped from the release's `userdata-ut.img` with
+  `debugfs` and is byte for byte the build's (`740983a7...`), as a plain file. Checked as the main
+  archive: `xz -t`, and each file unpacked from it matched. Added to the release.
+- **The order of the steps.** The new `ubuntu.img`'s external modules (`ntsync.ko`, `usb_f_mtp.ko`,
+  `hci_vhci.ko`, `bluetooth.ko`) are built for `6.1.175-halium-g101ab54c2109` and do not load on
+  v0.1.0-alpha.1's kernel. So `ubuntu.img` goes in place first (the running system keeps the old file
+  open), then `sudo poweroff`, the bootloader by Volume down and Power, and `fastboot flash boot_a`;
+  the phone never starts the new system on the old kernel. `init_boot.img` is the same in both
+  releases.
+- **`INSTALL.md`**'s "Updating to a newer release" now describes the update archive, with the kernel
+  step when it holds a `boot.img`. The release text has the same steps for v0.1.0-alpha.1, since its
+  link to `INSTALL.md` is at the tag, before this change.
+- This is how the development phone is updated (a new `ubuntu.img`, then `boot_a` flashed when the
+  kernel changes), but these exact steps, with a release image and adb from developer mode, have not
+  been run.

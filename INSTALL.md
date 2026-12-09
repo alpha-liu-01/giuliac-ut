@@ -1,6 +1,6 @@
 # Installing Ubuntu Touch on the OnePlus Ace 5 (giuliac)
 
-Last updated 2026-12-04, for the first public alpha (v0.1.0-alpha.1).
+Last updated 2026-12-09, for the second public alpha (v0.1.0-alpha.2).
 
 > **This erases everything on the phone.** Back up your photos, messages and files first. Installing
 > an alpha release of an unofficial port carries some risk: follow the steps in order, and stop if a
@@ -155,8 +155,10 @@ say which files changed.
 
 **With a wipe**: steps 2 to 5 again. This erases your data.
 
-**Keeping your data** (when only `ubuntu.img` changed, and the release offers it on its own): with
-developer mode on and about 7 GiB free on the phone,
+**Keeping your data**, when the release offers an update archive,
+`giuliac-ut-<version>-update.tar.xz`. It holds `ubuntu.img` (the system), and `boot.img` (the kernel)
+when the kernel changed. Flashing `boot_a` does not touch your data; only flashing `userdata` does.
+Unpack and check it as in step 2. Then, with developer mode on and about 7 GiB free on the phone:
 
 ```sh
 adb push ubuntu.img /home/phablet/ubuntu.img.new
@@ -167,16 +169,27 @@ and in that shell:
 
 ```sh
 cd /userdata/user-data/phablet          # the same folder as /home/phablet, on the same partition
-sha256sum ubuntu.img.new                # must match the release's SHA256SUMS
+sha256sum ubuntu.img.new                # must match the archive's SHA256SUMS
 sudo chown root:root ubuntu.img.new
 sudo chmod 644 ubuntu.img.new
 sudo mv ubuntu.img.new /userdata/ubuntu.img
-sudo reboot
 ```
 
-The running system keeps the old file open until the reboot, so replacing it is safe. Your apps,
-settings and files stay. Use the `/userdata/user-data/phablet` path as shown: moving the file from
-`/home/phablet` would copy all 6 GiB instead of renaming it.
+The running system keeps the old file open until the reboot, so replacing it is safe. Use the
+`/userdata/user-data/phablet` path as shown: moving the file from `/home/phablet` would copy all
+6 GiB instead of renaming it. Then:
+
+- **If the archive has no `boot.img`**: `sudo reboot`.
+- **If it has a `boot.img`**: the new system's kernel modules need the new kernel, so do not start
+  the phone again before flashing it. Run `sudo poweroff`, then hold **Volume down** and **Power**
+  together until the bootloader screen appears, and on the computer:
+
+  ```sh
+  fastboot flash boot_a boot.img
+  fastboot reboot
+  ```
+
+Your apps, settings and files stay.
 
 ## Going back to Android
 

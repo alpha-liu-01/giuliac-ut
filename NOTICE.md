@@ -1,10 +1,16 @@
 # Notice
 
+This repository is under the MIT licence ([LICENSE](LICENSE)), except the files listed below: they
+come from, or are based on, other projects and keep those projects' licences. The images built
+from this repository also hold the programs of the Ubuntu Touch root filesystem, Halium and the
+vendor partitions, each under its own licence.
+
 Files in this repository that come from, or are based on, other projects:
 
 | Files | From | Licence |
 | --- | --- | --- |
 | `kernel/patches/0001`-`0008` | UBports `kernel-android-common` (branch `android14-6.1-halium`), with the original authors; `0001` and `0003` adapted to 6.1.175 | GPL-2.0 |
+| `kernel/patches/0009`, `kernel/patches/0010` | ours, on the kernel tree (`certs/extract-cert.c`; `mm/vmscan.c`) | GPL-2.0 |
 | `kernel/vhci/0001-Bluetooth-hci_vhci-legacy-SCO-setup-option.patch`, `kernel/vhci/0002-Bluetooth-hci_vhci-leave-the-controller-alone-at-suspend.patch` | ours, on the kernel's `drivers/bluetooth/hci_vhci.c` (Marcel Holtmann and others) | GPL-2.0 |
 | `kernel/bluetooth/0001-Bluetooth-hci_event-Fix-not-using-key-encryption-size-when-its-known.patch` | a backport to android16-6.1 of upstream Linux commit c82b6357a546 ("Bluetooth: hci_event: Fix not using key encryption size when its known", Luiz Augusto von Dentz), on the kernel's `net/bluetooth/hci_event.c` | GPL-2.0 |
 | `kernel/ntsync/drivers/misc/ntsync.c`, `kernel/ntsync/include/uapi/linux/ntsync.h` | upstream Linux v6.18 (Elizabeth Figura and others), unchanged | GPL-2.0 (the header GPL-2.0 WITH Linux-syscall-note) |
@@ -56,6 +62,8 @@ Files in this repository that come from, or are based on, other projects:
 | `tools/phone-debug/screencast-leak-test.sh` | UTCapture (`spikes/m1/leak_test.sh`), the same maintainers; see `docs/utcapture-port-items.md` | GPL-3.0-or-later |
 | `overlay/system/usr/bin/adbd` (built by `tools/adbd/build.sh` with UBports' `debian/patches` and `tools/adbd/adbd-0001-services-keep-the-sync-services-pam-handle-until-its-session-is-closed.patch` and `tools/adbd/adbd-0002-daemon-usb-dont-wait-forever-for-a-usb-worker-thread-that-has-exited.patch`, ours; 0001 changes code that UBports' `0020-services-Run-file-sync-operations-in-a-fork-with-PAM.patch`, by Alfred Neumayer, adds) | Android's adb, android.googlesource.com/platform/packages/modules/adb (`android-14.0.0_r45`), as packaged by UBports, gitlab.com/ubports/development/core/packaging/adbd (`6391ffe9`) | Apache-2.0; UBports' packaging and its patches GPL-2 (its `debian/copyright`) |
 | `tools/adbd/Dockerfile` (on `tools/biometryd/`'s image, as `tools/upower/Dockerfile`) and the build steps of `tools/adbd/build.sh` (after `tools/mir1/build.sh`), `tools/phone-debug/screencast-leak-fix-test.sh` (after `tools/phone-debug/mir1-warning-test.sh`), `tools/phone-debug/adbd-usb-fix-test.sh` (after `screencast-leak-fix-test.sh`) and `tools/phone-debug/usbmoded-rebind-test.sh` (after `adbd-usb-fix-test.sh`) | stone-ut (the same maintainer's stone port), through this port's `tools/biometryd/` and `tools/mir1/` | GPL-3.0 |
+| `patches/ofono-binder-plugin-ext-qti/0001-qti_radio_ext_aidl-ringback-tone-START-is-2-STOP-is-1.patch` (ours; `tools/patch-qti-ringback.py` makes the same change as one byte in the package's `qtibinderpluginext.so` at build time) | UBports ofono-binder-plugin-ext-qti (`0.0.1`), `src/qti_radio_ext_aidl.c` | GPL-2.0 (the package's licence for its `qti_radio_ext` sources) |
+| `ramdisk-patches/0001-halium-resize-userdata-on-any-block-device.patch` (ours), `ramdisk-overlay/scripts/init-top/ORDER` (the initramfs's own list, one line added) | Halium initramfs-tools-halium (`scripts/halium`, `scripts/init-top/ORDER`) | GPL-3.0-or-later |
 
 Not in this repository, fetched by `tools/fetch-inputs.sh` and put into the images: the Pixel 9
 port's `vndservicemanager` (UBports `google-zumapro`, Apache-2.0), UBports' `halium-gki` overlays,
