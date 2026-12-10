@@ -1,0 +1,14 @@
+[Unit]
+# Waydroid's GNSS HAL, fed by Ubuntu Touch's location service (waydroid-gnss-bridge.py;
+# docs/stage8-waydroid.md, W6). In the user's session: the location service's trust agent is
+# there, and root has none, so a root bridge was refused. Android in Waydroid waits for this HAL
+# at boot, so it runs for the whole session, idle until Waydroid starts.
+Description=Waydroid's GNSS HAL from Ubuntu Touch's location service
+
+[Service]
+ExecStart=/usr/libexec/giuliac/waydroid-gnss-bridge.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

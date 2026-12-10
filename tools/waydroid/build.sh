@@ -87,6 +87,14 @@ build)
 	export WAYDROID_PULSE_MEDIA_ROLE=${WAYDROID_PULSE_MEDIA_ROLE-multimedia}
 	# A late buffer must not replace the PulseAudio stream (patches/giuliac/device_waydroid_waydroid/0004)
 	export WAYDROID_PULSE_IGNORE_UNDERRUN=${WAYDROID_PULSE_IGNORE_UNDERRUN:-true}
+	# Hardware video codecs: Qualcomm's Codec2 service from the host's /vendor, run in the container,
+	# with the host's codec list for this chip, SM8650 "pineapple"
+	# (patches/giuliac/device_waydroid_waydroid/0005)
+	export WAYDROID_HOST_QTI_C2=${WAYDROID_HOST_QTI_C2:-true}
+	export WAYDROID_HOST_QTI_C2_CODECS=${WAYDROID_HOST_QTI_C2_CODECS:-media_codecs_pineapple.xml}
+	# Location: an AIDL GNSS HAL served by the port's waydroid-gnss-bridge.py on the host, fed by
+	# lomiri-location-service (patches/giuliac/device_waydroid_waydroid/0006)
+	export WAYDROID_HOST_GNSS_BRIDGE=${WAYDROID_HOST_GNSS_BRIDGE:-true}
 	source vendor/lineage/vars/aosp_target_release
 	target="lineage_${DEVICE}-${aosp_target_release}-userdebug"
 	echo "lunch $target"

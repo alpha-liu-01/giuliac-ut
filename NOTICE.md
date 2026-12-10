@@ -17,7 +17,7 @@ Files in this repository that come from, or are based on, other projects:
 | `tools/waydroid/patches/giuliac/hardware_waydroid/0001`, `0002` | ours, on Waydroid's `android_hardware_waydroid` (`audio/audio_hw.c`, The Android Open Source Project's) | Apache-2.0 |
 | `tools/waydroid/patches/giuliac/hardware_interfaces/0001` | ours, on AOSP `hardware/interfaces` (`camera/provider/2.7/default/Android.bp`) | Apache-2.0 |
 | `tools/waydroid/patches/giuliac/lineage-sdk/0001` | ours, on Waydroid's `lineage-sdk` (`WayDroidService.java`) | Apache-2.0 |
-| `tools/waydroid/patches/giuliac/device_waydroid_waydroid/0001` to `0004` | ours, on Waydroid's `device/waydroid/waydroid`; `manifest.xml` there is under The Linux Foundation's BSD-3-Clause licence, the rest Apache-2.0 | Apache-2.0, BSD-3-Clause (`manifest.xml`) |
+| `tools/waydroid/patches/giuliac/device_waydroid_waydroid/0001` to `0006` | ours, on Waydroid's `device/waydroid/waydroid`; `manifest.xml` there is under The Linux Foundation's BSD-3-Clause licence, the rest Apache-2.0 | Apache-2.0, BSD-3-Clause (`manifest.xml`) |
 | `tools/waydroid/patches/giuliac/packages_apps_Settings/0001` | ours, on AOSP `packages/apps/Settings` (`MediaOutputPreferenceController.java`) | Apache-2.0 |
 | `tools/waydroid/patches/giuliac/vendor_extra/0001` | ours, on Waydroid's `android_vendor_waydroid` (`hostaidls.conf`) | Apache-2.0 |
 | `kernel/vhci/0001-Bluetooth-hci_vhci-legacy-SCO-setup-option.patch`, `kernel/vhci/0002-Bluetooth-hci_vhci-leave-the-controller-alone-at-suspend.patch` | ours, on the kernel's `drivers/bluetooth/hci_vhci.c` (Marcel Holtmann and others) | GPL-2.0 |

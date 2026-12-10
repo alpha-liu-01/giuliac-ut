@@ -1,0 +1,132 @@
+From 15c901781d719701674a0daec270b2382abdc215 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:40:52 -0500
+Subject: [PATCH] waydroid: build switch for a host's Qualcomm Codec2 store
+
+With WAYDROID_HOST_QTI_C2=true the image runs the host's
+vendor.qti.media.c2@1.0-service from /vendor_extra inside the
+container, on the container's own hwbinder, and declares its
+android.hardware.media.c2@1.2::IComponentStore/default. Waydroid already
+passes the host's video devices and DMA heaps, and the linker config
+treats /vendor_extra/bin like /vendor/bin.
+
+The service reads its seccomp policies from /vendor/etc/seccomp_policy
+with O_NOFOLLOW, so the image has empty placeholders there and init
+bind-mounts the host's files over them. The host's codec list
+(WAYDROID_HOST_QTI_C2_CODECS, a file in the host's /vendor/etc) is
+linked as media_codecs_c2.xml, which media_codecs.xml already includes,
+with the media_codecs_c2_audio.xml it includes. ffmpeg's video codecs
+rank at 0x200, after the hardware ones, as fallbacks.
+
+A host whose Codec2 store is HIDL cannot be reached through
+host_hwbinder on Android 16 (no libhidl lookup there); running the
+store in the container also keeps its buffers there.
+
+Without the switch the image is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Android.mk                       | 16 ++++++++++++++++
+ configs/empty_seccomp_policy     |  0
+ configs/init.host_qti_c2.rc      | 15 +++++++++++++++
+ configs/manifest_host_qti_c2.xml |  9 +++++++++
+ device.mk                        | 14 ++++++++++++++
+ 5 files changed, 54 insertions(+)
+ create mode 100644 configs/empty_seccomp_policy
+ create mode 100644 configs/init.host_qti_c2.rc
+ create mode 100644 configs/manifest_host_qti_c2.xml
+
+diff --git a/Android.mk b/Android.mk
+index dd03a54..5184b4f 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -69,6 +69,22 @@ $(MAPPER_QTI_SYMLINK): $(LOCAL_INSTALLED_MODULE)
+ ALL_DEFAULT_INSTALLED_MODULES += $(MAPPER_QTI_SYMLINK)
+ endif
+ 
++# Qualcomm's Codec2 store from the host (device.mk): its codec list is the host's, by link (its
++# seccomp policies cannot be links: init.host_qti_c2.rc bind-mounts them)
++ifeq ($(WAYDROID_HOST_QTI_C2),true)
++C2_QTI_CODECS_SYMLINK := $(TARGET_OUT_VENDOR)/etc/media_codecs_c2.xml
++$(C2_QTI_CODECS_SYMLINK): $(LOCAL_INSTALLED_MODULE)
++	@mkdir -p $(dir $@)
++	$(hide) ln -sf ../../vendor_extra/etc/$(WAYDROID_HOST_QTI_C2_CODECS) $@
++
++C2_QTI_AUDIO_CODECS_SYMLINK := $(TARGET_OUT_VENDOR)/etc/media_codecs_c2_audio.xml
++$(C2_QTI_AUDIO_CODECS_SYMLINK): $(LOCAL_INSTALLED_MODULE)
++	@mkdir -p $(dir $@)
++	$(hide) ln -sf ../../vendor_extra/etc/media_codecs_c2_audio.xml $@
++
++ALL_DEFAULT_INSTALLED_MODULES += $(C2_QTI_CODECS_SYMLINK) $(C2_QTI_AUDIO_CODECS_SYMLINK)
++endif
++
+ EGL64_MOUNT_POINT += $(TARGET_OUT_VENDOR)/lib64/egl
+ $(EGL64_MOUNT_POINT): $(LOCAL_INSTALLED_MODULE)
+ 	@mkdir -p $@
+diff --git a/configs/empty_seccomp_policy b/configs/empty_seccomp_policy
+new file mode 100644
+index 0000000..e69de29
+diff --git a/configs/init.host_qti_c2.rc b/configs/init.host_qti_c2.rc
+new file mode 100644
+index 0000000..f24540a
+--- /dev/null
++++ b/configs/init.host_qti_c2.rc
+@@ -0,0 +1,15 @@
++# Qualcomm's Codec2 store from the host's vendor partition (/vendor_extra), run in the container
++# on its own hwbinder: the video devices (/dev/video32, /dev/video33) and the DMA heaps are
++# already passed in. As the host's own vendor.qti.media.c2@1.0-service.rc.
++
++# Its seccomp policies, read with O_NOFOLLOW: the host's files over the image's empty placeholders
++on post-fs
++    mount none /vendor_extra/etc/seccomp_policy/codec2.vendor.base-arm64.policy /vendor/etc/seccomp_policy/codec2.vendor.base-arm64.policy bind
++    mount none /vendor_extra/etc/seccomp_policy/codec2.vendor.ext-arm64.policy /vendor/etc/seccomp_policy/codec2.vendor.ext-arm64.policy bind
++
++service vendor.host-qti-media-c2 /vendor_extra/bin/hw/vendor.qti.media.c2@1.0-service
++    class hal
++    user mediacodec
++    group mediadrm camera drmrpc system
++    ioprio rt 4
++    task_profiles ProcessCapacityHigh HighPerformance
+diff --git a/configs/manifest_host_qti_c2.xml b/configs/manifest_host_qti_c2.xml
+new file mode 100644
+index 0000000..3b26ec4
+--- /dev/null
++++ b/configs/manifest_host_qti_c2.xml
+@@ -0,0 +1,9 @@
++<manifest version="1.0" type="device">
++    <!-- Qualcomm's Codec2 store, the host's vendor.qti.media.c2@1.0-service run inside the
++         container from /vendor_extra (init.host_qti_c2.rc) -->
++    <hal format="hidl">
++        <name>android.hardware.media.c2</name>
++        <transport>hwbinder</transport>
++        <fqname>@1.2::IComponentStore/default</fqname>
++    </hal>
++</manifest>
+diff --git a/device.mk b/device.mk
+index 8b1a63c..075471e 100644
+--- a/device.mk
++++ b/device.mk
+@@ -309,6 +309,20 @@ PRODUCT_VENDOR_PROPERTIES += \
+     ro.vendor.waydroid.pulse_media_role=$(WAYDROID_PULSE_MEDIA_ROLE)
+ endif
+ 
++# With WAYDROID_HOST_QTI_C2=true, Qualcomm's hardware video codecs: the host's Codec2 service run
++# in the container from /vendor_extra, declared, with the host's codec list
++# (WAYDROID_HOST_QTI_C2_CODECS, the file in the host's /vendor/etc, linked as media_codecs_c2.xml;
++# Android.mk). ffmpeg's video codecs rank after it, as fallbacks
++ifeq ($(WAYDROID_HOST_QTI_C2),true)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/manifest_host_qti_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host_qti_c2.xml \
++    $(LOCAL_PATH)/configs/init.host_qti_c2.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/init.host_qti_c2.rc \
++    $(LOCAL_PATH)/configs/empty_seccomp_policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/codec2.vendor.base-arm64.policy \
++    $(LOCAL_PATH)/configs/empty_seccomp_policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/codec2.vendor.ext-arm64.policy
++PRODUCT_PRODUCT_PROPERTIES += \
++    debug.ffmpeg-codec2.rank.video=0x200
++endif
++
+ # With WAYDROID_PULSE_IGNORE_UNDERRUN=true, ALSA's PulseAudio plugin does not report underruns,
+ # so a late buffer does not replace the PulseAudio stream (/etc/asound.conf, which alsa.conf loads)
+ ifeq ($(WAYDROID_PULSE_IGNORE_UNDERRUN),true)
+-- 
+2.53.0
+

@@ -718,6 +718,198 @@ silent mode does not silence them. Android's volume sliders do nothing.
 W2 is done: sound out and in, Ubuntu Touch's volume, Wi-Fi and mobile data, and Ubuntu Touch's own
 sound, calls and MMS unaffected while Waydroid runs.
 
+## W6: power, sensors, location, codecs (2026-12-10)
+
+### Deep sleep with Waydroid
+
+What Android in the container can do to the host's sleep (read on the phone, build 13):
+
+- **No kernel wake locks.** Waydroid mounts `/sys` read-only (`lxc.mount.auto = ... sys:ro`), so
+  Android's suspend service (`android.system.suspend-service`, running) cannot write
+  `/sys/power/wake_lock`.
+- **No waking alarms.** The container keeps `wake_alarm` and `block_suspend`, but none of Android's
+  timers uses an alarm clock: `system_server`'s alarm timers are on `CLOCK_REALTIME`, `MONOTONIC`
+  and `BOOTTIME` (clock ids 0, 1, 7), which cannot wake the phone (a scan of every process's
+  `fdinfo` for clock ids 8 and 9 found only the host's health HAL, `repowerd` and the host Android's
+  `vendor.dpmd`). Android's alarms therefore fire when the phone wakes for something else: an
+  alarm clock app in Waydroid would not ring from deep sleep.
+- **Not frozen with the screen off.** Waydroid freezes its container (`suspend_action = freeze`)
+  when its window is hidden, not when the screen goes off: the container stayed `RUNNING` through
+  both runs below, and Waydroid's log has no freeze since that morning.
+
+How it was measured: a snapshot over adb before and after each run (`/tmp/w6-snap.sh` on the phone:
+`CLOCK_BOOTTIME` minus `CLOCK_MONOTONIC`, `suspend_stats`, the container's state, and every wakeup
+source's counters from `/sys/kernel/debug/wakeup_sources`); between them the phone unplugged, the
+screen off, untouched for 8 minutes (each window also includes the minutes plugged in, screen off,
+around it). The kernel log was no use: Wi-Fi's wake messages fill its buffer in about 5 minutes.
+
+| Run (2026-12-10) | Window | Asleep | Suspends | Failed |
+| --- | --- | --- | --- | --- |
+| Waydroid running, its window in front, Steam (UTDeck) also running | 17.2 min | 642 s (62 %) | 162 | 14 |
+| Waydroid running, its window in front | 19.4 min | 726 s (62 %) | 160 | 15 |
+| Waydroid stopped | 15.8 min | 517 s (54 %) | 118 | 3 |
+| Stage 4 baseline (image `dc15fe30...`, no Waydroid) | 8 min | 291 s (61 %) | 121 / 15 as stage 4's table gives them | |
+
+With Waydroid running, a `[timerfd]` wakeup source counted about one wakeup per suspend (160 for
+160); with Waydroid stopped, the battery gauge did (118 for 118). Whichever source fires first after
+a resume gets counted: the timers are Waydroid's `system_server` and `audioserver`, on clocks that
+cannot wake the phone, so they fire right after each resume, they do not cause it. The phone wakes
+about every 7 to 8 seconds either way (the modem, Wi-Fi pattern matches, the gauge).
+
+Result: Waydroid running does not keep the phone out of deep sleep; the share asleep is the same
+within the noise of these windows. It adds a few failed attempts (15 against 3, freeze and suspend
+failures, retried within seconds). Waydroid can stay installed and running on a daily phone as far
+as sleep goes; a battery measure over a night is still to do.
+
+### Sensors
+
+Already working, from UBports' `waydroid-sensors` on the host (SensorFW): accelerometer, gyroscope,
+light, magnetic field (and uncalibrated), device orientation, pressure and proximity, 8 sensors in
+Android's `sensorservice`, with AOSP's fused ones on top. The daemon reports humidity, temperature
+and step counter missing; the phone has no humidity or temperature sensor for apps.
+
+### Location: none yet
+
+Android has only its passive and fused providers, with nothing behind them: no GNSS HAL in the image.
+The host's GNSS HAL is Ubuntu Touch's (its location service uses it), and a HAL serves one client,
+as with NFC. A Waydroid GNSS HAL fed by Ubuntu Touch's location service would be needed.
+
+### Hardware video codecs: not reachable on Android 16
+
+Android lists the `ffmpeg`, `software` and APEX Codec2 stores: software decoding only (the video
+in W2 played this way). The host's Qualcomm codecs are a HIDL service,
+`android.hardware.media.c2@1.2::IComponentStore/default` (`vendor.qti.media.c2@1.0-service`), not
+AIDL, so `hostaidls.conf`'s `IComponentStore/default*` line cannot match. Waydroid has a HIDL path
+for host services (`/dev/host_hwbinder`, which the container has, and `hosthals.xml`, which lists
+`android.hardware.media.c2` and `gnss`), but the `libhidl` patches that look services up there exist
+only for Android 10 and 11 (`base-patches-29`, `-30`), not for 16: `lshal` in the container shows
+only its own stores.
+
+### Hardware video codecs: Qualcomm's store in the container (2026-12-10)
+
+The maintainer: video streaming clients are among the main reasons for Waydroid on Ubuntu Touch,
+so hardware codecs cannot wait. Porting the `libhidl` and `libhwbinder` host patches (9 each, in
+the binder core) to Android 16 would risk everything that works. Instead the host's own codec
+service runs inside the container, as the GPU driver already does:
+
+- Waydroid already passes in what it needs: `/dev/video32` (decoder) and `/dev/video33`
+  (encoder), every Qualcomm DMA heap, and the host's `/vendor` as `/vendor_extra`; Waydroid's
+  `linkerconfig` patch treats `/vendor_extra/bin/` as vendor binaries, with `/vendor_extra/lib64`
+  on their paths.
+- A live test (the maintainer's OK; the service started by hand as root, nothing written): the
+  binary loaded, stopped at its seccomp policy (a fixed `/vendor/etc/seccomp_policy` path); with
+  the policies put there in memory (a tmpfs over the folder) it opened the video driver,
+  enumerated its components, and was refused only because the image did not declare it.
+
+`device_waydroid_waydroid/0005`, switch `WAYDROID_HOST_QTI_C2=true` (`build.sh`, with
+`WAYDROID_HOST_QTI_C2_CODECS=media_codecs_pineapple.xml`, this chip's list):
+
+- `init.host_qti_c2.rc`: `vendor.host-qti-media-c2`, the host's
+  `/vendor_extra/bin/hw/vendor.qti.media.c2@1.0-service` as `mediacodec` (the groups of the
+  host's own service file; `/dev/video32` and `33` are group `camera` in the container).
+- `manifest_host_qti_c2.xml`: `android.hardware.media.c2@1.2::IComponentStore/default`.
+- The seccomp policies: the service reads them with `O_NOFOLLOW` (`ReadFileToString`), so a link
+  failed (build 14: a crash loop). The image has empty placeholders, and init bind-mounts the
+  host's files over them at `post-fs`.
+- The codec list: `media_codecs_c2.xml`, which Waydroid's `media_codecs.xml` already includes,
+  is a link to the host's `media_codecs_pineapple.xml`, with the `media_codecs_c2_audio.xml` it
+  includes. ffmpeg's video codecs rank `0x200` (`debug.ffmpeg-codec2.rank.video`), after
+  Qualcomm's, as fallbacks for formats Qualcomm lacks.
+
+On the phone (builds 14 and 15, each with the maintainer's OK):
+
+- `lshal`: `IComponentStore/default` 1.0, 1.1 and 1.2 registered; the service `running`; the
+  policies mounted from the host's vendor partition; the crash log empty (build 15).
+- Android's codec list: `c2.qti.vp9.decoder`, `c2.qti.av1.decoder`, `c2.qti.avc.decoder` (and
+  their low latency and secure versions) before ffmpeg's for each type; HEVC and Dolby Vision
+  decoders, AVC, HEVC and HEIC encoders.
+- The test video in the browser: Chromium created `c2.qti.vp9.decoder`
+  (`cr_MediaCodecBridge: create MediaCodec video decoder ... decoder name c2.qti.vp9.decoder`),
+  changing resolution as the player adapted. The maintainer: it plays smoothly.
+- The secure decoders and encoders report no capabilities (no `/dev/mem_buf_vm` in the container):
+  DRM video (Widevine) is out anyway, as the image has no Widevine.
+
+### Location: a GNSS HAL fed by Ubuntu Touch (2026-12-10)
+
+The maintainer: Ubuntu Touch has no usable navigation app, so location cannot wait either.
+Passing the host's GNSS HAL through is no answer: Ubuntu Touch's `lomiri-location-serviced` uses
+it (`gps::Provider`), a HAL serves one client, and on older Halium versions, where Waydroid shared
+it, Android stopped or took over Ubuntu Touch's GPS (UBports forum reports, and one user's
+watchdog patch to the location service). Instead Android gets a GNSS HAL served from the host,
+as UBports' `waydroid-sensord` serves the sensors HAL into the container's own binder:
+
+- `overlay/system/usr/libexec/giuliac/waydroid-gnss-bridge.py` (python3-gbinder, dbus-python,
+  all already on the phone) registers an AIDL `android.hardware.gnss.IGnss/default`, version 2,
+  in Waydroid's own service manager (`/dev/anbox-binder`, protocols as Waydroid's tools,
+  `aidl6` and `aidl3`). While Android asks for fixes (`start`, `stop`) it holds a session with
+  `lomiri-location-serviced` on the system bus, as any Ubuntu Touch app (the D-Bus protocol read
+  from lomiri-location-service's `codec.h`), and forwards each `UpdatePosition` (with the last
+  speed and heading) as a `GnssLocation`. The `getExtension*` calls are refused as unsupported.
+- `device_waydroid_waydroid/0006`, switch `WAYDROID_HOST_GNSS_BRIDGE=true`: the image declares
+  that HAL. `system_server` waits for a declared IGnss at boot (`waitForVintfService`): seen once,
+  with the bridge dead, Android had not finished booting after 3 minutes. So the bridge runs for
+  the whole user session, idle until Waydroid starts:
+  `usr/lib/systemd/user/giuliac-waydroid-gnss.service`, wanted by `default.target`.
+
+What the live tests found (build 16, with the maintainer's OK; the bridge run from `/tmp`):
+
+- python3-gbinder 1.3.1 crashes writing a null object, takes only unsigned numbers in
+  `append_int32`, and its death notifications fail (no `notify_func_callback`), like its
+  registration handler: the bridge refuses the nullable extensions too, writes the exception code
+  as unsigned, keeps one service manager and one local object for its life, and knows Android's
+  end is gone when a callback fails or the service manager disappears. It then survived two
+  session cycles, registering again each time.
+- As root, the location service refused it ("Client lacks permissions"): it asks the trust agent
+  of the caller's own session, and root has none. In the user's session it is granted without a
+  prompt (an unconfined program).
+- Indoors the GPS saw satellites but had no fix before the browser gave up (24 s). Outdoors, the
+  maintainer: OpenStreetMap in Android's browser shows the position. The bridge's log: the first
+  fix 1 s after Android asked, then one a second, accuracy 8 m, then 4 m.
+
+Ubuntu Touch's location toggle and its trust rules apply to Android too: with location off,
+Android gets nothing.
+
+Build 16 (log `waydroid-23.2-build16.log`):
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `system.img` | 1,239,543,808 bytes | `c2cad8835900c147a0675f5ab20f85cc5063778cb854b00a63f0b7f1b88ecb2d` |
+| `vendor.img` | 105,861,120 bytes | `14eb78a319772ac84e60574b5ac5a885e5ce7aac2675e57a37c92c3f28461c93` |
+
+The bridge and its user unit are in the root filesystem's overlay. The maintainer chose to rebuild
+the Ubuntu Touch image rather than install them by hand: `sh tools/build-rootfs.sh devel`
+(5.5 minutes, `ubuntu.img` `8ed8d2d2...`; the script, the unit and the `default.target.wants` link
+checked inside it with `debugfs`), sent with `tools/update-rootfs.sh` with the maintainer's OK,
+installed and rebooted by the maintainer.
+
+After that reboot Waydroid, started from its icon, stayed on LineageOS's boot animation. The
+bridge had started with the session and found `/dev/anbox-binder` but could not open it
+("Permission denied": Waydroid makes its binder devices usable by everyone only when its
+container starts), and an exception in its timer callback ended the timer, so it never registered
+and `system_server` kept waiting. Restarting the user unit registered it, and Android finished
+booting 15 seconds later. The fix: the bridge opens the device only once it may (`os.access`), and
+an error in a round is logged without ending the timer.
+
+The image again (`ubuntu.img` `5ac543f4...`, the script inside identical to the repository's),
+sent with the maintainer's OK, installed and rebooted by the maintainer, who then opened Waydroid
+from its icon: past the boot animation to the launcher. The bridge's log: started with the session
+(17:53:57), waiting without errors; registered at 17:54:21, within its 2 second round of the
+container's start; Android's callback 5 seconds later. The Codec2 store registered as well, the
+crash log empty.
+
+| Ubuntu Touch image (devel) | SHA-256 |
+| --- | --- |
+| `ubuntu.img` | `5ac543f445707899d76aba986aaa88f3936e78ad878eeaa3bd45d6704537a86b` |
+| `userdata-ut.img` | `3b0f50ab463b72709dc6c038f64522e17f0571e6b0472086e106b2755f41b5d4` |
+
+### Found on the way: the host's camera provider aborts when Waydroid stops
+
+At each `waydroid session stop`, Qualcomm's camera provider on the host
+(`vendor.qti.camera.provider-service_64`) logs `binderDied: Binder Died; unlinkToDeath and abort the
+provider!!!` and aborts (`SIGABRT`, a tombstone); init starts it again. Its client was Waydroid's
+camera service. Six provider processes since that morning's boot, one per session stop. If Ubuntu
+Touch's camera app used the camera at that moment, it would lose it. For W5.
+
 ## Status and next steps (2026-12-10)
 
 Working, on the phone, from the images `build.sh` makes (no file of the system image changed, no
@@ -729,6 +921,9 @@ overlay file):
 - Haptics (the host's vibrator) and the IR emitter (the host's `IConsumerIr`).
 - Sound out and in through PulseAudio, at Ubuntu Touch's media volume (build 13); the network over
   Wi-Fi and mobile data.
+- Deep sleep with Waydroid running (W6); sensors through `waydroid-sensors`.
+- Hardware video decoding and encoding (Qualcomm's Codec2 store, build 15); location from Ubuntu
+  Touch's GPS (the GNSS bridge, build 16).
 - Waydroid's app entries in Lomiri's app drawer (`waydroid.*.desktop`), written by Waydroid's user
   monitor.
 
@@ -743,17 +938,17 @@ Known problems, not yet looked at:
 | `waydroid init` needs the wrapper in `/tmp` (no `waydroid-extra` image folder) | every new install | blocks a user install (W7) |
 | `show-full-ui` logs `Failed with code: -1` twice (the status bar hack, refused) | every start | log noise only |
 | `id.waydro.server.WayDroidService` fails to load at boot | every boot | upstream's, harmless |
+| The host's camera provider aborts at each `waydroid session stop` | every stop | Ubuntu Touch's camera would lose the camera if in use (W5) |
+| Build 16 needs the GNSS bridge running when Waydroid starts | every session | Android waits at boot without it; the bridge's user unit starts with every session (image `5ac543f4...`) |
+| Android's alarms do not wake the phone | always | an alarm clock app in Waydroid would not ring from sleep |
 
 The next steps, in this order, each ending with a dated section:
 
 1. **W1 leftovers.** Done the same day (the section above): Bluetooth and NFC off; the
    `service list` hang is PulseAudio's, not Waydroid's.
 2. **W2, sound and network.** Done the same day (the W2 section above), with build 13.
-3. **W6, power first.** Suspend with Waydroid open, hidden and stopped: does the phone still reach
-   deep sleep (stage 4's checks), and does Waydroid's frozen container hold wake locks? This decides
-   whether Waydroid can stay installed on a daily phone. Then GPS, sensors (UBports'
-   `waydroid-sensors` on the host), video decoding and encoding (the host's Codec2 stores, already in
-   `hostaidls.conf`).
+3. **W6.** Done the same day (the W6 section above): power, sensors, hardware codecs, location.
+   Left: a night's battery measure with Waydroid installed.
 4. **W4, display.** The 120 Hz refresh rate (SurfaceFlinger already asks for 120 Hz), rotation, the
    camera cutout, Android apps next to Lomiri's apps and UTDeck's games.
 5. **W5, camera.** Whether the QTI camera provider serves Ubuntu Touch's camera app and Waydroid at
@@ -767,12 +962,16 @@ The next steps, in this order, each ending with a dated section:
    - Waydroid's vendor tree and device tree: `lineage-sdk/0001` (the window without a frame),
      `device_waydroid_waydroid/0001` (gralloc4 hosts, host IR and vibrator), `0002` (Bluetooth and
      NFC left to the host), `0003` (a fixed volume, a PulseAudio media role), `0004` (underruns),
+     `0005` (a host's Qualcomm Codec2 store in the container), `0006` (a GNSS HAL from the host),
      `hardware_waydroid/0001` (the media role) and `0002` (the playback buffer, a plain bug fix),
      `vendor_extra/0001` (`hostaidls.conf`), the rebased `system/core` 0020 (ashmem, after the
      December 2026 security update).
    - AOSP or Waydroid: `hardware_interfaces/0001` (`prefer32`, 64-bit only products);
      `external_minigbm/0001` (the Mesa wrapper without Mesa); `frameworks_base/0001` and
      `packages_apps_Settings/0001` (media output and the Sound page without Bluetooth).
+   - UBports: the GNSS bridge (`waydroid-gnss-bridge.py`), useful to every Halium 13 and later
+     port, next to `waydroid-sensors`; python3-gbinder's three faults (null objects, negative
+     numbers, death notifications).
    - UBports' `waydroid` package: call `showFullUI()`/`showApp()` instead of the status bar hack;
      declare the AIDL allocator on gralloc4 hosts (then our switch goes off); a writable pre-installed
      image path on Ubuntu Touch.

@@ -1,0 +1,63 @@
+From 9ebc6a46a11f9cd3f9587ac7261bd24182425b86 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:01:23 -0500
+Subject: [PATCH] waydroid: build switch for a GNSS HAL served by the host
+
+With WAYDROID_HOST_GNSS_BRIDGE=true the image declares
+android.hardware.gnss.IGnss/default (AIDL, version 2), for a server on
+the host that registers it in the container's own service manager, as
+UBports' waydroid-sensord does for the sensors HAL.
+
+Passing the host's own GNSS HAL through is no answer where the host uses
+it itself (Ubuntu Touch's location service): a HAL serves one client,
+and Android would take over or stop the host's GPS.
+
+system_server waits for a declared IGnss at boot, so the host's server
+must run whenever the container does.
+
+Without the switch the image is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configs/manifest_host_gnss_bridge.xml | 10 ++++++++++
+ device.mk                             |  7 +++++++
+ 2 files changed, 17 insertions(+)
+ create mode 100644 configs/manifest_host_gnss_bridge.xml
+
+diff --git a/configs/manifest_host_gnss_bridge.xml b/configs/manifest_host_gnss_bridge.xml
+new file mode 100644
+index 0000000..d0bc9f7
+--- /dev/null
++++ b/configs/manifest_host_gnss_bridge.xml
+@@ -0,0 +1,10 @@
++<manifest version="1.0" type="device">
++    <!-- A GNSS HAL served from the host into the container's own service manager: on Ubuntu Touch,
++         giuliac-ut's waydroid-gnss-bridge.py, fed by the host's location service. Android waits
++         for a declared IGnss at boot, so the server must run whenever the container does. -->
++    <hal format="aidl">
++        <name>android.hardware.gnss</name>
++        <version>2</version>
++        <fqname>IGnss/default</fqname>
++    </hal>
++</manifest>
+diff --git a/device.mk b/device.mk
+index 075471e..3abc732 100644
+--- a/device.mk
++++ b/device.mk
+@@ -323,6 +323,13 @@ PRODUCT_PRODUCT_PROPERTIES += \
+     debug.ffmpeg-codec2.rank.video=0x200
+ endif
+ 
++# With WAYDROID_HOST_GNSS_BRIDGE=true, an AIDL GNSS HAL served by the host into the container
++# (the host must serve it whenever the container runs: Android waits for it at boot)
++ifeq ($(WAYDROID_HOST_GNSS_BRIDGE),true)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/manifest_host_gnss_bridge.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host_gnss_bridge.xml
++endif
++
+ # With WAYDROID_PULSE_IGNORE_UNDERRUN=true, ALSA's PulseAudio plugin does not report underruns,
+ # so a late buffer does not replace the PulseAudio stream (/etc/asound.conf, which alsa.conf loads)
+ ifeq ($(WAYDROID_PULSE_IGNORE_UNDERRUN),true)
+-- 
+2.53.0
+
