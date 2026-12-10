@@ -277,7 +277,7 @@ working or has a recorded reason.
 
 stone's release list, done from the start where D4 allows: recovery, OTA (system-image channel),
 UBports Installer config, devices.ubuntu-touch.io page, licences and sources, upstreaming fixes,
-Waydroid, AppArmor mediation, long-run tests (battery, no reboot).
+Waydroid (moved to stage 8 on 2026-12-09), AppArmor mediation, long-run tests (battery, no reboot).
 
 Done when: someone else can install and update the port from published instructions.
 
@@ -306,6 +306,13 @@ Started 2026-12-04 ([stage7-sharing.md](stage7-sharing.md)): the port's changes 
 itself sorted by who else they help (any device, X11 on the GPU, GKI kernels, kinds of Halium
 devices, UTDeck's interfaces, this phone only), each checked against upstream's current code, with
 a first order for merge requests.
+
+### Stage 8: Waydroid
+
+Started 2026-12-09 ([stage8-waydroid.md](stage8-waydroid.md)), moved out of stage 5's list at the
+maintainer's request: Android apps in Waydroid on Halium 16, with the phone's GPU and cameras through
+the host binder passthrough. The host side is in place. The port's own Android 16 images (LineageOS
+23.2, no Google apps) were built on 2026-12-10 (W3); the first start on the phone (W1) is next.
 
 ### Later: the Nothing Phone (3)
 

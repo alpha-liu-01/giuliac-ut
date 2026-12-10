@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!-- giuliac-ut (docs/stage8-waydroid.md): no Google proprietary files in this tree. Google's apps
+       are off in the arm64 product anyway (ANDROID_USE_GAPPS ?= false), Widevine is off unless
+       ANDROID_USE_WIDEVINE=true, and none of them may be redistributed. -->
+  <remove-project name="WayDroid-ATV/android_vendor_gapps" />
+  <remove-project name="WayDroid-ATV/android_vendor_gapps_tv" />
+  <remove-project name="supremegamers/vendor_google_proprietary_widevine-prebuilt" />
+</manifest>

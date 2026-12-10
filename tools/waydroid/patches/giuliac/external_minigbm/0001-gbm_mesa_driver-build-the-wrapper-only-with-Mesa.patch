@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:20:16 -0500
+Subject: [PATCH] gbm_mesa_driver: build the wrapper only with Mesa
+
+With TARGET_USE_MESA=false (a Waydroid image for a Halium host, which
+uses the host's own GPU driver) there is no libgbm_mesa, and Kati stops:
+"libgbm_mesa_wrapper missing libgbm_mesa". Waydroid's device.mk installs
+the wrapper only with Mesa, so define the module only then, instead of
+allowing every missing dependency in the build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ gbm_mesa_driver/Android.mk | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/gbm_mesa_driver/Android.mk b/gbm_mesa_driver/Android.mk
+index 9c74a7a..bd692ea 100644
+--- a/gbm_mesa_driver/Android.mk
++++ b/gbm_mesa_driver/Android.mk
+@@ -16,6 +16,10 @@
+ # FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ # DEALINGS IN THE SOFTWARE.
+ 
++# Only with Mesa: without it (TARGET_USE_MESA=false, a Halium host's GPU driver) there is no
++# libgbm_mesa, and the product does not install this wrapper either
++ifneq ($(TARGET_USE_MESA),false)
++
+ LOCAL_PATH := $(call my-dir)
+ 
+ include $(CLEAR_VARS)
+@@ -34,3 +38,5 @@ LOCAL_MODULE_TAGS := optional
+ LOCAL_VENDOR_MODULE := true
+ 
+ include $(BUILD_SHARED_LIBRARY)
++
++endif

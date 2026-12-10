@@ -1,0 +1,85 @@
+#!/bin/bash
+# Builds Waydroid's Android 16 images (system.img and vendor.img, LineageOS 23.2) for this phone's
+# Halium 16 host (docs/stage8-waydroid.md, W3): Waydroid's own dev/lineage-23.2 tree, whose
+# base-patches-36 already pass the host's gralloc allocator and camera provider through
+# /dev/host_binder and read their callbacks; without Mesa, so Waydroid's Android uses the vendor's
+# Adreno driver from the host's /vendor; without Google's apps or Widevine, which are not even
+# fetched (local_manifests/03-giuliac-no-google.xml). Runs on the build computer, no container (the
+# host builds LineageOS 23.2 as it is).
+#
+#   WAYDROID_TREE=/path/to/tree bash tools/waydroid/build.sh setup   local manifests (Waydroid's at
+#                                                                    $WAYDROID_VENDOR_REV, then ours)
+#   WAYDROID_TREE=... bash tools/waydroid/build.sh sync              repo sync
+#   WAYDROID_TREE=... bash tools/waydroid/build.sh build             patches once, then the images,
+#                                                                    copied to out/waydroid-images/
+#
+# The tree is a LineageOS 23.2 repo checkout (repo init -u https://github.com/LineageOS/android.git
+# -b lineage-23.2 --depth=1); the first one here was a copy-on-write copy of another LineageOS 23.2
+# checkout, so nothing was downloaded twice.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+T=${WAYDROID_TREE:?set WAYDROID_TREE to the LineageOS 23.2 tree}
+# Waydroid's vendor tree, branch dev/lineage-23.2, pinned (its manifest fragments and patches)
+WAYDROID_VENDOR_REV=${WAYDROID_VENDOR_REV:-d671dd122a8ee421c0cf1acd56704411e9326cb6}
+RAW=https://raw.githubusercontent.com/waydroid/android_vendor_waydroid/$WAYDROID_VENDOR_REV
+JOBS=${JOBS:-$(nproc)}
+cd "$T"
+[ -d .repo ] || { echo "$T is not a repo checkout" >&2; exit 1; }
+
+case "${1:-}" in
+setup)
+	mkdir -p .repo/local_manifests
+	for f in 00-remotes.xml 01-removes.xml 02-waydroid.xml; do
+		curl -fsSL "$RAW/manifest_scripts/manifests-36/$f" -o ".repo/local_manifests/$f"
+	done
+	cp "$ROOT/tools/waydroid/local_manifests/"*.xml .repo/local_manifests/
+	ls .repo/local_manifests
+	;;
+sync)
+	# GitHub throttles many parallel fetches: few jobs, retries
+	repo sync -c --no-tags --no-clone-bundle --force-sync -d -j"${SYNC_JOBS:-8}" --retry-fetches=5
+	# vendor/extra is Waydroid's vendor tree; the patches below must be the pinned ones
+	[ "$(git -C vendor/extra rev-parse HEAD)" = "$WAYDROID_VENDOR_REV" ] ||
+		echo "note: vendor/extra is at $(git -C vendor/extra rev-parse --short HEAD), not ${WAYDROID_VENDOR_REV:0:12}" >&2
+	;;
+build)
+	set +u; source build/envsetup.sh; set -u
+	# Waydroid's patches once, on a clean tree: running them again re-applies some and conflicts
+	# on others
+	if [ ! -f .waydroid-patches-applied ]; then
+		# Waydroid's patches that no longer apply to the current LineageOS 23.2, rebased, in
+		# place of theirs (tools/waydroid/patches/: system/core 0020, after the 2026-12
+		# security update's seals check in is_memfd_fd)
+		cp -v -r "$ROOT/tools/waydroid/patches/base-patches-36/." vendor/extra/waydroid-patches/base-patches-36/
+		set +u; apply-waydroid-patches; set -u
+		git -C vendor/extra rev-parse HEAD >.waydroid-patches-applied
+	fi
+	# Our own patches on top, from tools/waydroid/patches/giuliac/<project path with / as _>/,
+	# each once (.giuliac-patches-applied/ records them)
+	mkdir -p .giuliac-patches-applied
+	for dir in "$ROOT"/tools/waydroid/patches/giuliac/*/; do
+		proj=$(basename "$dir" | tr _ /)
+		for p in "$dir"*.patch; do
+			mark=".giuliac-patches-applied/$(basename "$dir")-$(basename "$p")"
+			[ -f "$mark" ] && continue
+			echo "giuliac: $(basename "$p") on $proj"
+			git -C "$proj" am -q "$p"
+			touch "$mark"
+		done
+	done
+	export TARGET_USE_MESA=false ANDROID_USE_GAPPS=false ANDROID_USE_WIDEVINE=false
+	source vendor/lineage/vars/aosp_target_release
+	target="lineage_waydroid_arm64-${aosp_target_release}-userdebug"
+	echo "lunch $target"
+	set +u; lunch "$target"; set -u
+	make systemimage vendorimage -j"$JOBS"
+	mkdir -p "$ROOT/out/waydroid-images"
+	cp -v out/target/product/waydroid_arm64/system.img out/target/product/waydroid_arm64/vendor.img \
+		"$ROOT/out/waydroid-images/"
+	(cd "$ROOT/out/waydroid-images" && sha256sum system.img vendor.img | tee SHA256SUMS)
+	;;
+*)
+	echo "usage: WAYDROID_TREE=... bash $0 setup|sync|build" >&2
+	exit 2
+	;;
+esac
