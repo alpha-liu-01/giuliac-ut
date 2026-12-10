@@ -303,3 +303,86 @@ alone. What `INSTALL.md`'s update lacked was a kernel step and a file to update 
 - This is how the development phone is updated (a new `ubuntu.img`, then `boot_a` flashed when the
   kernel changes), but these exact steps, with a release image and adb from developer mode, have not
   been run.
+
+## Boot errors (2026-12-09)
+
+The maintainer: go back to the error lines every boot check counts, and fix the ones worth fixing.
+
+### What they are
+
+Read on the phone (read-only), the journal's error lines (`-p err`) of the boot of 2026-12-09 and the
+two before: 47, 47 and 49 kinds; 433, 328 and 330 lines. Grouped by where they come from:
+
+| Lines a boot | From | Decision |
+| --- | --- | --- |
+| about 300 (38 kinds) | systemd-udevd: "Unknown user/group '...', ignoring." for `70-qcom-common.rules` and `70-mtk-common.rules`, halium-gki's Android device rules, which name Android users and groups Ubuntu Touch does not have (camera, nfc, wifi, media, drmrpc and others) | fixed, without changing any device (below) |
+| 3 in a quiet boot, 67 in a day of games | `lxc-start` of the Android container: `Unsupported config key "lxc.seccomp"`, at every `lxc-attach` (the port's `mark-boot-successful` and performance service) | fixed |
+| 1 or 2 | dnsmasq: "failed to load names from /run/giuliac-mms/mms-hosts.tmp", the port's `mms-route.py` | fixed |
+| 1, the only failed unit | `console-setup.service`: setupcon cannot write its cache into the read-only `/etc/console-setup` | fixed |
+| 13 | ofono's binder plugin with this modem: `SIM_ERR`, `INTERNAL_ERR`, the facility lock query, EF `6fb7`, `session_read_info` | left: calls, SMS, MMS and data work |
+| 2 of the last 8 shutdowns | ofonod `Aborting (signal 11)` while the services stop at shutdown | left for later (UBports' plugin, most likely) |
+| 1 | `pam_fscrypt`: "setting groups: operation not permitted" at unlock | left: changing PAM authentication for one line is not worth the risk |
+| 1 | systemd-tmpfiles: `/etc/default/locale` on the read-only root | left: Debian's rule against Ubuntu Touch's layout, on every device |
+| 0 or 1 | pulseaudio's battery provider when bluetoothd restarts | left |
+| 43 that day | `Failed to stop utdeck-steam-stop.timer: Unit ... not loaded` | UTDeck's, for UTDeck's repository |
+
+### The fixes
+
+- **The udev rules.** `70-mtk-common.rules` is not only MediaTek's: it also matches this phone's input,
+  DRM, sound, rtc and media nodes, so masking it could change owners. Instead the build writes both
+  files again without exactly the assignments udev skips (`tools/udev-rules-known-names.py`, run by
+  `tools/build-rootfs.sh` against the root filesystem's own `/etc/passwd` and `/etc/group`, which are
+  byte for byte the phone's; extrausers only adds phablet). 60 assignments left out of the qcom file
+  and 42 of the MediaTek one; no rule loses all its assignments. Every name left out was checked on
+  the phone with `getent`: none is known. So udev does exactly what it did, without the lines.
+- **`lxc.seccomp`.** LXC 5.0.3's `lxc-attach` asks the running container for its seccomp profile
+  (`fetch_seccomp`); the container has none, so it asks again under the old key `lxc.seccomp`, and the
+  container's `lxc-start` logs that key as unsupported. `--elevated-privileges=LSM` skips that step.
+  Live test (with the maintainer's OK; a probe run twice in the container, nothing written): the line
+  count went up by 1 without the flag and by 0 with it. Uid, groups, capabilities, `NoNewPrivs`,
+  `Seccomp` (0), the cgroup (`/.lxc`) and the pid, mount and network namespaces were the same. The
+  AppArmor label differs: `unconfined` without the flag, `lxc-attach (unconfined)` with it, Ubuntu's
+  profile for `/usr/bin/lxc-attach` (`flags=(unconfined)` with a `userns` rule only), which restricts
+  nothing. `bootctl` talks to the boot HAL over binder with that label, so the boot check must show
+  the slot marked successful. Both callers changed: `performance-service.py` and
+  `mark-boot-successful`.
+- **The MMS hosts file.** `mms-route.py` wrote `mms-hosts.tmp` in the folder dnsmasq watches
+  (`hostsdir=`), then renamed it; dnsmasq saw the new file and failed to read it after the rename.
+  The temporary file is now `.mms-hosts.tmp`: dnsmasq's directory scan and its inotify handler skip
+  names that start with a dot (read in dnsmasq's `src/inotify.c` on a GitHub mirror; the official
+  site refuses automated requests).
+- **console-setup.** `/etc/systemd/system` is bind-mounted from userdata, so a mask in the image would
+  not show. A drop-in, `console-setup.service.d/zz-giuliac-read-only-etc.conf`, adds
+  `ConditionPathIsReadWrite=/etc/console-setup`: the unit is skipped, not failed. Checked on the phone
+  with `systemd-analyze condition`: the condition fails there. Nothing uses the text console's font
+  or keymap.
+
+### Image with them
+
+Development image `a22f8553...` (`userdata-ut.img` `2a0a8895...`; 5.5 min, log
+`out/build-rootfs-boot-errors.log`). Read back: both rule files as generated (0644), the
+`console-setup` drop-in, `.mms-hosts.tmp` in `mms-route.py`, and `--elevated-privileges=LSM` in
+`performance-service.py` and `mark-boot-successful`. Sent over Wi-Fi (`10.0.0.113`), checksum checked
+on the phone.
+
+### The boot check (image `a22f8553...`, 2026-12-09, boot at 21:33)
+
+Installed by the maintainer, then read on the phone (read-only) at 1 to 2 minutes up:
+- **The image's files**, not mounted over: `mms-route.py`, `performance-service.py`,
+  `mark-boot-successful` and both rule files with the image's checksums; Xwayland `590527b3...`.
+  `ubuntu.img.new` gone. Kernel `6.1.175-halium-g101ab54c2109`.
+- **No failed unit.** `console-setup.service`: inactive, its condition not met, result success.
+- **The slot.** `giuliac-boot-successful`: "slot 0 marked successful: 1", through `bootctl` with the
+  new label. No `lxc.seccomp` line in the journal after its three attaches.
+- **udev:** no "Unknown user/group" line.
+- **MMS:** `mms-route.py` wrote the hosts file, dnsmasq read it (`read /run/giuliac-mms/mms-hosts`), and
+  no `.tmp` line.
+- **Error lines:** 8 kinds and 16 lines, against 48, 47 and 49 kinds (437, 328 and 330 lines) the three
+  boots before; none new. What is left is the list above that was left on purpose: ofono's SIM
+  messages, `enum_devices_reply: no battery detected` (also seen before), `pam_fscrypt` and the
+  tmpfiles locale link.
+- Otherwise as before: 519 modules with ntsync, `hci_vhci`, `bluetooth` and `usb_f_mtp`; no GPU page
+  fault or hang; Wi-Fi and mobile data connected; USB in `giuliac_dev` with the gadget bound;
+  `Performance1` version 3.
+- Not seen yet in this boot: a game hold of the performance service (three attaches each), and an MMS
+  route with carrier names. The next boot checks count the `lxc.seccomp` lines after games.

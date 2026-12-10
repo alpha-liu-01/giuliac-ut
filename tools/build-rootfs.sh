@@ -98,6 +98,19 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$QTI_SO" >"$OUT/qti.so"
 python3 -I "$ROOT/tools/patch-qti-ringback.py" "$OUT/qti.so" "$GEN/$QTI_SO"
 chmod 644 "$GEN/$QTI_SO"
 rm -f "$OUT/qti.so"
+# halium-gki's Android device rules without the OWNER= and GROUP= names this system does not
+# know, which udev ignores with an error line each (about 300 a boot): the same owners, groups
+# and modes, without those lines (tools/udev-rules-known-names.py; docs/stage5-release.md,
+# "Boot errors"). Checked against the root filesystem's own passwd and group files
+mkdir -p "$GEN/usr/lib/udev/rules.d"
+tar -xzf "$ROOTFS_TAR" -O ./etc/passwd >"$OUT/passwd"
+tar -xzf "$ROOTFS_TAR" -O ./etc/group >"$OUT/group"
+for f in 70-qcom-common.rules 70-mtk-common.rules; do
+	python3 -I "$ROOT/tools/udev-rules-known-names.py" "$OUT/passwd" "$OUT/group" \
+		"$GKI/overlay/system/usr/lib/udev/rules.d/$f" "$GEN/usr/lib/udev/rules.d/$f"
+	chmod 644 "$GEN/usr/lib/udev/rules.d/$f"
+done
+rm -f "$OUT/passwd" "$OUT/group"
 # Lomiri's lock screen: fingerprint identification with the screen off, and haptic feedback
 # (docs/stage4-hardware.md, item 6), from the root filesystem's own Greeter.qml; no fuzz, so a
 # changed Lomiri stops the build instead of getting a misplaced change

@@ -143,7 +143,11 @@ DEVICES = {"cpu-cluster0": ("policy0", CPUFREQ % 0 + "scaling_max_freq", 1),
            "gpu": ("gpu", GPU_DEVFREQ + "max_freq", 1000)}
 BY_NAME = {v[0]: k for k, v in DEVICES.items()}
 BRIDGE_CHECK_S = 1
-ANDROID = ["lxc-attach", "-n", "android", "--"]
+# --elevated-privileges=LSM: the container is unconfined and has no seccomp profile, so this changes
+# nothing for the processes started in it. Without it LXC 5.0.3 asks the container for its profile
+# under the old key "lxc.seccomp" too, which the container logs as an error at every attach, three
+# for each hold (docs/stage5-release.md, "Boot errors").
+ANDROID = ["lxc-attach", "-n", "android", "--elevated-privileges=LSM", "--"]
 KGSL_PROC = "/sys/class/kgsl/kgsl/proc/%d/"
 SHRINK_MODULE = "/proc/sys/vm/shrink_module"   # the port's kernel (kernel/patches/0010)
 KGSL_MODULE = "msm_kgsl"

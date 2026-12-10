@@ -221,7 +221,9 @@ def write_hosts(hosts):
     if text == written_hosts:
         return
     os.makedirs(HOSTS_DIR, mode=0o755, exist_ok=True)
-    tmp = HOSTS_FILE + ".tmp"
+    # a dotfile: dnsmasq watches HOSTS_DIR and skips dotfiles; a visible temporary file was read
+    # by it after the rename below, "failed to load names from .../mms-hosts.tmp" at every boot
+    tmp = os.path.join(HOSTS_DIR, ".mms-hosts.tmp")
     with open(tmp, "w") as f:
         f.write(text)
     os.chmod(tmp, 0o644)

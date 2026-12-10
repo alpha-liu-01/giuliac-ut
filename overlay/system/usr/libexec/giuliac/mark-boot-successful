@@ -13,7 +13,11 @@ while [ "$(getprop init.svc.vendor.boot-qti 2>/dev/null)" != running ] && [ $i -
 	sleep 1
 	i=$((i + 1))
 done
-BC="lxc-attach -n android -- /system/bin/bootctl"
+# --elevated-privileges=LSM: the container is unconfined and has no seccomp profile, so this
+# changes nothing for bootctl. Without it LXC 5.0.3 asks the container for its profile under the
+# old key "lxc.seccomp" too, which the container logs as an error at every attach
+# (docs/stage5-release.md, "Boot errors").
+BC="lxc-attach -n android --elevated-privileges=LSM -- /system/bin/bootctl"
 slot=$($BC get-current-slot 2>/dev/null)
 if $BC mark-boot-successful; then
 	echo "slot $slot marked successful: $($BC is-slot-marked-successful "$slot" 2>&1)"
