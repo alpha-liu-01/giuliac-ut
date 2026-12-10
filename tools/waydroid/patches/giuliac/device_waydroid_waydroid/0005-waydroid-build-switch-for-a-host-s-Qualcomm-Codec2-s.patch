@@ -1,7 +1,7 @@
-From 15c901781d719701674a0daec270b2382abdc215 Mon Sep 17 00:00:00 2001
+From 3d6e07c6a6a7b194de3be24f24972fd1d8aa7ff8 Mon Sep 17 00:00:00 2001
 From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:40:52 -0500
-Subject: [PATCH] waydroid: build switch for a host's Qualcomm Codec2 store
+Subject: [PATCH 5/6] waydroid: build switch for a host's Qualcomm Codec2 store
 
 With WAYDROID_HOST_QTI_C2=true the image runs the host's
 vendor.qti.media.c2@1.0-service from /vendor_extra inside the
@@ -15,8 +15,12 @@ with O_NOFOLLOW, so the image has empty placeholders there and init
 bind-mounts the host's files over them. The host's codec list
 (WAYDROID_HOST_QTI_C2_CODECS, a file in the host's /vendor/etc) is
 linked as media_codecs_c2.xml, which media_codecs.xml already includes,
-with the media_codecs_c2_audio.xml it includes. ffmpeg's video codecs
-rank at 0x200, after the hardware ones, as fallbacks.
+with the media_codecs_c2_audio.xml it includes. The store finds its
+target's spec through vendor.media.target_variant
+(WAYDROID_HOST_QTI_C2_TARGET_VARIANT, the host's value) in
+/vendor/etc/media<variant>, linked to the host's folder; without it the
+store ran on defaults. ffmpeg's video codecs rank at 0x200, after the
+hardware ones, as fallbacks.
 
 A host whose Codec2 store is HIDL cannot be reached through
 host_hwbinder on Android 16 (no libhidl lookup there); running the
@@ -26,21 +30,21 @@ Without the switch the image is unchanged.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- Android.mk                       | 16 ++++++++++++++++
+ Android.mk                       | 23 +++++++++++++++++++++++
  configs/empty_seccomp_policy     |  0
  configs/init.host_qti_c2.rc      | 15 +++++++++++++++
  configs/manifest_host_qti_c2.xml |  9 +++++++++
- device.mk                        | 14 ++++++++++++++
- 5 files changed, 54 insertions(+)
+ device.mk                        | 18 ++++++++++++++++++
+ 5 files changed, 65 insertions(+)
  create mode 100644 configs/empty_seccomp_policy
  create mode 100644 configs/init.host_qti_c2.rc
  create mode 100644 configs/manifest_host_qti_c2.xml
 
 diff --git a/Android.mk b/Android.mk
-index dd03a54..5184b4f 100644
+index dd03a54..5f23fd5 100644
 --- a/Android.mk
 +++ b/Android.mk
-@@ -69,6 +69,22 @@ $(MAPPER_QTI_SYMLINK): $(LOCAL_INSTALLED_MODULE)
+@@ -69,6 +69,29 @@ $(MAPPER_QTI_SYMLINK): $(LOCAL_INSTALLED_MODULE)
  ALL_DEFAULT_INSTALLED_MODULES += $(MAPPER_QTI_SYMLINK)
  endif
  
@@ -57,7 +61,14 @@ index dd03a54..5184b4f 100644
 +	@mkdir -p $(dir $@)
 +	$(hide) ln -sf ../../vendor_extra/etc/media_codecs_c2_audio.xml $@
 +
-+ALL_DEFAULT_INSTALLED_MODULES += $(C2_QTI_CODECS_SYMLINK) $(C2_QTI_AUDIO_CODECS_SYMLINK)
++# Its target's spec (supported codecs, encoder formats), read from
++# /vendor/etc/media<vendor.media.target_variant>/video_system_specs.json
++C2_QTI_SPEC_SYMLINK := $(TARGET_OUT_VENDOR)/etc/media$(WAYDROID_HOST_QTI_C2_TARGET_VARIANT)
++$(C2_QTI_SPEC_SYMLINK): $(LOCAL_INSTALLED_MODULE)
++	@mkdir -p $(dir $@)
++	$(hide) ln -sfn ../../vendor_extra/etc/media$(WAYDROID_HOST_QTI_C2_TARGET_VARIANT) $@
++
++ALL_DEFAULT_INSTALLED_MODULES += $(C2_QTI_CODECS_SYMLINK) $(C2_QTI_AUDIO_CODECS_SYMLINK) $(C2_QTI_SPEC_SYMLINK)
 +endif
 +
  EGL64_MOUNT_POINT += $(TARGET_OUT_VENDOR)/lib64/egl
@@ -103,10 +114,10 @@ index 0000000..3b26ec4
 +    </hal>
 +</manifest>
 diff --git a/device.mk b/device.mk
-index 8b1a63c..075471e 100644
+index 8b1a63c..0faad67 100644
 --- a/device.mk
 +++ b/device.mk
-@@ -309,6 +309,20 @@ PRODUCT_VENDOR_PROPERTIES += \
+@@ -309,6 +309,24 @@ PRODUCT_VENDOR_PROPERTIES += \
      ro.vendor.waydroid.pulse_media_role=$(WAYDROID_PULSE_MEDIA_ROLE)
  endif
  
@@ -122,6 +133,10 @@ index 8b1a63c..075471e 100644
 +    $(LOCAL_PATH)/configs/empty_seccomp_policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/codec2.vendor.ext-arm64.policy
 +PRODUCT_PRODUCT_PROPERTIES += \
 +    debug.ffmpeg-codec2.rank.video=0x200
++# The host's target variant (its vendor.media.target_variant): without it the store runs on
++# defaults ("target-id = default is chosen"), without the target's spec (Android.mk links it)
++PRODUCT_VENDOR_PROPERTIES += \
++    vendor.media.target_variant=$(WAYDROID_HOST_QTI_C2_TARGET_VARIANT)
 +endif
 +
  # With WAYDROID_PULSE_IGNORE_UNDERRUN=true, ALSA's PulseAudio plugin does not report underruns,

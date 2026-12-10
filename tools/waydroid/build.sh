@@ -92,6 +92,7 @@ build)
 	# (patches/giuliac/device_waydroid_waydroid/0005)
 	export WAYDROID_HOST_QTI_C2=${WAYDROID_HOST_QTI_C2:-true}
 	export WAYDROID_HOST_QTI_C2_CODECS=${WAYDROID_HOST_QTI_C2_CODECS:-media_codecs_pineapple.xml}
+	export WAYDROID_HOST_QTI_C2_TARGET_VARIANT=${WAYDROID_HOST_QTI_C2_TARGET_VARIANT:-_pineapple}
 	# Location: an AIDL GNSS HAL served by the port's waydroid-gnss-bridge.py on the host, fed by
 	# lomiri-location-service (patches/giuliac/device_waydroid_waydroid/0006)
 	export WAYDROID_HOST_GNSS_BRIDGE=${WAYDROID_HOST_GNSS_BRIDGE:-true}

@@ -1,7 +1,7 @@
-From 9ebc6a46a11f9cd3f9587ac7261bd24182425b86 Mon Sep 17 00:00:00 2001
+From f46e4183ceea221b58fd00c520ff7431a2428841 Mon Sep 17 00:00:00 2001
 From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 17:01:23 -0500
-Subject: [PATCH] waydroid: build switch for a GNSS HAL served by the host
+Subject: [PATCH 6/6] waydroid: build switch for a GNSS HAL served by the host
 
 With WAYDROID_HOST_GNSS_BRIDGE=true the image declares
 android.hardware.gnss.IGnss/default (AIDL, version 2), for a server on
@@ -41,11 +41,11 @@ index 0000000..d0bc9f7
 +    </hal>
 +</manifest>
 diff --git a/device.mk b/device.mk
-index 075471e..3abc732 100644
+index 0faad67..127980f 100644
 --- a/device.mk
 +++ b/device.mk
-@@ -323,6 +323,13 @@ PRODUCT_PRODUCT_PROPERTIES += \
-     debug.ffmpeg-codec2.rank.video=0x200
+@@ -327,6 +327,13 @@ PRODUCT_VENDOR_PROPERTIES += \
+     vendor.media.target_variant=$(WAYDROID_HOST_QTI_C2_TARGET_VARIANT)
  endif
  
 +# With WAYDROID_HOST_GNSS_BRIDGE=true, an AIDL GNSS HAL served by the host into the container

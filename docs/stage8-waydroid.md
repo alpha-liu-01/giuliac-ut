@@ -910,6 +910,93 @@ provider!!!` and aborts (`SIGABRT`, a tombstone); init starts it again. Its clie
 camera service. Six provider processes since that morning's boot, one per session stop. If Ubuntu
 Touch's camera app used the camera at that moment, it would lose it. For W5.
 
+## W4: display (2026-12-10)
+
+With build 16 and the Ubuntu Touch image `5ac543f4...`, read on the phone and tried by the
+maintainer:
+
+- **120 Hz.** Android sees one mode, 1264 x 2652 at 120 Hz (SurfaceFlinger's `activeMode`,
+  `peak-refresh-rate` 120). Its vsync is a timer in Waydroid's hwcomposer, set from the refresh
+  rate Mir gives for its output (`refresh=120000`, in mHz). While the maintainer scrolled Android's
+  Settings for about 25 seconds, the panel took 113 to 119 new frames a second
+  (`tools/phone-debug/fps-panel.py`: `measured_fps` of the display driver; the panel's own period
+  8.32 ms, 120.2 Hz), and Android's `gfxinfo` for Settings counted 3,351 frames, 5 janky
+  (0.15 %), no missed vsync, the 99th percentile 9 ms. The maintainer: it feels smooth. (Android
+  16 no longer answers SurfaceFlinger's old frame counter, transaction 1013.)
+- **Rotation** follows the phone (the maintainer).
+- **Geometry.** The panel is 1264 x 2780; Lomiri's indicator bar takes its top 128 px, and
+  Waydroid's window is the rest, 1264 x 2652, which is Android's display, unscaled (the
+  hwcomposer's state dump: `geometry: scale=1.0000 width=1264 height=2652 full=1264x2780`). Android
+  draws its own status bar (88 px) and navigation bar (151 px) inside it.
+- **The camera cutout** (stage 3's vendor values: an ellipse 70 x 64 px centred at x 632, y 79)
+  lies inside Lomiri's bar, between two of its icons: it never covers Android (the maintainer).
+  Android is told of no cutout (`DisplayCutout` empty), which is right for a window below the bar.
+
+The maintainer asked whether Lomiri's bar should show all the time with Waydroid. It does
+because Waydroid's window never asks for fullscreen: this hwcomposer sets maximized, minimized,
+title and app id on its `xdg_toplevel`, never fullscreen, and Lomiri hides its bar only for
+fullscreen windows. The result is two status bars one under the other, Lomiri's 128 px and
+Android's 88 px.
+
+Fullscreen was considered and set aside: with a fullscreen window Lomiri hides its bar but keeps a
+drag handle across the top edge, as tall as its minimized bar (`minimizedPanelHeight`, 3 grid
+units, `Panel/WithCutouts/LomiriPanel/PanelMenu.qml`; `fullscreenMode` in `Shell.qml`), which takes
+every downward swipe starting there. Android's notification shade would then be reachable only
+from the strip of its status bar below that handle (about 56 px with the cutout's height), next to
+Lomiri's. Two bars keep the two gestures apart: Lomiri's from the top edge, Android's from its
+status bar. The maintainer's decision: keep both bars. W4 is done.
+
+## W5: camera (2026-12-10)
+
+Two camera services share Qualcomm's provider (`vendor.qti.camera.provider-service_64`, AIDL
+`ICameraProvider/vendor_qti/0`): Halium's `camera_service`, which Ubuntu Touch's camera app uses
+(Camera API 1 through `libcamera_compat_layer`, stage 4 item 7), and Waydroid's `cameraserver`
+through `/dev/host_binder`. Both list the same six cameras.
+
+Tests with the maintainer (build 16, then build 17), each with their observations:
+
+- **Waydroid's camera** (LineageOS's Aperture): preview, photos, the front and rear cameras work.
+  Video recording stayed at 0:00 and saved nothing.
+- **Why video failed.** CameraX (Aperture's camera library) renders video frames through an OpenGL
+  stage (`DefaultSurfaceProcessor`, for a 90 degree rotation and a crop), so the encoder gets RGBA
+  frames, as screen recording gives it on Android. The buffers came in Qualcomm's compressed
+  layout: Qualcomm's encoder logged `RGBA8888_UBWC is not a supported pixel format!` and dropped
+  every frame, so no keyframe came and the recorder never started its file. Its store also ran
+  without its target's spec (`Couldn't read target-id, target-id = default is chosen`): it reads
+  `vendor.media.target_variant` (the host: `_pineapple`; Waydroid: unset) and then
+  `/vendor/etc/media<variant>/video_system_specs.json`, whose encoder settings include whether it
+  asks producers for a linear or a compressed layout (`enc_linear_color_format`).
+- **Build 17**, `device_waydroid_waydroid/0005` extended (switch
+  `WAYDROID_HOST_QTI_C2_TARGET_VARIANT=_pineapple`): the property set, and
+  `/vendor/etc/media_pineapple` linked to the host's folder. On the phone: no target-id warning;
+  a 5 second video recorded with Qualcomm's hardware encoder (`c2.qti.avc.encoder`, through the
+  same OpenGL stage), the muxer started with a video and an audio track, no rejected frame. The
+  maintainer: the video plays (with the hardware decoder); a 60 fps video looks like 60 fps.
+- **Ubuntu Touch's camera after Waydroid's.** The first time, after Aperture, Ubuntu Touch's camera
+  app showed "Cannot access camera" (its message for missing permission "or another error"); the
+  provider's per-frame logging had pushed that moment out of the log. Repeated with logs running,
+  Aperture released the camera when it left the screen (`Stop camera streaming`, the torch status
+  back to available a second later), and Ubuntu Touch's camera opened and streamed; with build 17
+  the maintainer: it works, the viewfinder stayed open. The first failure was not seen again.
+- **Both at once.** Ubuntu Touch's camera first, then Aperture: Aperture gets the camera and Ubuntu
+  Touch's camera loses it (its error dialog). One camera user at a time, the newer one winning,
+  as on Android between apps.
+- **Waydroid stopping.** Closing Waydroid's window leaves the session running. Stopping the
+  session (`waydroid session stop`) makes the provider abort (W6) and init start it again (a new
+  process in the same second); Halium's camera service attached to the new one by itself 3 seconds
+  later (`ready with 6 camera devices`), and the maintainer: Ubuntu Touch's camera works right
+  away and takes photos. A camera in use by Ubuntu Touch at that moment would be cut off.
+
+Build 17 (log `waydroid-23.2-build17.log`):
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `system.img` | 1,239,543,808 bytes | `375f573424f9b3c71773a2a10854fe33effe11c2ab3b077edffe20471e7ea6c7` |
+| `vendor.img` | 105,861,120 bytes | `4ff79be1f833d188c275be023a247e1c70a571df14e7cabfdf7cc68d20b75410` |
+
+W5 is done: no switching service is needed (unlike felix's), as long as one side uses the camera at
+a time.
+
 ## Status and next steps (2026-12-10)
 
 Working, on the phone, from the images `build.sh` makes (no file of the system image changed, no
@@ -922,8 +1009,11 @@ overlay file):
 - Sound out and in through PulseAudio, at Ubuntu Touch's media volume (build 13); the network over
   Wi-Fi and mobile data.
 - Deep sleep with Waydroid running (W6); sensors through `waydroid-sensors`.
-- Hardware video decoding and encoding (Qualcomm's Codec2 store, build 15); location from Ubuntu
-  Touch's GPS (the GNSS bridge, build 16).
+- Hardware video decoding and encoding (Qualcomm's Codec2 store, with its spec in build 17);
+  location from Ubuntu Touch's GPS (the GNSS bridge, build 16).
+- 120 Hz to the panel, rotation, the camera cutout outside Android (W4).
+- Both cameras, photos and video up to 60 fps, shared with Ubuntu Touch's camera one at a time
+  (W5).
 - Waydroid's app entries in Lomiri's app drawer (`waydroid.*.desktop`), written by Waydroid's user
   monitor.
 
@@ -938,7 +1028,7 @@ Known problems, not yet looked at:
 | `waydroid init` needs the wrapper in `/tmp` (no `waydroid-extra` image folder) | every new install | blocks a user install (W7) |
 | `show-full-ui` logs `Failed with code: -1` twice (the status bar hack, refused) | every start | log noise only |
 | `id.waydro.server.WayDroidService` fails to load at boot | every boot | upstream's, harmless |
-| The host's camera provider aborts at each `waydroid session stop` | every stop | Ubuntu Touch's camera would lose the camera if in use (W5) |
+| The host's camera provider aborts at each `waydroid session stop` | every stop | Ubuntu Touch's camera recovers in 3 s; one in use at that moment is cut off |
 | Build 16 needs the GNSS bridge running when Waydroid starts | every session | Android waits at boot without it; the bridge's user unit starts with every session (image `5ac543f4...`) |
 | Android's alarms do not wake the phone | always | an alarm clock app in Waydroid would not ring from sleep |
 
@@ -949,10 +1039,8 @@ The next steps, in this order, each ending with a dated section:
 2. **W2, sound and network.** Done the same day (the W2 section above), with build 13.
 3. **W6.** Done the same day (the W6 section above): power, sensors, hardware codecs, location.
    Left: a night's battery measure with Waydroid installed.
-4. **W4, display.** The 120 Hz refresh rate (SurfaceFlinger already asks for 120 Hz), rotation, the
-   camera cutout, Android apps next to Lomiri's apps and UTDeck's games.
-5. **W5, camera.** Whether the QTI camera provider serves Ubuntu Touch's camera app and Waydroid at
-   once, or needs a switching service like felix's.
+4. **W4, display.** Done the same day (the W4 section above); both bars kept.
+5. **W5, camera.** Done the same day (the W5 section above).
 6. **W7, an optional install.** A folder of the root file system as Waydroid's pre-installed image
    path (for example `/usr/share/waydroid-extra/images` linked to `/var/lib/waydroid/images`), so
    that `waydroid init` and the container service need no wrapper; a script that downloads, checks
@@ -962,7 +1050,8 @@ The next steps, in this order, each ending with a dated section:
    - Waydroid's vendor tree and device tree: `lineage-sdk/0001` (the window without a frame),
      `device_waydroid_waydroid/0001` (gralloc4 hosts, host IR and vibrator), `0002` (Bluetooth and
      NFC left to the host), `0003` (a fixed volume, a PulseAudio media role), `0004` (underruns),
-     `0005` (a host's Qualcomm Codec2 store in the container), `0006` (a GNSS HAL from the host),
+     `0005` (a host's Qualcomm Codec2 store in the container, with its target's spec), `0006` (a
+     GNSS HAL from the host),
      `hardware_waydroid/0001` (the media role) and `0002` (the playback buffer, a plain bug fix),
      `vendor_extra/0001` (`hostaidls.conf`), the rebased `system/core` 0020 (ashmem, after the
      December 2026 security update).
