@@ -534,6 +534,190 @@ empty `vendor/` again), the images replaced, and a new session started. Android 
 The maintainer confirmed on the phone, the same day: the Waydroid icon opens the window, and
 Android has haptic feedback (keyboard, long presses).
 
+## W1 leftovers: Bluetooth, NFC, and the `service list` hang (2026-12-10)
+
+### The `service list` hang is not Waydroid's
+
+With Waydroid stopped (the phone just rebooted, no session),
+`sudo lxc-attach -n android --elevated-privileges=LSM -- /system/bin/service list` in the phone's own
+Android container stopped three times out of three after the same four lines, until `timeout 60`
+ended it. `service list` asks every registered service for its interface name, one at a time;
+`dumpsys -l`, which only lists the names, showed the fifth:
+`android.hardware.bluetooth.audio.IBluetoothAudioProviderFactory/default`.
+
+The kernel's binder log (`/dev/binderfs/binder_logs/transactions`) while a fresh `service list`
+waited: its call (code `5f4e5446`, `_NTF`, "what is your interface") went to PID 5525,
+**PulseAudio**, and stayed there, next to the calls of the runs killed before. PulseAudio loads the
+vendor's audio HAL (`audio.primary.pineapple.so`) in its own process through libhybris (stage 4,
+recording); that HAL loads Qualcomm's Bluetooth audio code
+(`android.hardware.bluetooth.audio-impl-qti.so` and its sessions), which registers the service from
+inside PulseAudio. Neither of PulseAudio's two binder threads on `/dev/binder` is a looper
+(`binder_logs/state`: `l 00`, `requested threads: 0+0/15`), so nothing in PulseAudio ever reads a
+call to it. The vendor's own `android.hardware.audio.service` does not run on Ubuntu Touch.
+
+A second effect of the same thing: the battery health HAL (`android.hardware.health-service.qti`)
+sends PulseAudio one-way battery updates (the HAL subscribed, for its speaker protection), and none
+is read. 86 were queued 50 minutes after boot, 92 six minutes later (240 bytes each, the oldest 20
+minutes old, so about 4.5 a minute). One-way calls share a fixed part of PulseAudio's binder buffer
+(half of its mapping, about 0.5 MB), so at that rate it should be full within hours; the health HAL's
+updates to PulseAudio would then fail, and the kernel log would say so. Not seen yet (no binder
+message in `dmesg` at 51 minutes).
+
+So: not Waydroid, and not new. Sound, calls and Bluetooth audio work (stage 4); what hangs is any
+tool that calls every service (`service list`, plain `dumpsys`, a bug report). It is a stage 4 audio
+item: give PulseAudio a binder thread for the services the HAL registers (a small PulseAudio module
+or a change to UBports' droid modules), after a long uptime check of the kernel log for full
+buffers. Other Ubuntu Touch phones whose audio HAL registers binder services would have the same.
+
+### Bluetooth off in Waydroid's Android
+
+The image declares Bluetooth because it takes AOSP's `handheld_core_hardware.xml`
+(`<feature name="android.hardware.bluetooth" />`); with the feature, system_server starts its
+Bluetooth service, Android's Bluetooth stack looks for the simulated Bluetooth HCI, and crashes in a
+loop (`Unable to get a Bluetooth service after 500ms`, from `hci_backend_hidl.cc`). Bluetooth is
+Ubuntu Touch's (BlueZ).
+
+`device_waydroid_waydroid/0002`, switch `WAYDROID_NO_BLUETOOTH=true` (`build.sh` sets it): a vendor
+feature file, `unavailable_bluetooth.xml`, with `<unavailable-feature>` for
+`android.hardware.bluetooth` and `bluetooth_le`; Android removes such features after it has read
+every feature file. The simulated HCI is neither built nor declared (its entry moved from
+`manifest.xml` to a fragment, declared only without the switch).
+
+Build 8 (16 minutes, log `waydroid-23.2-build8.log`) on the phone, with the maintainer's OK (images
+pushed to `/tmp`, checked, moved as root, then owned by root with mode 644): system_server logged
+`No Bluetooth Service (Bluetooth Hardware Not Present)`; no Bluetooth feature or process; the crash
+log empty. Left: one `BluetoothAdapter: Bluetooth service is null` line as each app starts, as on
+any Android without Bluetooth.
+
+### NFC off too
+
+Build 8 showed the next loop: `com.android.nfc` killed every 15 seconds (`bg anr`, "failed to
+complete startup") and started again. Waydroid copies the host's NFC feature files into
+`/vendor/etc/host-permissions/` (as it does the IR emitter's), so Android had
+`android.hardware.nfc`, `nfc.any`, `nfc.hce`, `nfc.hcef` and `nfc.ese`, but no NFC HAL: the NFC app
+waited for `android.hardware.nfc.INfc/default`, which the host serves (NXP's
+`android.hardware.nfc-service.nxp`) but `hostaidls.conf` does not pass through. It should stay that
+way: Ubuntu Touch uses that HAL itself (`nfcd`, stage 4 item 8), and an NFC HAL serves one client.
+
+The same patch, second switch `WAYDROID_NO_NFC=true` (`build.sh` sets it): `unavailable_nfc.xml`
+for every NFC feature (`nfc`, `nfc.any`, `nfc.hce`, `nfc.hcef`, `nfc.uicc`, `nfc.ese`,
+`nfc.charging`). The removal comes after all folders are read, the host's included. Without
+`nfc.any` the NFC app returns before it starts its service (`NfcApplication.onCreate`).
+
+Build 9 (16 minutes, log `waydroid-23.2-build9.log`):
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `system.img` | 1,239,527,424 bytes | `ac448260923f87f46c63ed90c1b21aa54c78f48a68547f4c4d7e322d2cf5e5fc` |
+| `vendor.img` | 105,848,832 bytes | `dd07cbba5cb096209c58430ec4d87ba6936d11129c6effc6f00d75317a5251c2` |
+
+On the phone, a new session (Android booted in about 20 seconds) and `show-full-ui`, checked 75
+seconds later: the only host feature left is `android.hardware.consumerir`; the NFC app started once
+for the boot broadcast and stayed idle (no NFC service, no ANR); `No Bluetooth Service` as before;
+the crash log empty, no process restarted; the vibrator, the IR service and the Adreno 750 renderer
+as before. Waydroid's NFC app never reached the host's HAL, so `nfcd` was not affected either way.
+The maintainer confirmed on the phone: the window and haptics work with build 9.
+
+## W2: sound and network (2026-12-10)
+
+How it is wired (Waydroid's own design, unchanged): sound goes through PulseAudio, network through
+a bridge.
+
+- **Sound.** The session bind-mounts the user's PulseAudio socket (`/run/user/32011/pulse/native`)
+  into the container. Waydroid's audio HAL (`android.hardware.audio.service`, running as the
+  session user) plays and records through it, as one PulseAudio client named `Waydroid`; in
+  PulseAudio it is a stream like any app's, on `sink.primary_output`, so the vendor HAL inside
+  PulseAudio (stage 4) does the rest. AudioFlinger's output: 48 kHz, 16 bit.
+- **Network.** Android has a veth `eth0` (192.168.240.x) on the host's bridge `waydroid0`
+  (192.168.240.1, with Waydroid's dnsmasq), and the host masquerades it:
+  `POSTROUTING -s 192.168.240.0/24 ! -d 192.168.240.0/24 -j MASQUERADE`, with no outgoing
+  interface, so whichever network the host routes through serves Android too. Android sees an
+  Ethernet network and validates it itself.
+
+Tests, with build 9 in a session:
+
+- **Network on Wi-Fi.** Android's Ethernet network `IS_VALIDATED`; `ping 1.1.1.1` and a name lookup
+  answered from inside.
+- **Playback.** A video page on Wikimedia Commons (public domain) opened in Android's browser,
+  Jelly, with `am start`. The maintainer: sound from the speaker, a smooth picture. On the host,
+  PulseAudio showed the `Waydroid` stream at 48 kHz on `sink.primary_output` (the sink `RUNNING`) and
+  the speaker amplifiers (`sia91xx`) starting at 48 kHz; on Android's side one browser track
+  delivered 3,635,208 frames (about 75 seconds). PulseAudio saw a new `Waydroid` stream number
+  in each 5 second sample: Waydroid's audio HAL reconnects below AudioFlinger's one track. Not heard
+  as gaps; left as is.
+- **Recording.** Android's Recorder app (the microphone allowed when asked); Android's HAL opened
+  the input at 16 kHz, 2 channels. The maintainer: the recording plays back.
+- **Mobile data.** Wi-Fi off from 14:27:30 to 14:29:26 (NetworkManager's log). The maintainer:
+  Android stayed online. Nothing changes on Android's side; the host routes through `rmnet_data2`.
+- **Ubuntu Touch's own sound and MMS, with Waydroid running.** The maintainer: a notification
+  sound, a call (audio both ways) and an MMS all worked.
+- **The volume keys** changed both volumes, Lomiri's and Android's: Lomiri handles the keys and also
+  passes them to the focused Android window. Two volumes in a row: low settings on both multiply.
+
+### One volume, and sound without pops
+
+Four builds, each tested on the phone with the maintainer's OK (images replaced as before, a new
+session, the same video page):
+
+- **Build 10: Android's volume fixed.** `device_waydroid_waydroid/0003`, switch
+  `WAYDROID_FIXED_VOLUME=true`: an overlay sets `config_useFixedVolume`, so Android plays every
+  stream at full level and ignores volume changes (`mUseFixedVolume=true`, music at 15 of 15). The
+  maintainer found two problems: Settings' Sound & vibration page crashed, and Ubuntu Touch's volume
+  no longer changed the sound at all.
+- **Why Ubuntu Touch's volume did nothing.** Its sound indicator never changes the sink's volume
+  (`sink.primary_output` stays at 100 %); it changes the volume of a stream role (`multimedia`,
+  `alert`, `alarm`, `phone`, through PulseAudio's stream-restore), picked from what is playing.
+  Waydroid's stream had no `media.role`, so for the indicator nothing played and the slider moved
+  the ringer's volume (`alert`). Before build 10, Android's own volume was what changed the sound.
+- **Why Settings crashed.** Not the fixed volume but build 8: without Bluetooth, SettingsLib's
+  `LocalMediaManager` stopped before it created its `InfoMediaManager`, and `registerCallback`
+  used it (a `NullPointerException` from `MediaOutputPreferenceController.onStart`). An AOSP bug on
+  any Android without Bluetooth.
+- **Build 11.** `hardware_waydroid/0001`: Waydroid's audio HAL sets `PULSE_PROP` to
+  `media.role=<value>` when `ro.vendor.waydroid.pulse_media_role` is set, and libpulse gives every
+  stream that role; `0003` sets the property under `WAYDROID_PULSE_MEDIA_ROLE` (`build.sh`:
+  `multimedia`). And `frameworks_base/0001`: `LocalMediaManager` creates its `InfoMediaManager`
+  without Bluetooth too (routes other than Bluetooth need none), and its Bluetooth lookups check for
+  a missing manager. On the phone: Waydroid's streams under `sink-input-by-media-role:multimedia`,
+  their volume following the slider and keys (28 % to 96 % in the samples); the maintainer: the
+  volume follows. The Sound page still crashed one step later, and the sound had brief pauses, and
+  holding a volume key changed the volume, jumped back, and changed it again.
+- **The pauses and the jump: underruns.** PulseAudio showed a new `Waydroid` stream every few
+  seconds since build 9 (up to about 50 in 5 seconds). The HAL calls `snd_pcm_prepare` when a
+  write fails with `-EPIPE`; ALSA's PulseAudio plugin reports every underrun that way (its default
+  with a current libpulse), and its prepare drops the PulseAudio stream and creates a new one. A
+  pause each time, and while no `multimedia` stream existed the indicator went back to the
+  ringer's volume.
+- **Build 12.** `device_waydroid_waydroid/0004`, switch `WAYDROID_PULSE_IGNORE_UNDERRUN=true`: an
+  `/etc/asound.conf` (which `alsa.conf` loads) with `handle_underrun false` on `pcm.pulse`. And
+  `packages_apps_Settings/0001`: `MediaOutputPreferenceController` does nothing in `onStart` and
+  `onStop` when it is unavailable (without the Bluetooth feature it is never shown, but its media
+  device updates ran Bluetooth-only code). On the phone: one stream for minutes (two in 4 minutes,
+  the second after a pause in the video); the Sound page opens. The maintainer: the page and the
+  volume key fixed; the sound had pops now, at any volume.
+- **The pops: a buffer of 21 ms.** The HAL configures 4 periods of 1024 frames and reports 85 ms of
+  latency to Android, but set the ALSA buffer to `out_get_buffer_size`, one period: 21 ms at 48 kHz.
+  PulseAudio's buffer for the stream ran empty whenever a write came a little late; since build 12
+  each underrun was a short silence instead of a new stream.
+- **Build 13.** `hardware_waydroid/0002`: the buffer is `period_size * period_count`, what the
+  latency already claimed. A bug fix for any host, no switch. On the phone: the stream's buffer
+  latency in PulseAudio 57 to 85 ms (at most 21 ms before), the sink's 21 ms, one stream. The
+  maintainer: the pops are gone.
+
+Build 13 (log `waydroid-23.2-build13.log`; the system image as build 12's):
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `system.img` | 1,239,543,808 bytes | `54ee55b30199c2e949861f2b19ddc7552544329194aaa73be4b2b8b629ca8d2b` |
+| `vendor.img` | 105,848,832 bytes | `686fd8e5b2caffd09600c09767b6df893cff6d9fcc638e368b5363553ae7bccf` |
+
+What one volume means here: Android's sounds are all one PulseAudio stream with the `multimedia`
+role, so Android's notifications and alarms follow Ubuntu Touch's media volume, and Ubuntu Touch's
+silent mode does not silence them. Android's volume sliders do nothing.
+
+W2 is done: sound out and in, Ubuntu Touch's volume, Wi-Fi and mobile data, and Ubuntu Touch's own
+sound, calls and MMS unaffected while Waydroid runs.
+
 ## Status and next steps (2026-12-10)
 
 Working, on the phone, from the images `build.sh` makes (no file of the system image changed, no
@@ -543,27 +727,28 @@ overlay file):
   Lomiri window, opened by the Waydroid icon; touch; boot in about 15 seconds.
 - The GPU: Adreno 750 with the vendor's driver, buffers from the host's allocator.
 - Haptics (the host's vibrator) and the IR emitter (the host's `IConsumerIr`).
+- Sound out and in through PulseAudio, at Ubuntu Touch's media volume (build 13); the network over
+  Wi-Fi and mobile data.
 - Waydroid's app entries in Lomiri's app drawer (`waydroid.*.desktop`), written by Waydroid's user
   monitor.
+
+Bluetooth and NFC are off in Waydroid's Android (build 9, the W1 leftovers section above); both
+stay Ubuntu Touch's.
 
 Known problems, not yet looked at:
 
 | Problem | Seen | Weight |
 | --- | --- | --- |
-| Android's Bluetooth service crashes in a loop (`Unable to get a Bluetooth service after 500ms`) | every session | wasted CPU and log space; Bluetooth itself belongs to Ubuntu Touch (BlueZ), so it should be off in Waydroid |
-| `service list` in the phone's own Android container hung for minutes while Waydroid ran | once, W1 | unknown: Waydroid's Android uses the same host binder |
+| `service list` and plain `dumpsys` hang in the phone's own Android container: PulseAudio hosts the vendor's Bluetooth audio service but reads no binder calls | always, with or without Waydroid | debug tools only so far; the health HAL's updates to PulseAudio pile up (a stage 4 audio item) |
 | `waydroid init` needs the wrapper in `/tmp` (no `waydroid-extra` image folder) | every new install | blocks a user install (W7) |
 | `show-full-ui` logs `Failed with code: -1` twice (the status bar hack, refused) | every start | log noise only |
 | `id.waydro.server.WayDroidService` fails to load at boot | every boot | upstream's, harmless |
 
 The next steps, in this order, each ending with a dated section:
 
-1. **W1 leftovers.** Turn Bluetooth off in Waydroid's Android (in the image, so its service does not
-   start), and find out whether the `service list` hang comes from Waydroid: run it in the phone's
-   own Android container with Waydroid stopped, then running. Read only, apart from the image.
-2. **W2, sound and network.** Play a sound and a video in Android, and record; open a web page on
-   Wi-Fi and on mobile data. Check that Ubuntu Touch's own sound (calls, notifications) and MMS keep
-   working while Waydroid runs, and after it stops.
+1. **W1 leftovers.** Done the same day (the section above): Bluetooth and NFC off; the
+   `service list` hang is PulseAudio's, not Waydroid's.
+2. **W2, sound and network.** Done the same day (the W2 section above), with build 13.
 3. **W6, power first.** Suspend with Waydroid open, hidden and stopped: does the phone still reach
    deep sleep (stage 4's checks), and does Waydroid's frozen container hold wake locks? This decides
    whether Waydroid can stay installed on a daily phone. Then GPS, sensors (UBports'
@@ -580,11 +765,14 @@ The next steps, in this order, each ending with a dated section:
    Changes the root file system, so it comes with a release.
 7. **W8, sharing.** Candidates so far:
    - Waydroid's vendor tree and device tree: `lineage-sdk/0001` (the window without a frame),
-     `device_waydroid_waydroid/0001` (gralloc4 hosts, host IR and vibrator), `vendor_extra/0001`
-     (`hostaidls.conf`), the rebased `system/core` 0020 (ashmem, after the December 2026 security
-     update).
+     `device_waydroid_waydroid/0001` (gralloc4 hosts, host IR and vibrator), `0002` (Bluetooth and
+     NFC left to the host), `0003` (a fixed volume, a PulseAudio media role), `0004` (underruns),
+     `hardware_waydroid/0001` (the media role) and `0002` (the playback buffer, a plain bug fix),
+     `vendor_extra/0001` (`hostaidls.conf`), the rebased `system/core` 0020 (ashmem, after the
+     December 2026 security update).
    - AOSP or Waydroid: `hardware_interfaces/0001` (`prefer32`, 64-bit only products);
-     `external_minigbm/0001` (the Mesa wrapper without Mesa).
+     `external_minigbm/0001` (the Mesa wrapper without Mesa); `frameworks_base/0001` and
+     `packages_apps_Settings/0001` (media output and the Sound page without Bluetooth).
    - UBports' `waydroid` package: call `showFullUI()`/`showApp()` instead of the status bar hack;
      declare the AIDL allocator on gralloc4 hosts (then our switch goes off); a writable pre-installed
      image path on Ubuntu Touch.

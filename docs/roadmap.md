@@ -314,8 +314,10 @@ maintainer's request: Android apps in Waydroid on Halium 16, with the phone's GP
 the host binder passthrough. On 2026-12-10 the port's own Android 16 images (LineageOS 23.2, 64-bit
 only, no Google apps; `tools/waydroid/build.sh`) run on the phone: Android in a Lomiri window opened
 by the Waydroid icon, on the Adreno GPU, with haptics and the IR emitter through the host's HALs (W1,
-W3). Next: Bluetooth off in Waydroid, sound and network (W2), then power and deep sleep with Waydroid
-(W6), display (W4), camera (W5), an optional install (W7) and sharing (W8).
+W3); Bluetooth and NFC stay Ubuntu Touch's, off in Waydroid's Android; sound out and in at Ubuntu
+Touch's media volume, and the network on Wi-Fi and mobile data (W2). Next: power and deep sleep
+with Waydroid (W6), display (W4), camera (W5), an optional install (W7) and sharing (W8). Found on the way, for stage 4's audio: PulseAudio hosts a vendor binder
+service it never answers, which hangs `service list` and leaves the health HAL's updates unread.
 
 ### Later: the Nothing Phone (3)
 

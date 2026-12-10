@@ -1,0 +1,84 @@
+From 2b2783f9ee575eec89e6d966fb52ec5e1bc0cc40 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:48:58 -0500
+Subject: [PATCH] SettingsLib: media routing without Bluetooth
+
+On a device without Bluetooth, LocalMediaManager returned from its
+constructor before it created its InfoMediaManager, and its callers use
+that all the same: Settings' Sound page crashed in
+MediaOutputPreferenceController.onStart (a NullPointerException in
+LocalMediaManager.registerCallback).
+
+Create the InfoMediaManager anyway; routes other than Bluetooth (the
+speaker, wired headsets, remote sessions) need no Bluetooth. Its one
+Bluetooth lookup, and LocalMediaManager's two, now check for a missing
+LocalBluetoothManager.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I9a48c676e45ee479a337ee0eaa9b6a8c72dc2174
+---
+ .../android/settingslib/media/InfoMediaManager.java   |  4 +++-
+ .../android/settingslib/media/LocalMediaManager.java  | 11 ++++++-----
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/packages/SettingsLib/src/com/android/settingslib/media/InfoMediaManager.java b/packages/SettingsLib/src/com/android/settingslib/media/InfoMediaManager.java
+index 8d93e16a2..41a2bda31 100644
+--- a/packages/SettingsLib/src/com/android/settingslib/media/InfoMediaManager.java
++++ b/packages/SettingsLib/src/com/android/settingslib/media/InfoMediaManager.java
+@@ -152,7 +152,7 @@ public abstract class InfoMediaManager {
+             @NonNull Context context,
+             @NonNull String packageName,
+             @NonNull UserHandle userHandle,
+-            @NonNull LocalBluetoothManager localBluetoothManager,
++            @Nullable LocalBluetoothManager localBluetoothManager,
+             @Nullable MediaController mediaController) {
+         mContext = context;
+         mBluetoothManager = localBluetoothManager;
+@@ -800,6 +800,8 @@ public abstract class InfoMediaManager {
+         } else if (isBluetoothMediaDevice(deviceType)) {
+             if (route.getAddress() == null) {
+                 Log.e(TAG, "Ignoring bluetooth route with no set address: " + route);
++            } else if (mBluetoothManager == null) {
++                Log.e(TAG, "Ignoring bluetooth route without Bluetooth support: " + route);
+             } else {
+                 final BluetoothDevice device =
+                         BluetoothAdapter.getDefaultAdapter().getRemoteDevice(route.getAddress());
+diff --git a/packages/SettingsLib/src/com/android/settingslib/media/LocalMediaManager.java b/packages/SettingsLib/src/com/android/settingslib/media/LocalMediaManager.java
+index 35066eb6f..5b6e68ae0 100644
+--- a/packages/SettingsLib/src/com/android/settingslib/media/LocalMediaManager.java
++++ b/packages/SettingsLib/src/com/android/settingslib/media/LocalMediaManager.java
+@@ -158,8 +158,9 @@ public class LocalMediaManager implements BluetoothCallback {
+         mBluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
+         mConnectSuggestedDeviceHandler = new Handler(context.getMainLooper());
+         if (mLocalBluetoothManager == null) {
+-            Log.e(TAG, "Bluetooth is not supported on this device");
+-            return;
++            // Media routes other than Bluetooth (the speaker, wired headsets, remote sessions)
++            // still work: InfoMediaManager is needed all the same, as every caller uses it
++            Log.w(TAG, "Bluetooth is not supported on this device");
+         }
+ 
+         mInfoMediaManager =
+@@ -657,7 +658,7 @@ public class LocalMediaManager implements BluetoothCallback {
+         }
+ 
+         private MediaDevice getMutingExpectedDevice() {
+-            if (mBluetoothAdapter == null
++            if (mBluetoothAdapter == null || mLocalBluetoothManager == null
+                     || mAudioManager.getMutingExpectedDevice() == null) {
+                 return null;
+             }
+@@ -686,8 +687,8 @@ public class LocalMediaManager implements BluetoothCallback {
+         }
+ 
+         private List<MediaDevice> buildDisconnectedBluetoothDevice() {
+-            if (mBluetoothAdapter == null) {
+-                Log.w(TAG, "buildDisconnectedBluetoothDevice() BluetoothAdapter is null");
++            if (mBluetoothAdapter == null || mLocalBluetoothManager == null) {
++                Log.w(TAG, "buildDisconnectedBluetoothDevice() no Bluetooth");
+                 return new ArrayList<>();
+             }
+ 
+-- 
+2.53.0
+

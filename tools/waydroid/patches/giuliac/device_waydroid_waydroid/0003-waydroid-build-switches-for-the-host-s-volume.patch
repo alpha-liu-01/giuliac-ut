@@ -1,0 +1,66 @@
+From 9bc9753a5f691e489e9428b603cf7099c4584816 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:25:50 -0500
+Subject: [PATCH] waydroid: build switches for the host's volume
+
+With WAYDROID_FIXED_VOLUME=true an overlay sets config_useFixedVolume:
+Android plays every stream at full level and ignores volume changes,
+so the host's volume is the only one. On Ubuntu Touch, Lomiri handles
+the volume keys and also passes them to the Android window, so both
+volumes changed at each press.
+
+With WAYDROID_PULSE_MEDIA_ROLE set, the vendor property
+ro.vendor.waydroid.pulse_media_role makes the audio HAL give its
+PulseAudio streams that media role (hardware/waydroid). Ubuntu Touch's
+sound indicator changes the volume of stream roles, so with
+"multimedia" its slider and the volume keys reach Android's sound.
+
+Without the switches the image is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ device.mk                                           | 13 +++++++++++++
+ .../frameworks/base/core/res/res/values/config.xml  |  7 +++++++
+ 2 files changed, 20 insertions(+)
+ create mode 100644 overlay-fixed-volume/frameworks/base/core/res/res/values/config.xml
+
+diff --git a/device.mk b/device.mk
+index 38ad63f..81a76b5 100644
+--- a/device.mk
++++ b/device.mk
+@@ -296,6 +296,19 @@ DEVICE_PACKAGE_OVERLAYS += \
+     $(LOCAL_PATH)/overlay-tablet
+ endif
+ 
++# With WAYDROID_FIXED_VOLUME=true, a fixed volume: the host's volume is the only one
++ifeq ($(WAYDROID_FIXED_VOLUME),true)
++DEVICE_PACKAGE_OVERLAYS += \
++    $(LOCAL_PATH)/overlay-fixed-volume
++endif
++
++# With WAYDROID_PULSE_MEDIA_ROLE set, the audio HAL gives its PulseAudio streams that media role,
++# for hosts whose volume control works on roles (Ubuntu Touch: multimedia)
++ifneq ($(WAYDROID_PULSE_MEDIA_ROLE),)
++PRODUCT_VENDOR_PROPERTIES += \
++    ro.vendor.waydroid.pulse_media_role=$(WAYDROID_PULSE_MEDIA_ROLE)
++endif
++
+ # Permissions
+ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/empty_permission.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions.disabled/empty_permission.xml \
+diff --git a/overlay-fixed-volume/frameworks/base/core/res/res/values/config.xml b/overlay-fixed-volume/frameworks/base/core/res/res/values/config.xml
+new file mode 100644
+index 0000000..5d2573d
+--- /dev/null
++++ b/overlay-fixed-volume/frameworks/base/core/res/res/values/config.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The host owns the volume: Android plays every stream at full level, and its volume keys and
++     sliders change nothing. Otherwise a host that also passes its volume keys to the Android
++     window (Lomiri does) has two volumes in a row, Android's and its own. -->
++<resources>
++    <bool name="config_useFixedVolume">true</bool>
++</resources>
+-- 
+2.53.0
+

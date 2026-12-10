@@ -1,0 +1,49 @@
+From e10db312c8f8396e36722b91753da71b437e51e2 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:06:00 -0500
+Subject: [PATCH] MediaOutputPreferenceController: nothing to do when
+ unavailable
+
+Without the Bluetooth feature the controller is unavailable and its
+preference is never shown, but onStart still registered for media
+device updates, and each update ran updateState, which needs
+Bluetooth's profiles: the Sound page crashed (a NullPointerException
+in AudioSwitchPreferenceController.getConnectedA2dpDevices).
+
+onStart and onStop now return when the controller is unavailable.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I7abb2140e9acbcd76a28fbccb0bdcb0ba5748138
+---
+ .../settings/sound/MediaOutputPreferenceController.java   | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/com/android/settings/sound/MediaOutputPreferenceController.java b/src/com/android/settings/sound/MediaOutputPreferenceController.java
+index 7822f38..894f3bd 100644
+--- a/src/com/android/settings/sound/MediaOutputPreferenceController.java
++++ b/src/com/android/settings/sound/MediaOutputPreferenceController.java
+@@ -122,6 +122,11 @@ public class MediaOutputPreferenceController extends AudioSwitchPreferenceContro
+     @Override
+     public void onStart() {
+         super.onStart();
++        // Unavailable (no Bluetooth, see getAvailabilityStatus): the preference is never shown,
++        // and updateState needs Bluetooth's profiles, so no media device updates either
++        if (!isAvailable()) {
++            return;
++        }
+         if (mLocalBluetoothLeBroadcast != null) {
+             mLocalBluetoothLeBroadcast.registerServiceCallBack(
+                     mContext.getMainExecutor(), mBroadcastCallback);
+@@ -134,6 +139,9 @@ public class MediaOutputPreferenceController extends AudioSwitchPreferenceContro
+     @Override
+     public void onStop() {
+         super.onStop();
++        if (!isAvailable()) {
++            return;
++        }
+         if (mLocalBluetoothLeBroadcast != null) {
+             mLocalBluetoothLeBroadcast.unregisterServiceCallBack(mBroadcastCallback);
+         }
+-- 
+2.53.0
+

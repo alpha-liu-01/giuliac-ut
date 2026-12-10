@@ -1,0 +1,59 @@
+From 14025d6bdc793d4ca2f37d45cc5b0966f7306a3b Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:06:00 -0500
+Subject: [PATCH] waydroid: build switch to keep PulseAudio streams over
+ underruns
+
+With WAYDROID_PULSE_IGNORE_UNDERRUN=true the image has an
+/etc/asound.conf that sets handle_underrun false on the pulse PCM.
+
+ALSA's PulseAudio plugin reports an underrun as -EPIPE; the audio HAL
+then calls snd_pcm_prepare, and the plugin's prepare drops the
+PulseAudio stream and creates a new one. On a phone whose PulseAudio
+runs the vendor's audio HAL, Android's stream was replaced dozens of
+times a minute: brief pauses in the sound, and a host volume control
+that works on stream roles lost the stream for a moment each time.
+
+Without the switch the image is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configs/asound_pulse_no_underrun.conf | 7 +++++++
+ device.mk                             | 7 +++++++
+ 2 files changed, 14 insertions(+)
+ create mode 100644 configs/asound_pulse_no_underrun.conf
+
+diff --git a/configs/asound_pulse_no_underrun.conf b/configs/asound_pulse_no_underrun.conf
+new file mode 100644
+index 0000000..e1f2d84
+--- /dev/null
++++ b/configs/asound_pulse_no_underrun.conf
+@@ -0,0 +1,7 @@
++# ALSA's PulseAudio plugin reports a stream that ran empty (an underrun) as an error, and the
++# audio HAL's answer, snd_pcm_prepare, makes the plugin drop the stream and create a new one: a
++# longer gap in the sound, and a stream the host's volume control loses for a moment. Without
++# the report, PulseAudio plays silence for the missing part and the stream stays.
++pcm.pulse {
++	handle_underrun false
++}
+diff --git a/device.mk b/device.mk
+index 81a76b5..8b1a63c 100644
+--- a/device.mk
++++ b/device.mk
+@@ -309,6 +309,13 @@ PRODUCT_VENDOR_PROPERTIES += \
+     ro.vendor.waydroid.pulse_media_role=$(WAYDROID_PULSE_MEDIA_ROLE)
+ endif
+ 
++# With WAYDROID_PULSE_IGNORE_UNDERRUN=true, ALSA's PulseAudio plugin does not report underruns,
++# so a late buffer does not replace the PulseAudio stream (/etc/asound.conf, which alsa.conf loads)
++ifeq ($(WAYDROID_PULSE_IGNORE_UNDERRUN),true)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/asound_pulse_no_underrun.conf:$(TARGET_COPY_OUT_SYSTEM)/etc/asound.conf
++endif
++
+ # Permissions
+ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/empty_permission.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions.disabled/empty_permission.xml \
+-- 
+2.53.0
+

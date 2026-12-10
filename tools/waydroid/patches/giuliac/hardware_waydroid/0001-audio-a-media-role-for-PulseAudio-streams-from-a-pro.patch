@@ -1,0 +1,52 @@
+From 47a715b45d27cb894e9d4d66e7fe6507cb2504b3 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:48:37 -0500
+Subject: [PATCH] audio: a media role for PulseAudio streams, from a property
+
+When ro.vendor.waydroid.pulse_media_role is set, the HAL sets
+PULSE_PROP to media.role=<value> next to PULSE_RUNTIME_PATH, and
+libpulse gives every playback and capture stream that role.
+
+Ubuntu Touch's sound indicator changes the volume of stream roles
+(multimedia, alert, alarm, phone), not the sink's, and picks the role
+from what is playing: a stream without a role is not seen, so the
+slider and the volume keys changed the ringer, never Android's sound.
+
+Without the property nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ audio/audio_hw.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/audio/audio_hw.c b/audio/audio_hw.c
+index 35f2070..9cee950 100644
+--- a/audio/audio_hw.c
++++ b/audio/audio_hw.c
+@@ -21,6 +21,7 @@
+ #include <malloc.h>
+ #include <pthread.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <sys/time.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1040,6 +1041,15 @@ static int adev_open(const hw_module_t* module, const char* name,
+         setenv("PULSE_RUNTIME_PATH", property, 1);
+     }
+ 
++    /* A media role for every stream, when the image sets one: hosts whose volume control works
++     * on stream roles (Ubuntu Touch's sound indicator) see Android's streams as that role.
++     * libpulse reads PULSE_PROP into each stream it creates. */
++    if (property_get("ro.vendor.waydroid.pulse_media_role", property, "") > 0) {
++        char pulse_prop[PROPERTY_VALUE_MAX + sizeof("media.role=")];
++        snprintf(pulse_prop, sizeof(pulse_prop), "media.role=%s", property);
++        setenv("PULSE_PROP", pulse_prop, 0);
++    }
++
+     ALOGV("adev_open: %s", name);
+ 
+     if (strcmp(name, AUDIO_HARDWARE_INTERFACE) != 0)
+-- 
+2.53.0
+

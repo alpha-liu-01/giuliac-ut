@@ -76,6 +76,17 @@ build)
 	# (patches/giuliac/device_waydroid_waydroid/0001)
 	export WAYDROID_HOST_QTI_GRALLOC4=${WAYDROID_HOST_QTI_GRALLOC4:-true}
 	export WAYDROID_HOST_AIDL_HALS=${WAYDROID_HOST_AIDL_HALS-ir vibrator}
+	# Bluetooth and NFC are Ubuntu Touch's (BlueZ, nfcd): no Bluetooth or NFC feature in Android,
+	# no Bluetooth HAL (patches/giuliac/device_waydroid_waydroid/0002)
+	export WAYDROID_NO_BLUETOOTH=${WAYDROID_NO_BLUETOOTH:-true}
+	export WAYDROID_NO_NFC=${WAYDROID_NO_NFC:-true}
+	# Lomiri's volume is the only one: Android's is fixed at full level, and its streams have the
+	# role the sound indicator controls for media (patches/giuliac/device_waydroid_waydroid/0003,
+	# hardware_waydroid/0001)
+	export WAYDROID_FIXED_VOLUME=${WAYDROID_FIXED_VOLUME:-true}
+	export WAYDROID_PULSE_MEDIA_ROLE=${WAYDROID_PULSE_MEDIA_ROLE-multimedia}
+	# A late buffer must not replace the PulseAudio stream (patches/giuliac/device_waydroid_waydroid/0004)
+	export WAYDROID_PULSE_IGNORE_UNDERRUN=${WAYDROID_PULSE_IGNORE_UNDERRUN:-true}
 	source vendor/lineage/vars/aosp_target_release
 	target="lineage_${DEVICE}-${aosp_target_release}-userdebug"
 	echo "lunch $target"

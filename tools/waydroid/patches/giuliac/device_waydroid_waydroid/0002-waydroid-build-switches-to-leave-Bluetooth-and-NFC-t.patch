@@ -1,0 +1,157 @@
+From e05bab79fc45011d43f298b89a615d1d91e9d0db Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:05:41 -0500
+Subject: [PATCH] waydroid: build switches to leave Bluetooth and NFC to the
+ host
+
+With WAYDROID_NO_BLUETOOTH=true the image declares the Bluetooth
+features unavailable (handheld_core_hardware.xml declares
+android.hardware.bluetooth), so system_server does not start its
+Bluetooth service, and the simulated Bluetooth HCI is neither built nor
+declared (its manifest entry moves to a fragment). On a host that owns
+Bluetooth itself, such as Ubuntu Touch with BlueZ, the HCI simulator
+does not work, and Android's Bluetooth stack crashed in a loop
+("Unable to get a Bluetooth service after 500ms").
+
+With WAYDROID_NO_NFC=true the image declares the NFC features
+unavailable. Waydroid copies the host's NFC feature files, but the
+image has no NFC HAL, so the NFC app waited for one and was restarted
+every 15 seconds ("failed to complete startup"). On Ubuntu Touch, nfcd
+already uses the vendor's NFC HAL, which serves one client.
+Unavailable features are removed after all feature files are read, the
+host's included.
+
+Without the switches the image is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ BoardConfig.mk                      |  4 ++++
+ configs/manifest_bluetooth_hidl.xml | 12 ++++++++++++
+ configs/unavailable_bluetooth.xml   |  8 ++++++++
+ configs/unavailable_nfc.xml         | 15 +++++++++++++++
+ device.mk                           | 15 ++++++++++++++-
+ manifest.xml                        |  9 ---------
+ 6 files changed, 53 insertions(+), 10 deletions(-)
+ create mode 100644 configs/manifest_bluetooth_hidl.xml
+ create mode 100644 configs/unavailable_bluetooth.xml
+ create mode 100644 configs/unavailable_nfc.xml
+
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index 0972609..253a4b6 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -61,6 +61,10 @@ DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/manifest.xml
+ ifneq ($(WAYDROID_HOST_QTI_GRALLOC4),true)
+ DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/manifest_allocator_hidl4.xml
+ endif
++# The simulated Bluetooth HCI: not when Bluetooth is left to the host (device.mk)
++ifneq ($(WAYDROID_NO_BLUETOOTH),true)
++DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/manifest_bluetooth_hidl.xml
++endif
+ DEVICE_PRODUCT_COMPATIBILITY_MATRIX_FILE := $(DEVICE_PATH)/manifest_framework.xml
+ 
+ # Properties
+diff --git a/configs/manifest_bluetooth_hidl.xml b/configs/manifest_bluetooth_hidl.xml
+new file mode 100644
+index 0000000..e43632d
+--- /dev/null
++++ b/configs/manifest_bluetooth_hidl.xml
+@@ -0,0 +1,12 @@
++<manifest version="1.0" type="device">
++    <!-- The simulated Bluetooth HCI (android.hardware.bluetooth@1.1-service.sim) -->
++    <hal format="hidl">
++        <name>android.hardware.bluetooth</name>
++        <transport>hwbinder</transport>
++        <version>1.1</version>
++        <interface>
++            <name>IBluetoothHci</name>
++            <instance>default</instance>
++        </interface>
++    </hal>
++</manifest>
+diff --git a/configs/unavailable_bluetooth.xml b/configs/unavailable_bluetooth.xml
+new file mode 100644
+index 0000000..a4a27eb
+--- /dev/null
++++ b/configs/unavailable_bluetooth.xml
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Bluetooth belongs to the host (BlueZ on Ubuntu Touch): handheld_core_hardware.xml declares
++     the feature, and without a Bluetooth HAL that works, Android's Bluetooth stack crashes in a
++     loop. Without the feature, system_server does not start its Bluetooth service at all. -->
++<permissions>
++    <unavailable-feature name="android.hardware.bluetooth" />
++    <unavailable-feature name="android.hardware.bluetooth_le" />
++</permissions>
+diff --git a/configs/unavailable_nfc.xml b/configs/unavailable_nfc.xml
+new file mode 100644
+index 0000000..71d3038
+--- /dev/null
++++ b/configs/unavailable_nfc.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- NFC belongs to the host (nfcd on Ubuntu Touch, which opens the vendor's NFC HAL; a HAL serves
++     one client). Waydroid copies the host's NFC feature files into /vendor/etc/host-permissions,
++     and with no NFC HAL in Android, its NFC app waited for one and was restarted every 15 s
++     ("failed to complete startup"). Without android.hardware.nfc.any the app does not start its
++     service. Unavailable features are removed after every folder is read, the host's included. -->
++<permissions>
++    <unavailable-feature name="android.hardware.nfc" />
++    <unavailable-feature name="android.hardware.nfc.any" />
++    <unavailable-feature name="android.hardware.nfc.hce" />
++    <unavailable-feature name="android.hardware.nfc.hcef" />
++    <unavailable-feature name="android.hardware.nfc.uicc" />
++    <unavailable-feature name="android.hardware.nfc.ese" />
++    <unavailable-feature name="android.hardware.nfc.charging" />
++</permissions>
+diff --git a/device.mk b/device.mk
+index a4a211b..38ad63f 100644
+--- a/device.mk
++++ b/device.mk
+@@ -82,9 +82,22 @@ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/manifest_host_vibrator.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host_vibrator.xml
+ endif
+ 
+-# Bluetooth HAL
++# Bluetooth HAL, or with WAYDROID_NO_BLUETOOTH=true none, and no Bluetooth feature: Bluetooth is
++# then the host's alone, and Android's Bluetooth service does not start
++ifeq ($(WAYDROID_NO_BLUETOOTH),true)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/unavailable_bluetooth.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/unavailable_bluetooth.xml
++else
+ PRODUCT_PACKAGES += \
+     android.hardware.bluetooth@1.1-service.sim
++endif
++
++# NFC: with WAYDROID_NO_NFC=true, no NFC feature even when Waydroid copies the host's NFC feature
++# files; NFC is then the host's alone
++ifeq ($(WAYDROID_NO_NFC),true)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/unavailable_nfc.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/unavailable_nfc.xml
++endif
+ 
+ # Camera
+ USE_CAMERA_V4L2_HAL := true
+diff --git a/manifest.xml b/manifest.xml
+index dc21c3d..2fc07d0 100644
+--- a/manifest.xml
++++ b/manifest.xml
+@@ -44,15 +44,6 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+             <instance>default</instance>
+         </interface>
+     </hal>
+-    <hal format="hidl">
+-        <name>android.hardware.bluetooth</name>
+-        <transport>hwbinder</transport>
+-        <version>1.1</version>
+-        <interface>
+-            <name>IBluetoothHci</name>
+-            <instance>default</instance>
+-        </interface>
+-    </hal>
+     <hal format="hidl">
+         <name>android.hardware.camera.provider</name>
+         <transport>hwbinder</transport>
+-- 
+2.53.0
+
