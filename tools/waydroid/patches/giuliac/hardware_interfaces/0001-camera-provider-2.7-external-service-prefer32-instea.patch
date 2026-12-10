@@ -1,0 +1,35 @@
+From 5f47a072fd12be1c04f158307a0f8e3392c3352f Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:45:34 -0500
+Subject: [PATCH] camera: provider 2.7 external service: prefer32 instead of 32
+
+The external camera provider service was built for the 32-bit ABI only,
+so a 64-bit only product (no TARGET_2ND_ARCH) that lists it in
+PRODUCT_PACKAGES fails in Kati with a non-existent module. prefer32
+keeps the 32-bit binary where there is a 32-bit ABI and builds a 64-bit
+one otherwise.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Iaf24491ef0d4fbd080b3b32bc66e54264491c800
+---
+ camera/provider/2.7/default/Android.bp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/camera/provider/2.7/default/Android.bp b/camera/provider/2.7/default/Android.bp
+index 8d7cd72..a31dc82 100644
+--- a/camera/provider/2.7/default/Android.bp
++++ b/camera/provider/2.7/default/Android.bp
+@@ -60,7 +60,9 @@ cc_defaults {
+     proprietary: true,
+     relative_install_path: "hw",
+     srcs: ["external-service.cpp"],
+-    compile_multilib: "32",
++    // 32-bit where the device has it, as before; 64-bit on 64-bit only devices, which would
++    // otherwise have no external camera provider at all
++    compile_multilib: "prefer32",
+     shared_libs: [
+         "android.hardware.camera.common@1.0",
+         "android.hardware.camera.device@1.0",
+-- 
+2.53.0
+

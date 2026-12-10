@@ -311,8 +311,11 @@ a first order for merge requests.
 
 Started 2026-12-09 ([stage8-waydroid.md](stage8-waydroid.md)), moved out of stage 5's list at the
 maintainer's request: Android apps in Waydroid on Halium 16, with the phone's GPU and cameras through
-the host binder passthrough. The host side is in place. The port's own Android 16 images (LineageOS
-23.2, no Google apps) were built on 2026-12-10 (W3); the first start on the phone (W1) is next.
+the host binder passthrough. On 2026-12-10 the port's own Android 16 images (LineageOS 23.2, 64-bit
+only, no Google apps; `tools/waydroid/build.sh`) run on the phone: Android in a Lomiri window opened
+by the Waydroid icon, on the Adreno GPU, with haptics and the IR emitter through the host's HALs (W1,
+W3). Next: Bluetooth off in Waydroid, sound and network (W2), then power and deep sleep with Waydroid
+(W6), display (W4), camera (W5), an optional install (W7) and sharing (W8).
 
 ### Later: the Nothing Phone (3)
 

@@ -104,20 +104,27 @@ Two ways, not exclusive:
    build output needs roughly 300 GB and several hours on this computer; this computer has 215 GB free
    on 2026-12-09, so the build needs space first.
 
+Chosen: the second way, on the build computer's second drive. Since 2026-12-10 the product is
+`lineage_waydroid_arm64_only`, not `lineage_waydroid_arm64`: this phone's CPU has no 32-bit ARM (W1).
+
 ## Roadmap
 
 Each step ends with a dated section here. A step that writes to the phone waits for the maintainer's
 OK.
 
 - **W0. Feasibility** (this section, 2026-12-09): done, by reading. Images are the missing part.
-- **W1. First start, with the Pixel Fold port's images.** Copy them to the phone, `waydroid init` with
-  them, start a session. Check: the container starts, Android's UI shows in a Lomiri window, touch
-  works, the GPU is used (Adreno, not software), the journal and kernel log stay clean (no GPU page
-  faults). Undo: `waydroid` data in `/var/lib/waydroid` and `~/.local/share/waydroid`, and the images.
+- **W1. First start.** Copy the images to the phone, `waydroid init` with them, start a session.
+  Check: the container starts, Android's UI shows in a Lomiri window, touch works, the GPU is used
+  (Adreno, not software), the journal and kernel log stay clean (no GPU page faults). Undo:
+  `waydroid` data in `/var/lib/waydroid` and `~/.local/share/waydroid`, and the images.
+  **Done on 2026-12-10, with our own images** (W3 came first): see "W1: first start on the phone"
+  and "W1 made permanent, and haptics".
 - **W2. Sound and network.** Android's sound through PulseAudio (with felix's drop-in if needed); apps
   online through Wi-Fi and mobile data; no change to Ubuntu Touch's own networking or MMS.
 - **W3. Our own images.** Make space, build from upstream's branch, compare with felix's images on the
-  same checks. From here on the port's images are the reference.
+  same checks. From here on the port's images are the reference. **Done on 2026-12-10**, without the
+  comparison with felix's images, which W1 made unnecessary: `tools/waydroid/build.sh`, the 64-bit
+  only product, five patches of ours.
 - **W4. Display.** The refresh rate (the panel's 120 Hz), rotation and the camera cutout; Android apps
   next to Lomiri's own apps, and next to UTDeck's games (the GPU and memory shared, and the "game in
   front" service of stage 3).
@@ -125,7 +132,8 @@ OK.
   switching service as felix's, so that Ubuntu Touch's camera app and Waydroid apps each get the
   cameras while they are open.
 - **W6. The rest of the hardware.** GPS, sensors, vibration, video decoding and encoding, Bluetooth
-  audio from Waydroid, suspend with Waydroid running and deep sleep afterwards.
+  audio from Waydroid, suspend with Waydroid running and deep sleep afterwards. Vibration and the IR
+  emitter done on 2026-12-10, through the host's AIDL HALs.
 - **W7. An optional install.** Not in the release images (they would grow by about 1.5 GB): a script,
   as felix's `felix-waydroid-setup`, that downloads the images, checks them and runs `waydroid init`;
   a section in `INSTALL.md`; the images published next to a release, without Google's apps.
@@ -136,8 +144,10 @@ OK.
 
 1. **W1 with the Pixel Fold port's images first**, or straight to our own build (W3)?
    Recommendation: felix's images first. They answer "does it start and draw here" in an hour, and
-   their build has the same patches our own would.
-2. **Disk space for the build** (W3): about 300 GB on the build computer.
+   their build has the same patches our own would. **Settled on 2026-12-09: our own build**, at the
+   maintainer's choice.
+2. **Disk space for the build** (W3): about 300 GB on the build computer. **Settled on 2026-12-09:**
+   the build computer's second drive, which already held a LineageOS 23.2 tree.
 3. **Google's apps**: never in published images (recommended as a rule). Whether a user adds them is
    their own business, as on felix.
 
@@ -282,3 +292,301 @@ Checked in the build output (`out/target/product/waydroid_arm64/`), before any t
   Whether published images keep it is a decision for W7.
 
 Since W3 came first, W1 starts with these images instead of the Pixel Fold port's.
+
+## W1: first start on the phone (2026-12-10)
+
+### Setup
+
+- **Images:** pushed with `adb` (1.5 GB in 30 s), checked against `SHA256SUMS` on the phone, then
+  moved as root into `/var/lib/waydroid/images/`. That folder is on the data partition (Ubuntu
+  Touch's writable path `/system-data/var/lib/waydroid`), so the move did not copy them a second time.
+- **Why `waydroid init` needed help:** UBports' Waydroid 1.6.3 takes local images only from
+  `/etc/waydroid-extra/images` or `/usr/share/waydroid-extra/images`. Both are on the read-only system
+  image here, and neither exists. With any other folder (`-i`), `init` asks Waydroid's download
+  server for images, and that server has none for Halium 16.
+- **The workaround:** `waydroid init` ran once through a 12-line Python wrapper, copied to the phone's
+  `/tmp`. It adds `/var/lib/waydroid/images` to that list in memory, then calls Waydroid's own `main()`.
+  No file of the system image changed.
+- **What `init` recorded:**
+  - `vendor_type = HALIUM_16`, from the host's `ro.vendor.build.version.sdk` = 36, since
+    `ro.vndk.version` is empty on Android 16.
+  - `arch = arm64_only`.
+  - `system_ota = None` and `images_path = /var/lib/waydroid/images`.
+- **Why the workaround lasts:** after `init`, Waydroid reads the image folder only to mount the
+  images. The container service's `waydroid upgrade -o` is offline and does not download. A plain
+  `waydroid upgrade` would try a download and fail; W7's install script has to settle this, for
+  example with a `waydroid-extra` path in the root file system.
+- **What Waydroid set up by itself:**
+  - The LXC configuration maps the host's `/dev/binder` to `/dev/host_binder` and `/vendor` to
+    `/vendor_extra`.
+  - It writes a host service list declaring the camera provider (`ICameraProvider/vendor_qti/0`).
+  - It sets the props `ro.hardware.gralloc=android`, `ro.hardware.egl=adreno` and
+    `ro.hardware.vulkan=adreno`.
+  - It overrides the image's Pixel Tablet fingerprint with the phone's own OnePlus fingerprint and
+    model. So the fingerprint question of W7 is decided on the phone, not in the image.
+- **No gralloc5 here:** the host's graphics stack is an AIDL allocator with a HIDL mapper 4.0
+  (`android.hardware.graphics.mapper@4.0-impl-qti-display.so`), not the gralloc5 pair of newer
+  devices. Waydroid's host service list declares gralloc only when the host has gralloc5, so the
+  allocator is not declared on this phone. Whether Android in the container still finds the
+  allocator and the mapper is a W1 check.
+
+### First start: no 32-bit ARM
+
+The session started from `adb` as a transient user unit inside the Lomiri session (`systemd-run
+--user`). Android's init ran for one second, then shut down:
+
+```
+init: cannot execv('/vendor/bin/boringssl_self_test32'). ...: Exec format error
+init: Service boringssl_self_test32_vendor has 'reboot_on_failure' option and failed, shutting down system.
+```
+
+This phone's CPU (Oryon cores) has no AArch32, so it cannot run 32-bit ARM programs, and Waydroid's
+tools had already noticed that (`arch = arm64_only`). The `lineage_waydroid_arm64` product builds
+Android with 32-bit libraries and a 64+32-bit zygote. The phone's own Android container kept
+running, and the session and container were stopped cleanly.
+
+The fix is in the build, not on the phone: Waydroid's tree has a 64-bit only product,
+`lineage_waydroid_arm64_only` (`core_64_bit_only.mk`, no second architecture). `build.sh` now builds
+that by default (`WAYDROID_DEVICE`).
+
+### The 64-bit only build
+
+The first `lineage_waydroid_arm64_only` build stopped in Kati (1.5 min; log `waydroid-23.2-build4.log`):
+`device.mk` lists `android.hardware.camera.provider@2.7-external-service` (the provider for USB
+cameras through V4L2), and AOSP builds that service for the 32-bit ABI only
+(`compile_multilib: "32"`), so a product without a 32-bit ABI has no such module. Our patch
+`tools/waydroid/patches/giuliac/hardware_interfaces/0001` sets `prefer32` instead: the same 32-bit
+binary where there is a 32-bit ABI, a 64-bit one otherwise. It is general to Waydroid's 64-bit only
+products, not to this phone (W8).
+
+The second `lineage_waydroid_arm64_only` build finished in 3 minutes (log `waydroid-23.2-build5.log`;
+most of the first product's build was reused):
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `system.img` | 1,239,523,328 bytes | `5194b7f6052e9d2607657d348539665de91f6f604572e4f5bb18a2a1802325d7` |
+| `vendor.img` | 110,686,208 bytes | `e178d9be2bd1197c4563d7c38ee4d0a90d82836f5f1c685ce4e7d838b95212ee` |
+
+These replace the images of "The images (2026-12-10)" above. No `system/lib`; `ro.product.cpu.abilist32`
+is empty and `ro.zygote=zygote64`, so the 32-bit self-test is still defined but never started (only
+`init.boringssl.zygote64_32.rc` starts it). The USB camera service is a 64-bit program. `vendor/lib`
+holds only Waydroid's link for MediaTek's PowerVR library and an empty `egl` folder.
+
+### Graphics, IR, and the first screen
+
+The 64-bit only images were copied over the first ones (same checks: hashes on the phone, moved
+as root). Each start below is a new session; the changes are files in Waydroid's own overlay folder,
+`/var/lib/waydroid/overlay/`, which Waydroid mounts above the images (`vendor/` above the vendor image,
+the rest above the system image), so nothing was rebuilt.
+
+1. **SurfaceFlinger crashed in a loop**: `Failed to create a valid texture`, from Skia's
+   `Could not create EGL image, err = (0x3002)`, after `Gralloc4: mapper 4.x is not supported`.
+   The image declares the HIDL mapper 4.0 as passthrough, but passthrough HALs are loaded from the
+   container's own `/vendor/lib64/hw`, and `base-patches-36` has no libhidl patch adding
+   `/vendor_extra` there (older Waydroid patch sets had one). So libui used the image's mapper 2.0 on
+   buffers from the host's Qualcomm allocator, and Adreno could not use them.
+   Overlay: `vendor/lib64/hw/android.hardware.graphics.mapper@4.0-impl-qti-display.so`, a link to
+   `/vendor_extra/lib64/hw/` (Waydroid's tree does the same for MediaTek's `mapper.mediatek.so`).
+2. **A VINTF fragment declaring the mapper again** broke the whole device manifest (`Conflicting
+   FqInstance: @4.0::IMapper/default`), so every HAL failed to register and init stopped at the
+   fourth keystore2 crash. Removed.
+3. **SurfaceFlinger waited forever** for `android.hardware.graphics.allocator@4.0::IAllocator/default`.
+   libui's `Gralloc4Allocator` asks for the HIDL allocator 4.0 first, and the image's
+   `vendor/etc/vintf/manifest.xml` declares one over hwbinder (`@2.0` and `@4.0`), but this phone's
+   allocator is AIDL only, so nothing ever serves the HIDL one. Overlay: that `manifest.xml` without
+   the `@4.0::IAllocator` line, and a fragment declaring the AIDL allocator
+   (`android.hardware.graphics.allocator` `IAllocator/default`), which libui then takes through
+   `/dev/host_binder`. Waydroid's tools write that declaration only on hosts with gralloc5.
+4. **system_server crashed every 5 seconds**: `FEATURE_CONSUMER_IR present, but no IR HAL loaded!`
+   Waydroid copies the host's `android.hardware.consumerir.xml` (and NFC's) into the container on
+   purpose, but nothing reached the host's IR HAL, which is AIDL here
+   (`android.hardware.ir.IConsumerIr/default`). Overlay: `system/etc/hostaidls.conf` with
+   `android.hardware.ir.IConsumerIr` added, and the same fragment declaring `android.hardware.ir`
+   `IConsumerIr/default`.
+5. **Android booted, then froze**: with no Waydroid window open, Waydroid freezes the container
+   (`suspend_action = freeze`), and `lxc-attach` then hangs. `waydroid show-full-ui` (as a transient
+   user unit) opened the window and the container ran again.
+
+Result, about 2 minutes after the session started: `sys.boot_completed=1`; system_server, SystemUI
+and the launcher running; display 1264x2652 at 560 dpi; SurfaceFlinger's renderer
+`Qualcomm, Adreno (TM) 750, OpenGL ES 3.2 V@0762.41` (the vendor's driver, not software); no GPU page
+fault in the kernel log. A screenshot from inside Android (`screencap`) shows LineageOS's setup
+wizard ("Welcome to LineageOS").
+
+Left for later:
+
+- `com.android.bluetooth` crashes in a loop (`Unable to get a Bluetooth service after 500ms`): the
+  image has no Bluetooth HAL that works here. W6, or turn Bluetooth off in Waydroid's Android.
+- `service list` in the phone's own Android container hung for minutes while Waydroid ran; a single
+  `service check` answered at once. Not yet known whether Waydroid causes it.
+- The overlay files are a test. Where each belongs for good: the mapper link and the manifest without
+  the HIDL allocator 4.0 in the image (our build, for a Halium host without Mesa); the AIDL allocator
+  and IR declarations in Waydroid's host manifest, written by UBports' `waydroid` package (W8).
+
+### No window: what `show-full-ui` asks of Android
+
+The maintainer saw no Waydroid window on the phone, and the Waydroid icon in the app drawer closed
+at once. Each tap runs `waydroid show-full-ui` (the icon's `Exec`), which logged
+`Failed with code: -1` twice and exited; Lomiri then dropped the "app", since its process had ended.
+
+- **Not the interface names.** Patch 0016 (July 2026) added a `frameworks/waydroid` project whose
+  interfaces are named `id.waydro.waydroid.*`, while the host tools use `lineageos.waydroid.*`, and a
+  patch keeping the old names was built and tried. It changed nothing and was withdrawn: the service
+  that answers is lineage-sdk's `org.lineageos.platform.internal.WayDroidService`, which keeps the
+  old names; `id.waydro.server.WayDroidService` fails to load at boot (`BOOT FAILURE ... Failed to
+  create service`), harmlessly.
+- **What fails.** A probe calling each method from the host as the session user (a script in the
+  phone's `/tmp`): `getprop`, `setprop`, `settingsGetString` and `settingsPutString` work. The two
+  failures are `IStatusBarService.expand()` and `collapse()`, the "refresh display contents" hack at
+  the end of `show-full-ui`: Android refuses them (`EX_SECURITY`), as the phone's uid has no
+  permission to expand the status bar.
+- **What Android expects instead.** lineage-sdk's `IPlatform` on Waydroid's branch appends
+  `showApp(String)` (transaction 14) and `showFullUI()` (15). `showFullUI()` wakes Android's display
+  first, then sets `waydroid.active_apps` to `Waydroid`. No host tool calls them yet: not UBports'
+  1.6.3 (branches `ubports/24.04-2.x` and `ubports/latest`, nor TheKit's personal branches), not
+  upstream `main`.
+- **Lomiri's side is ready.** The installed qtmir (0.7.2, built 2026-09-02) has UBports' commits of
+  2026-08-28 for the Waydroid compositor: its connections are authorized without an application of
+  their own, and each binds to the app its first surface names (`Waydroid` for the full UI).
+- **The compositor.** `hardware/waydroid`'s hwcomposer created its full-UI window at session start
+  (`creating toplevel task=0 app=Waydroid`) and at once turned Android's screen off, as the window
+  had not been shown on a screen yet (`host visibility/engagement changed`). A window counts as
+  shown once Lomiri sends it `wl_surface.enter` and it is not suspended.
+- **`showFullUI()` from the host** (transaction 15, a probe in `/tmp`) returned without an
+  exception; afterwards Android is awake (`mWakefulness=Awake`, display `ON`, SurfaceFlinger power
+  mode `On`) and `waydroid.active_apps` is `Waydroid`, but the compositor logged nothing new.
+- **The missing frame.** The compositor's state dump (`setprop waydroid.dump_hal 1`, printed at the
+  next frame) never printed: the compositor had not been called for a single frame since
+  `show-full-ui`, and had no window (`windows=0`). It creates the full-UI window only inside a frame,
+  and the setup wizard is static, so nothing changed on Android's screen to make SurfaceFlinger
+  present one. `show-full-ui`'s status bar hack is what would have produced that frame, and Android
+  refuses it. One forced repaint (`service call SurfaceFlinger 1004` inside the container) was
+  enough: `creating toplevel task=0 app=Waydroid`, `turning Android screen on`, and in Lomiri's log
+  `Mir buffer is gl:Texture (new)` with a launcher icon for the window.
+
+**W1 result (2026-12-10):** the maintainer saw the Waydroid window in Lomiri, went through
+LineageOS's setup wizard by touch, and reached Android's launcher. Android 16 runs with the phone's
+Adreno 750 and the host's gralloc, in a Lomiri window.
+
+What W1 leaves to make permanent (each was a test on the phone, or a step by hand):
+
+1. **The first frame**, so that the Waydroid icon works without help: in the image, a host request
+   for the full UI (`waydroid.active_apps` set to `Waydroid`, as UBports' 1.6.3 does) should wake
+   Android's display and make SurfaceFlinger present a frame, as `showFullUI()` intends. Or the host
+   tools call `showFullUI()` (W8).
+2. **The graphics stack** (overlay today): the link to the host's mapper 4.0 and the vendor manifest
+   without the HIDL allocator 4.0, in our image; the AIDL allocator declaration in Waydroid's host
+   manifest.
+3. **The IR emitter** (overlay today): `IConsumerIr` in `hostaidls.conf` and its declaration.
+4. **`waydroid init`** without the `/tmp` wrapper: a `waydroid-extra` image path (W7).
+5. **Bluetooth** in Waydroid's Android crashes in a loop (W6).
+
+## W1 made permanent, and haptics (2026-12-10)
+
+The maintainer asked for items 1 to 3 above in the image, and noted that Waydroid had no haptic
+feedback. Android in the container had no vibrator at all: the image has no vibrator HAL of its
+own, while the host has Qualcomm's AIDL vibrator (`android.hardware.vibrator.IVibrator/default`,
+version 2, `vendor.qti.hardware.vibrator.service`), which can be passed through like the IR
+emitter.
+
+Three patches of ours, in `tools/waydroid/patches/giuliac/`:
+
+- **`lineage-sdk/0001`, the first frame.** `WayDroidService` asks SurfaceFlinger for one composite
+  (transaction 1004, as `service call SurfaceFlinger 1004`, allowed for the system uid the host's
+  calls run as) after `showFullUI()`, and treats a host `setprop` of `waydroid.active_apps` to
+  anything but `none` like `showFullUI()` (wake the display, then the composite). So UBports' stock
+  `show-full-ui`, and the Waydroid icon, get their window; `waydroid app launch` too.
+- **`device_waydroid_waydroid/0001`, two build switches.** Without them the image is as before.
+  - `WAYDROID_HOST_QTI_GRALLOC4=true`: the vendor image links
+    `lib64/hw/android.hardware.graphics.mapper@4.0-impl-qti-display.so` to `/vendor_extra`;
+    declares the host's AIDL allocator (`manifest_host_aidl_allocator.xml`); and leaves out the
+    HIDL allocator 4.0, which moved from `manifest.xml` to its own fragment, declared otherwise.
+  - `WAYDROID_HOST_AIDL_HALS="ir vibrator"`: declares the host's `IConsumerIr/default` and
+    `IVibrator/default` (version 2).
+- **`vendor_extra/0001`**, `hostaidls.conf`: `android.hardware.ir.IConsumerIr` and
+  `android.hardware.vibrator.IVibrator`. Only services the image declares are looked up on the host,
+  so the lines change nothing on other images.
+
+`build.sh` sets both switches for this phone. One caution for later: if UBports' `waydroid` package
+starts declaring the AIDL allocator itself for gralloc4 hosts (it does so only for gralloc5 today),
+its generated `manifest_host.xml` and our fragment would declare it twice, and a VINTF conflict
+stops every HAL (seen in W1). Then the switch goes off.
+
+The build (9 minutes, log `waydroid-23.2-build7.log`):
+
+| File | Size | SHA-256 |
+| --- | --- | --- |
+| `system.img` | 1,239,527,424 bytes | `e7002d1ba72e5ebe17574d8d3b2f6c29fcd913d4aa6a91319d4cfd75916d14bd` |
+| `vendor.img` | 110,710,784 bytes | `4409b125b5ea1ff60add7542814604330010c61ae78ef9452101bbba4d6963d7` |
+
+On the phone, the W1 overlay files were removed (`/var/lib/waydroid/overlay` holds only Waydroid's
+empty `vendor/` again), the images replaced, and a new session started. Android booted in about
+15 seconds. Then `waydroid show-full-ui` alone, as the icon runs it:
+
+- The window came at once: `creating toplevel task=0 app=Waydroid` and `turning Android screen on`
+  in the compositor, `Mir buffer is gl:Texture (new)` in Lomiri's log, with no help. The two
+  `Failed with code: -1` lines of the status bar hack remain, harmlessly.
+- `dumpsys vibrator_manager`: one vibrator (`vibratorIds = [0]`) with the host's capabilities
+  (`ON_CALLBACK, PERFORM_CALLBACK, COMPOSE_EFFECTS, AMPLITUDE_CONTROL, EXTERNAL_CONTROL`).
+- `ConsumerIrService` starts (the host's `IConsumerIr` through `host_binder`); no VINTF error; no
+  crash but Bluetooth's.
+
+The maintainer confirmed on the phone, the same day: the Waydroid icon opens the window, and
+Android has haptic feedback (keyboard, long presses).
+
+## Status and next steps (2026-12-10)
+
+Working, on the phone, from the images `build.sh` makes (no file of the system image changed, no
+overlay file):
+
+- Android 16 (LineageOS 23.2, security patch level 2026-12-01, 64-bit only, no Google apps) in a
+  Lomiri window, opened by the Waydroid icon; touch; boot in about 15 seconds.
+- The GPU: Adreno 750 with the vendor's driver, buffers from the host's allocator.
+- Haptics (the host's vibrator) and the IR emitter (the host's `IConsumerIr`).
+- Waydroid's app entries in Lomiri's app drawer (`waydroid.*.desktop`), written by Waydroid's user
+  monitor.
+
+Known problems, not yet looked at:
+
+| Problem | Seen | Weight |
+| --- | --- | --- |
+| Android's Bluetooth service crashes in a loop (`Unable to get a Bluetooth service after 500ms`) | every session | wasted CPU and log space; Bluetooth itself belongs to Ubuntu Touch (BlueZ), so it should be off in Waydroid |
+| `service list` in the phone's own Android container hung for minutes while Waydroid ran | once, W1 | unknown: Waydroid's Android uses the same host binder |
+| `waydroid init` needs the wrapper in `/tmp` (no `waydroid-extra` image folder) | every new install | blocks a user install (W7) |
+| `show-full-ui` logs `Failed with code: -1` twice (the status bar hack, refused) | every start | log noise only |
+| `id.waydro.server.WayDroidService` fails to load at boot | every boot | upstream's, harmless |
+
+The next steps, in this order, each ending with a dated section:
+
+1. **W1 leftovers.** Turn Bluetooth off in Waydroid's Android (in the image, so its service does not
+   start), and find out whether the `service list` hang comes from Waydroid: run it in the phone's
+   own Android container with Waydroid stopped, then running. Read only, apart from the image.
+2. **W2, sound and network.** Play a sound and a video in Android, and record; open a web page on
+   Wi-Fi and on mobile data. Check that Ubuntu Touch's own sound (calls, notifications) and MMS keep
+   working while Waydroid runs, and after it stops.
+3. **W6, power first.** Suspend with Waydroid open, hidden and stopped: does the phone still reach
+   deep sleep (stage 4's checks), and does Waydroid's frozen container hold wake locks? This decides
+   whether Waydroid can stay installed on a daily phone. Then GPS, sensors (UBports'
+   `waydroid-sensors` on the host), video decoding and encoding (the host's Codec2 stores, already in
+   `hostaidls.conf`).
+4. **W4, display.** The 120 Hz refresh rate (SurfaceFlinger already asks for 120 Hz), rotation, the
+   camera cutout, Android apps next to Lomiri's apps and UTDeck's games.
+5. **W5, camera.** Whether the QTI camera provider serves Ubuntu Touch's camera app and Waydroid at
+   once, or needs a switching service like felix's.
+6. **W7, an optional install.** A folder of the root file system as Waydroid's pre-installed image
+   path (for example `/usr/share/waydroid-extra/images` linked to `/var/lib/waydroid/images`), so
+   that `waydroid init` and the container service need no wrapper; a script that downloads, checks
+   and installs the images; a section in `INSTALL.md`; the images published next to a release.
+   Changes the root file system, so it comes with a release.
+7. **W8, sharing.** Candidates so far:
+   - Waydroid's vendor tree and device tree: `lineage-sdk/0001` (the window without a frame),
+     `device_waydroid_waydroid/0001` (gralloc4 hosts, host IR and vibrator), `vendor_extra/0001`
+     (`hostaidls.conf`), the rebased `system/core` 0020 (ashmem, after the December 2026 security
+     update).
+   - AOSP or Waydroid: `hardware_interfaces/0001` (`prefer32`, 64-bit only products);
+     `external_minigbm/0001` (the Mesa wrapper without Mesa).
+   - UBports' `waydroid` package: call `showFullUI()`/`showApp()` instead of the status bar hack;
+     declare the AIDL allocator on gralloc4 hosts (then our switch goes off); a writable pre-installed
+     image path on Ubuntu Touch.
+
+   Drafts only, as in stage 7, each claiming only what was tested here.

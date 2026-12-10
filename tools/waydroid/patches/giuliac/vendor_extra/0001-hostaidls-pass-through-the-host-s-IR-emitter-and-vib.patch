@@ -1,0 +1,31 @@
+From 29d9d57cf491e22eaf8b36d92efeff445d7c23b0 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:57:16 -0500
+Subject: [PATCH] hostaidls: pass through the host's IR emitter and vibrator
+
+Android in the container has neither HAL of its own. Waydroid copies
+the host's consumerir feature file, so system_server stops at boot
+when no IR HAL answers, and without a vibrator HAL there is no haptic
+feedback. Only services the image declares in its VINTF are looked up
+on the host, so the lines change nothing elsewhere.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hostaidls.conf | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/hostaidls.conf b/hostaidls.conf
+index 163447a..3a07da7 100644
+--- a/hostaidls.conf
++++ b/hostaidls.conf
+@@ -11,3 +11,7 @@ android.hardware.graphics.allocator.IAllocator
+ 
+ # Vendor Codec2 stores, but not the container's own "software" store
+ android.hardware.media.c2.IComponentStore/default*
++
++# The IR emitter and the vibrator, looked up only where the image declares them
++android.hardware.ir.IConsumerIr
++android.hardware.vibrator.IVibrator
+-- 
+2.53.0
+

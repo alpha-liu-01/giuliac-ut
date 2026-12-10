@@ -1,0 +1,174 @@
+From aa49f717322649746a778d023731c955574d10ed Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:57:05 -0500
+Subject: [PATCH] waydroid: build switches for host gralloc4 and host AIDL HALs
+
+For a Halium host whose gralloc is Qualcomm's gralloc4, an AIDL
+allocator with a passthrough HIDL mapper 4.0, and without Mesa
+(WAYDROID_HOST_QTI_GRALLOC4=true):
+
+- declare the host's AIDL allocator, reached through /dev/host_binder;
+- do not declare the HIDL allocator 4.0 (now in its own fragment,
+  declared otherwise as before): libui asks for it first and waits
+  forever when nothing serves it;
+- link the host's mapper into /vendor/lib64/hw, where libhidl looks
+  for passthrough HALs.
+
+WAYDROID_HOST_AIDL_HALS="ir vibrator" declares the host's IR emitter
+and vibrator, reached the same way. Waydroid copies the host's
+consumerir feature file, and system_server stops at boot when the
+feature has no HAL.
+
+Without the switches the image is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Android.mk                               | 11 +++++++++++
+ BoardConfig.mk                           |  5 +++++
+ configs/manifest_allocator_hidl4.xml     |  8 ++++++++
+ configs/manifest_host_aidl_allocator.xml |  8 ++++++++
+ configs/manifest_host_ir.xml             |  9 +++++++++
+ configs/manifest_host_vibrator.xml       |  8 ++++++++
+ device.mk                                | 14 ++++++++++++++
+ manifest.xml                             |  1 -
+ 8 files changed, 63 insertions(+), 1 deletion(-)
+ create mode 100644 configs/manifest_allocator_hidl4.xml
+ create mode 100644 configs/manifest_host_aidl_allocator.xml
+ create mode 100644 configs/manifest_host_ir.xml
+ create mode 100644 configs/manifest_host_vibrator.xml
+
+diff --git a/Android.mk b/Android.mk
+index 042c770..dd03a54 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -58,6 +58,17 @@ $(MAPPER_MEDIATEK_SYMLINK): $(LOCAL_INSTALLED_MODULE)
+ 
+ ALL_DEFAULT_INSTALLED_MODULES += $(MAPPER_MEDIATEK_SYMLINK)
+ 
++# A host with Qualcomm's gralloc4: libui loads the passthrough HIDL mapper 4.0 from the
++# container's own /vendor/lib64/hw, so link the host's there
++ifeq ($(WAYDROID_HOST_QTI_GRALLOC4),true)
++MAPPER_QTI_SYMLINK += $(TARGET_OUT_VENDOR)/lib64/hw/android.hardware.graphics.mapper@4.0-impl-qti-display.so
++$(MAPPER_QTI_SYMLINK): $(LOCAL_INSTALLED_MODULE)
++	@mkdir -p $(dir $@)
++	$(hide) ln -sf ../../../vendor_extra/lib64/hw/android.hardware.graphics.mapper@4.0-impl-qti-display.so $@
++
++ALL_DEFAULT_INSTALLED_MODULES += $(MAPPER_QTI_SYMLINK)
++endif
++
+ EGL64_MOUNT_POINT += $(TARGET_OUT_VENDOR)/lib64/egl
+ $(EGL64_MOUNT_POINT): $(LOCAL_INSTALLED_MODULE)
+ 	@mkdir -p $@
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index fc00c7e..0972609 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -56,6 +56,11 @@ WIFI_HIDL_UNIFIED_SUPPLICANT_SERVICE_RC_ENTRY := true
+ 
+ # HIDL
+ DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/manifest.xml
++# The HIDL allocator 4.0: not on a host whose allocator is AIDL only, as libui waits for a
++# declared HIDL allocator forever before it tries the AIDL one
++ifneq ($(WAYDROID_HOST_QTI_GRALLOC4),true)
++DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/manifest_allocator_hidl4.xml
++endif
+ DEVICE_PRODUCT_COMPATIBILITY_MATRIX_FILE := $(DEVICE_PATH)/manifest_framework.xml
+ 
+ # Properties
+diff --git a/configs/manifest_allocator_hidl4.xml b/configs/manifest_allocator_hidl4.xml
+new file mode 100644
+index 0000000..181bcf1
+--- /dev/null
++++ b/configs/manifest_allocator_hidl4.xml
+@@ -0,0 +1,8 @@
++<manifest version="1.0" type="device">
++    <!-- minigbm's allocator 4.0, or a Halium host's through host_hwbinder -->
++    <hal format="hidl">
++        <name>android.hardware.graphics.allocator</name>
++        <transport>hwbinder</transport>
++        <fqname>@4.0::IAllocator/default</fqname>
++    </hal>
++</manifest>
+diff --git a/configs/manifest_host_aidl_allocator.xml b/configs/manifest_host_aidl_allocator.xml
+new file mode 100644
+index 0000000..7294f8a
+--- /dev/null
++++ b/configs/manifest_host_aidl_allocator.xml
+@@ -0,0 +1,8 @@
++<manifest version="1.0" type="device">
++    <!-- The host's AIDL allocator, through /dev/host_binder (hostaidls.conf), for a host with
++         gralloc4: an AIDL allocator and a HIDL mapper 4.0 (WAYDROID_HOST_QTI_GRALLOC4) -->
++    <hal format="aidl">
++        <name>android.hardware.graphics.allocator</name>
++        <fqname>IAllocator/default</fqname>
++    </hal>
++</manifest>
+diff --git a/configs/manifest_host_ir.xml b/configs/manifest_host_ir.xml
+new file mode 100644
+index 0000000..30b706a
+--- /dev/null
++++ b/configs/manifest_host_ir.xml
+@@ -0,0 +1,9 @@
++<manifest version="1.0" type="device">
++    <!-- The host's IR emitter, through /dev/host_binder (hostaidls.conf). Waydroid copies the
++         host's android.hardware.consumerir.xml, and system_server stops at boot if the feature
++         has no HAL. -->
++    <hal format="aidl">
++        <name>android.hardware.ir</name>
++        <fqname>IConsumerIr/default</fqname>
++    </hal>
++</manifest>
+diff --git a/configs/manifest_host_vibrator.xml b/configs/manifest_host_vibrator.xml
+new file mode 100644
+index 0000000..91f9eb5
+--- /dev/null
++++ b/configs/manifest_host_vibrator.xml
+@@ -0,0 +1,8 @@
++<manifest version="1.0" type="device">
++    <!-- The host's vibrator, through /dev/host_binder (hostaidls.conf) -->
++    <hal format="aidl">
++        <name>android.hardware.vibrator</name>
++        <version>2</version>
++        <fqname>IVibrator/default</fqname>
++    </hal>
++</manifest>
+diff --git a/device.mk b/device.mk
+index a8a21b8..a4a211b 100644
+--- a/device.mk
++++ b/device.mk
+@@ -68,6 +68,20 @@ PRODUCT_COPY_FILES += \
+     frameworks/av/services/audiopolicy/config/r_submix_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \
+     frameworks/av/services/audiopolicy/config/usb_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/usb_audio_policy_configuration.xml
+ 
++# Host HALs reached through /dev/host_binder, for the hosts that have them
++ifeq ($(WAYDROID_HOST_QTI_GRALLOC4),true)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/manifest_host_aidl_allocator.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host_aidl_allocator.xml
++endif
++ifneq ($(filter ir,$(WAYDROID_HOST_AIDL_HALS)),)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/manifest_host_ir.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host_ir.xml
++endif
++ifneq ($(filter vibrator,$(WAYDROID_HOST_AIDL_HALS)),)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/manifest_host_vibrator.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host_vibrator.xml
++endif
++
+ # Bluetooth HAL
+ PRODUCT_PACKAGES += \
+     android.hardware.bluetooth@1.1-service.sim
+diff --git a/manifest.xml b/manifest.xml
+index af1bce4..dc21c3d 100644
+--- a/manifest.xml
++++ b/manifest.xml
+@@ -84,7 +84,6 @@ IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+         <name>android.hardware.graphics.allocator</name>
+         <transport>hwbinder</transport>
+         <fqname>@2.0::IAllocator/default</fqname>
+-        <fqname>@4.0::IAllocator/default</fqname>
+     </hal>
+     <hal format="hidl">
+         <name>android.hardware.graphics.composer</name>
+-- 
+2.53.0
+

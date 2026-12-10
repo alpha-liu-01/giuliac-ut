@@ -1,0 +1,91 @@
+From 3bc17287ccea05d096c7c8e2e3593eb48124d2e2 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:56:32 -0500
+Subject: [PATCH] WayDroidService: show the host's window without waiting for a
+ frame
+
+The hwcomposer creates the window for a new waydroid.active_apps value
+only inside a frame. On a static screen (the setup wizard, an idle
+launcher) SurfaceFlinger presents none, so "waydroid show-full-ui"
+never got its window: its status bar expand/collapse, meant to refresh
+the screen, is refused for the host's uid.
+
+Ask SurfaceFlinger for one composite (transaction 1004, allowed for
+the system uid the host's calls run as) after showFullUI(), and treat
+a host setprop of waydroid.active_apps to anything but "none" like
+showFullUI(), for host tools that do not call it yet (waydroid 1.6.3).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Ic824c94352c9e84df9b1d44d23b90cccbea6444e
+---
+ .../platform/internal/WayDroidService.java    | 32 ++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+index e35eb0c..c771bcf 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+@@ -44,6 +44,7 @@ import android.os.Looper;
+ import android.os.Parcel;
+ import android.os.PowerManager;
+ import android.os.RemoteException;
++import android.os.ServiceManager;
+ import android.os.SystemClock;
+ import android.os.SystemProperties;
+ import android.os.UserHandle;
+@@ -300,6 +301,26 @@ public class WayDroidService extends LineageSystemService {
+     /* While asleep SurfaceFlinger stops compositing, so an activity started
+      * from the host never produces a window on the Wayland side. Wake up
+      * first so host-initiated launches always surface. */
++    /* The hwcomposer maps the window for a new waydroid.active_apps value only inside a frame, and
++     * a static screen (the setup wizard, an idle launcher) gives SurfaceFlinger no reason to present
++     * one, so a host request could wait forever for its window. Ask for one composite, as
++     * "service call SurfaceFlinger 1004" does; allowed for the system uid we run the host's calls
++     * as. */
++    private static void requestComposite() {
++        IBinder sf = ServiceManager.getService("SurfaceFlinger");
++        if (sf == null)
++            return;
++        Parcel data = Parcel.obtain();
++        try {
++            data.writeInterfaceToken("android.ui.ISurfaceComposer");
++            sf.transact(1004 /* force composite */, data, null, IBinder.FLAG_ONEWAY);
++        } catch (RemoteException e) {
++            Log.w(TAG, "requestComposite failed", e);
++        } finally {
++            data.recycle();
++        }
++    }
++
+     private void wakeUpDevice(String details) {
+         PowerManager pm = mContext.getSystemService(PowerManager.class);
+         if (pm != null && !pm.isInteractive()) {
+@@ -1240,8 +1261,15 @@ public class WayDroidService extends LineageSystemService {
+         @Override
+         public void setprop(String prop, String value) {
+             SystemProperties.set(prop, value);
+-            if ("waydroid.active_apps".equals(prop))
++            if ("waydroid.active_apps".equals(prop)) {
+                 BackgroundThread.getHandler().post(WayDroidService.this::refreshWindowMode);
++                /* Host tools without showFullUI()/showApp() (waydroid 1.6.3, UBports' too) ask
++                 * for the full UI this way: show it as showFullUI() would. */
++                if (!"none".equals(value)) {
++                    wakeUpDevice("waydroid:setprop");
++                    requestComposite();
++                }
++            }
+         }
+ 
+         @Override
+@@ -1415,6 +1443,8 @@ public class WayDroidService extends LineageSystemService {
+             SystemProperties.set("waydroid.active_apps", "Waydroid");
+             // Not left to the next task change: none may follow
+             BackgroundThread.getHandler().post(WayDroidService.this::refreshWindowMode);
++            // Nor the window to the next frame (see requestComposite)
++            requestComposite();
+         }
+ 
+         @Override
+-- 
+2.53.0
+

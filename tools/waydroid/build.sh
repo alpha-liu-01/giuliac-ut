@@ -23,6 +23,9 @@ T=${WAYDROID_TREE:?set WAYDROID_TREE to the LineageOS 23.2 tree}
 WAYDROID_VENDOR_REV=${WAYDROID_VENDOR_REV:-d671dd122a8ee421c0cf1acd56704411e9326cb6}
 RAW=https://raw.githubusercontent.com/waydroid/android_vendor_waydroid/$WAYDROID_VENDOR_REV
 JOBS=${JOBS:-$(nproc)}
+# The phone's Oryon cores have no AArch32 (32-bit ARM): the 64-bit only product, or Android's init
+# shuts down at the first 32-bit program (docs/stage8-waydroid.md, W1)
+DEVICE=${WAYDROID_DEVICE:-waydroid_arm64_only}
 cd "$T"
 [ -d .repo ] || { echo "$T is not a repo checkout" >&2; exit 1; }
 
@@ -68,13 +71,18 @@ build)
 		done
 	done
 	export TARGET_USE_MESA=false ANDROID_USE_GAPPS=false ANDROID_USE_WIDEVINE=false
+	# This phone's host: Qualcomm's gralloc4 (an AIDL allocator, a HIDL mapper 4.0), an AIDL IR
+	# emitter and an AIDL vibrator, all reached through /dev/host_binder
+	# (patches/giuliac/device_waydroid_waydroid/0001)
+	export WAYDROID_HOST_QTI_GRALLOC4=${WAYDROID_HOST_QTI_GRALLOC4:-true}
+	export WAYDROID_HOST_AIDL_HALS=${WAYDROID_HOST_AIDL_HALS-ir vibrator}
 	source vendor/lineage/vars/aosp_target_release
-	target="lineage_waydroid_arm64-${aosp_target_release}-userdebug"
+	target="lineage_${DEVICE}-${aosp_target_release}-userdebug"
 	echo "lunch $target"
 	set +u; lunch "$target"; set -u
 	make systemimage vendorimage -j"$JOBS"
 	mkdir -p "$ROOT/out/waydroid-images"
-	cp -v out/target/product/waydroid_arm64/system.img out/target/product/waydroid_arm64/vendor.img \
+	cp -v out/target/product/"$DEVICE"/system.img out/target/product/"$DEVICE"/vendor.img \
 		"$ROOT/out/waydroid-images/"
 	(cd "$ROOT/out/waydroid-images" && sha256sum system.img vendor.img | tee SHA256SUMS)
 	;;
