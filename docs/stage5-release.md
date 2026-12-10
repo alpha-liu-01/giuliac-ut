@@ -386,3 +386,50 @@ Installed by the maintainer, then read on the phone (read-only) at 1 to 2 minute
   `Performance1` version 3.
 - Not seen yet in this boot: a game hold of the performance service (three attaches each), and an MMS
   route with carrier names. The next boot checks count the `lxc.seccomp` lines after games.
+
+## v0.1.0-alpha.3 published (2026-12-09)
+
+The maintainer asked for a new release in the same form as v0.1.0-alpha.2, after committing the boot
+error fixes (`0346e9e`, the same as `origin/main`). Since v0.1.0-alpha.2: the boot error fixes above,
+and the licence.
+
+### The release set
+
+Built with `sh tools/build-rootfs.sh release` (5.5 min; log `out/build-rootfs-release-alpha3.log`). The
+build's own check: no development files.
+
+| File | SHA-256 | Flashed to |
+| --- | --- | --- |
+| `out/images/boot.img` | `79d58985fb55bc712ab5e1527bb01d7275aed38495bd3280bf131f0819269980` | `boot_a` |
+| `out/images/init_boot.img` | `41a48e35c3b7f0872baadd16d84bc02708ceb82ff64a884c17215ca444394362` | `init_boot_a` |
+| `out/rootfs-release/userdata-ut.img` (8 GiB, with `ubuntu.img` at its root) | `c0b13f314765a0e61641b3d2f885b98f47f391903edf2461de3b163881780c2e` | `userdata` (this erases the user's data) |
+| `out/rootfs-release/ubuntu.img` (6 GiB, inside the one above) | `f4dc008d5733e69669dc81d8b80c8d83dab98b5efe68cee4afd8649a25e6c8fc` | |
+
+- `boot.img` and `init_boot.img` are v0.1.0-alpha.2's, and the phone's `boot_a` and `init_boot_a`
+  (read only). The kernel build is unchanged (`Image` `1374288989d0...`, configuration `e27ca283...`).
+- Read back from the release image, the same as in development image `a22f8553...` (booted clean the
+  same day): Xwayland, adbd, `libmir1server.so.53`, `graphics-android2.so.16`,
+  `performance-service.py`, `usb-recheck.py`, `mms-route.py`, `mark-boot-successful`, both generated
+  udev rule files and the `console-setup` drop-in. `ADBD_SECURE=1`, `/etc/sudoers.d/` only its README,
+  `/etc/ssh/sshd_config.d/` only `50-lxc-android-config.conf`, no `/etc/ssh/authorized_keys.d`, and
+  `userdata-ut.img` holds `lost+found` and `ubuntu.img` only. The external modules are built for
+  `6.1.175-halium-g101ab54c2109` (`scmversion` `g0346e9eff80b`).
+
+### The archives and the releases
+
+- `giuliac-ut-v0.1.0-alpha.3.tar.xz` (763,923,052 bytes; SHA-256 `e2cda0d7...`) and
+  `giuliac-ut-v0.1.0-alpha.3-update.tar.xz` (759,155,660 bytes; `d7255f18...`), each with its
+  `.sha256`, packed as v0.1.0-alpha.2's (`xz -9`, owned by 0:0, plain files). The update archive's
+  `ubuntu.img` was dumped from `userdata-ut.img` with `debugfs` and is the build's (`f4dc008d...`). It
+  also holds `boot.img`, unchanged since v0.1.0-alpha.2, so that one archive serves an update from
+  either earlier release. Checked before the upload: `xz -t`, and each file unpacked from both
+  archives matched its `SHA256SUMS`.
+  After it: GitHub's digests of both uploaded archives and a fresh download of each matched.
+- The kernel fork's release `v0.1.0-alpha.3` (pre-release, tag on `101ab54c2109`, the same commit as
+  `v0.1.0-alpha.2`), with the same configuration attached.
+- This repository's release `v0.1.0-alpha.3` (pre-release, tag on `0346e9e`). Its update steps: from
+  v0.1.0-alpha.2 `ubuntu.img` alone and `sudo reboot`; from v0.1.0-alpha.1 also `boot.img`, flashed
+  before the phone starts again. It says that this release image has not been booted yet.
+- `INSTALL.md` at the tag still names v0.1.0-alpha.2 in its first line, and the README's status
+  line too; both name v0.1.0-alpha.3 since, after the tag. The update steps in `INSTALL.md` at the tag
+  are already the ones for an update archive.

@@ -4,7 +4,7 @@ A port of [Ubuntu Touch](https://ubports.com/) 24.04-2.x to the OnePlus Ace 5 (c
 model PKG110, Snapdragon 8 Gen 3 / SM8650), on Halium 16 with crDroid 12.12's Android 16 vendor
 partitions.
 
-**Status: second public alpha, v0.1.0-alpha.2 (December 2026).** The phone is used daily by its
+**Status: third public alpha, v0.1.0-alpha.3 (December 2026).** The phone is used daily by its
 maintainer, and calls, mobile data, Wi-Fi, Bluetooth, cameras, fingerprint unlock and suspend work.
 Expect rough edges, and read [Known limitations](#known-limitations) before installing.
 

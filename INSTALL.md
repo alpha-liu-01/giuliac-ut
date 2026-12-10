@@ -1,6 +1,6 @@
 # Installing Ubuntu Touch on the OnePlus Ace 5 (giuliac)
 
-Last updated 2026-12-09, for the second public alpha (v0.1.0-alpha.2).
+Last updated 2026-12-09, for the third public alpha (v0.1.0-alpha.3).
 
 > **This erases everything on the phone.** Back up your photos, messages and files first. Installing
 > an alpha release of an unofficial port carries some risk: follow the steps in order, and stop if a
