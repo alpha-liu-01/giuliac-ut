@@ -318,8 +318,9 @@ W3); Bluetooth and NFC stay Ubuntu Touch's, off in Waydroid's Android; sound out
 Touch's media volume, and the network on Wi-Fi and mobile data (W2); deep sleep with Waydroid running,
 sensors, Qualcomm's hardware video codecs in the container, and location from Ubuntu Touch's GPS
 through a GNSS bridge on the host (W6); 120 Hz, rotation, the cutout (W4); both cameras, video
-up to 60 fps, shared with Ubuntu Touch's camera one at a time (W5). Next: an optional install
-(W7) and sharing (W8). Found on the way, for stage 4's audio: PulseAudio hosts a vendor binder
+up to 60 fps, shared with Ubuntu Touch's camera one at a time (W5); an install with one
+`waydroid init` command from OTA channels (`tools/waydroid/make-ota.sh`, `INSTALL.md`), to be
+published with v0.1.0-alpha.4 (W7). Next: sharing (W8). Found on the way, for stage 4's audio: PulseAudio hosts a vendor binder
 service it never answers, which hangs `service list` and leaves the health HAL's updates unread.
 
 ### Later: the Nothing Phone (3)

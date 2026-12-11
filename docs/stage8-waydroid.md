@@ -997,6 +997,72 @@ Build 17 (log `waydroid-23.2-build17.log`):
 W5 is done: no switching service is needed (unlike felix's), as long as one side uses the camera at
 a time.
 
+## W7: an install without a wrapper (2026-12-10)
+
+The plan was a pre-installed image folder in the root filesystem. Waydroid has a better way in:
+`waydroid init -c SYSTEM_CHANNEL -v VENDOR_CHANNEL` downloads images from OTA channels itself, the
+way Waydroid's own servers and installer apps work, with no image folder and no root filesystem
+change (`ubuntu.img` would otherwise grow by about 1.3 GB). Read in the installed tools
+(`helpers/images.py`, `actions/initializer.py`):
+
+- Waydroid fetches `<system channel>/lineage/waydroid_<arch>/VANILLA.json` and
+  `<vendor channel>/waydroid_<arch>/HALIUM_16.json`, each
+  `{"response": [{"datetime", "filename", "id", "romtype", "size", "url", "version"}]}`; it
+  downloads the zip at `url`, checks its SHA-256 against `id`, and unpacks it into
+  `/var/lib/waydroid/images`. `waydroid upgrade` takes a newer `datetime` as an update.
+- `<arch>` is `arm64_only` on this phone: Waydroid detects that the CPU cannot run 32-bit code
+  (`helpers/arch.py`), as the images are built (`waydroid_arm64_only`).
+- A forced `init` (`-f`) on an initialized phone rewrites `waydroid.cfg` and the images, stops and
+  starts a running container, and leaves Android's data (`~/.local/share/waydroid`) alone.
+
+`tools/waydroid/make-ota.sh BASE_URL [ZIP_URL_BASE]` turns `out/waydroid-images/` into the two zips
+(`lineage-23.2-<date>-giuliac-system.zip` and `-vendor.zip`, the image at the zip's root) and the
+two JSON files, in `out/waydroid-ota/`; the date is the images' build time, so a rebuild is an
+update. For build 17: the system zip 979,331,494 bytes (`08d364a9...`), the vendor zip 44,521,222
+bytes (`b1049571...`), under GitHub's 2 GB limit for a release file.
+
+The test (the maintainer's OK): the computer served `out/waydroid-ota/` over the USB network
+(`python3 -m http.server`, bound to its USB address only), and the phone ran the user's command,
+`sudo waydroid init -f -c http://10.15.19.13:8765/system -v http://10.15.19.13:8765/vendor`. In
+60 s it detected `arm64_only`, stopped the running container, downloaded and validated both zips,
+unpacked them, and started the container again; `waydroid.cfg` then names both channels, the
+images are byte for byte build 17, Android booted in about 10 seconds, and the GNSS bridge
+registered. `sudo waydroid upgrade` then read both channels, downloaded nothing, and restarted
+the container (it restarts it even with nothing new, and with it the host's camera provider).
+
+Publishing, the maintainer's step, with the release that first ships the GNSS bridge (its images
+need the bridge to boot):
+
+1. `sh tools/waydroid/make-ota.sh https://raw.githubusercontent.com/alpha-liu-01/giuliac-ut/main/waydroid/ota https://github.com/alpha-liu-01/giuliac-ut/releases/download/<tag>`
+2. The two zips from `out/waydroid-ota/zips/` attached to that release.
+3. The two JSON files copied to `waydroid/ota/system/lineage/waydroid_arm64_only/VANILLA.json` and
+   `waydroid/ota/vendor/waydroid_arm64_only/HALIUM_16.json` in the repository and pushed.
+
+`INSTALL.md` has the user's section ("Android apps (Waydroid)", for v0.1.0-alpha.4): the command,
+the release it needs, and what differs from Android on its own phone.
+
+The test phone's `waydroid.cfg` still names the test server; `waydroid upgrade` fails there until
+it is set up again with the published channels.
+
+### Waydroid Helper, and stopping Waydroid
+
+The maintainer installed Waydroid Helper (OpenStore, `waydroidhelper.aaronhafer` 3.4.0, an
+unconfined click) and asked whether it helps here. Read on the phone:
+
+- Its installer runs `sudo waydroid init` with Waydroid's official channels, or, when the official
+  vendor channel has no `HALIUM_14` entry, Volla's Android 16 images. Neither starts on this phone
+  (no 32-bit ARM, none of the port's changes); on an initialized Waydroid it changes nothing
+  ("Already initialized"). Its uninstaller stops `waydroid-container` and deletes
+  `/var/lib/waydroid/*`, which is right for this port too.
+- Its useful parts: a "Waydroid Stop" entry in the app list (`waydroid session stop`), and showing
+  or hiding Android apps' entries.
+- Its check for Android 16 support reads `/usr/lib/waydroid/tools/helpers/lxc.py` for `vintf`
+  (UBports' package has it).
+
+Nothing in Ubuntu Touch's interface stops Waydroid: closing its window from the app switcher leaves
+the session running (seen in W5). `waydroid session stop` stops it; Waydroid Helper's entry is that
+command. The new `INSTALL.md` section says so.
+
 ## Status and next steps (2026-12-10)
 
 Working, on the phone, from the images `build.sh` makes (no file of the system image changed, no
@@ -1025,7 +1091,6 @@ Known problems, not yet looked at:
 | Problem | Seen | Weight |
 | --- | --- | --- |
 | `service list` and plain `dumpsys` hang in the phone's own Android container: PulseAudio hosts the vendor's Bluetooth audio service but reads no binder calls | always, with or without Waydroid | debug tools only so far; the health HAL's updates to PulseAudio pile up (a stage 4 audio item) |
-| `waydroid init` needs the wrapper in `/tmp` (no `waydroid-extra` image folder) | every new install | blocks a user install (W7) |
 | `show-full-ui` logs `Failed with code: -1` twice (the status bar hack, refused) | every start | log noise only |
 | `id.waydro.server.WayDroidService` fails to load at boot | every boot | upstream's, harmless |
 | The host's camera provider aborts at each `waydroid session stop` | every stop | Ubuntu Touch's camera recovers in 3 s; one in use at that moment is cut off |
@@ -1041,11 +1106,8 @@ The next steps, in this order, each ending with a dated section:
    Left: a night's battery measure with Waydroid installed.
 4. **W4, display.** Done the same day (the W4 section above); both bars kept.
 5. **W5, camera.** Done the same day (the W5 section above).
-6. **W7, an optional install.** A folder of the root file system as Waydroid's pre-installed image
-   path (for example `/usr/share/waydroid-extra/images` linked to `/var/lib/waydroid/images`), so
-   that `waydroid init` and the container service need no wrapper; a script that downloads, checks
-   and installs the images; a section in `INSTALL.md`; the images published next to a release.
-   Changes the root file system, so it comes with a release.
+6. **W7, an optional install.** Done the same day (the W7 section above): OTA channels, tested
+   over the USB network; publishing them with v0.1.0-alpha.4 is the maintainer's step.
 7. **W8, sharing.** Candidates so far:
    - Waydroid's vendor tree and device tree: `lineage-sdk/0001` (the window without a frame),
      `device_waydroid_waydroid/0001` (gralloc4 hosts, host IR and vibrator), `0002` (Bluetooth and
@@ -1062,6 +1124,7 @@ The next steps, in this order, each ending with a dated section:
      port, next to `waydroid-sensors`; python3-gbinder's three faults (null objects, negative
      numbers, death notifications).
    - UBports' `waydroid` package: call `showFullUI()`/`showApp()` instead of the status bar hack;
+     a "Stop Waydroid" entry of its own, as Waydroid Helper adds;
      declare the AIDL allocator on gralloc4 hosts (then our switch goes off); a writable pre-installed
      image path on Ubuntu Touch.
 

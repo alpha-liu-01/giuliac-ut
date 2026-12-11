@@ -1,6 +1,7 @@
 # Installing Ubuntu Touch on the OnePlus Ace 5 (giuliac)
 
-Last updated 2026-12-09, for the third public alpha (v0.1.0-alpha.3).
+Last updated 2026-12-10, for the third public alpha (v0.1.0-alpha.3); the Waydroid section is
+for the next one, v0.1.0-alpha.4.
 
 > **This erases everything on the phone.** Back up your photos, messages and files first. Installing
 > an alpha release of an unofficial port carries some risk: follow the steps in order, and stop if a
@@ -133,6 +134,43 @@ For ssh over Wi-Fi (key login only; passwords are refused), put your public key 
 `chmod 600 ~/.ssh/authorized_keys` (sshd ignores a key that others could change), then run
 `sudo systemctl enable --now ssh` on the phone. It then listens on every network the phone is on;
 `sudo systemctl disable --now ssh` turns it off again.
+
+## Android apps (Waydroid)
+
+Waydroid runs Android 16 (LineageOS 23.2, without Google's apps) in a window next to Ubuntu
+Touch's apps, for things Ubuntu Touch has no app for, such as navigation and video streaming. It
+needs **release v0.1.0-alpha.4 or later**: Android takes its location from Ubuntu Touch through a
+helper that earlier releases do not have, and without it Android stays on its boot animation.
+
+Use this port's Android images. The images on Waydroid's own servers, which installer apps such as
+Waydroid Helper download, do not start on this phone: its processor runs no 32-bit code, and those
+images need it.
+
+To install, in a terminal on the phone (the Terminal app, or `adb shell` as above), with about
+3 GB free (the download is about 1 GB):
+
+```sh
+sudo waydroid init -c https://raw.githubusercontent.com/alpha-liu-01/giuliac-ut/main/waydroid/ota/system -v https://raw.githubusercontent.com/alpha-liu-01/giuliac-ut/main/waydroid/ota/vendor
+```
+
+Then open **Waydroid** from the app list. The first start takes about a minute and ends in
+LineageOS's setup. Android's apps appear in the app list too.
+
+What to know:
+
+- **Sound:** Ubuntu Touch's volume controls Android's sound; Android's own volume is fixed at full.
+- **Location** comes from Ubuntu Touch's GPS. With location off in Ubuntu Touch, Android gets none.
+- **Bluetooth and NFC** stay Ubuntu Touch's; Android has neither.
+- **Camera:** one app at a time, Ubuntu Touch's or Android's; the one opened last gets it.
+- **Alarms** set in Android do not wake the phone from sleep.
+- **Closing Waydroid's window** leaves Android running in the background; it does not keep the
+  phone from sleeping. To stop it: `waydroid session stop` (if Ubuntu Touch's camera is in use at
+  that moment, it loses the camera for a few seconds).
+- **Updates:** `sudo waydroid upgrade` downloads newer images when there are any, and restarts
+  Android.
+- **Removing it:** `sudo systemctl stop waydroid-container`, then
+  `sudo sh -c 'rm -r /var/lib/waydroid/*'` (the images and settings; the folder itself is a mount
+  point and stays) and, to delete Android's apps and data too, `rm -r ~/.local/share/waydroid`.
 
 ## If the phone does not start
 
