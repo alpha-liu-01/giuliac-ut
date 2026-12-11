@@ -242,7 +242,7 @@ The synced tree: LineageOS 23.2 at the 2026-12 security patch (manifest `34807ee
 
 The first `build` run stopped in Waydroid's patch script (25 s; log `waydroid-23.2-build.log`): every
 patch applied except `system/core` 0020, "ashmem: Fallback to old method for checking memfd when
-EPERM" (SupeChicken666, 2026-03-01). The 2026-12 security update (b/498720726) added a seals check to
+EPERM" (SupeChicken666, 2026-03-01). A security fix (b/498720726; corrected on 2026-12-10, it came with LineageOS's merge of 2026-08-19, not the December update) added a seals check to
 `is_memfd_fd()` in `libcutils/ashmem-dev.cpp`, right after the `readlink` that patch changes, so its
 context no longer matched.
 
@@ -1063,6 +1063,212 @@ Nothing in Ubuntu Touch's interface stops Waydroid: closing its window from the 
 the session running (seen in W5). `waydroid session stop` stops it; Waydroid Helper's entry is that
 command. The new `INSTALL.md` section says so.
 
+### Files between Ubuntu Touch, Android and a computer (2026-12-10)
+
+The maintainer asked how Android's files are reached from Ubuntu Touch or a computer.
+
+Android's shared storage (DCIM, Download, Pictures and the rest) is a plain folder on the host,
+`~/.local/share/waydroid/data/media/0`, the only host folder Waydroid 1.6.3 mounts into the
+container (`helpers/lxc.py`, `generate_session_lxc_config`). Android's users own it (the media
+provider's uid 10096 and the group `media_rw`, 1023, modes 2770), so `phablet` stops at
+`data/media` with "Permission denied"; root reads it. A file copied in as root would need
+Android's owners set by hand, and Android's media index would not know it. Nothing shows Android's
+photos in Ubuntu Touch's Gallery or over MTP. MTP is Ubuntu Touch's: the USB gadget is the host's,
+and the container has no USB function.
+
+`adb` does both directions properly. Waydroid sets `ro.adb.secure=1`, so Android asks to accept
+each key; `waydroid adb connect` runs the host's `adb` (Ubuntu Touch ships `/usr/bin/adb`) against
+the container's address from the DHCP leases, 192.168.240.112. Tested with USB debugging turned on
+in Android's developer options:
+
+- **On the phone:** `waydroid adb connect`, the key accepted in Android's window, then a 1 MiB
+  random file pushed from the phone's `/tmp` to `/sdcard/Download/` and pulled back: the same
+  SHA-256 at all three places. The pushed file is owned by the media provider and `media_rw`, and
+  the media index lists it (`relative_path=Download/`, owner `com.android.shell`), since `adb push`
+  to `/sdcard` goes through Android's storage layer.
+- **From the computer, without ssh:** the container's address exists only inside the phone, and
+  `adb forward` reaches only the far side's own localhost, so two forwards in a chain:
+  on the phone `adb -s 192.168.240.112:5555 forward tcp:5556 tcp:5555` (the phone's localhost to
+  Android's adbd), on the computer `adb forward tcp:5557 tcp:5556`, then
+  `adb connect localhost:5557`. Android asked once more, for the computer's key. Then: the file
+  above pulled to the computer (same SHA-256), a 20 MiB file pushed (same SHA-256, about
+  28 MB/s), `logcat` read. The phone's adb server has to keep running for the chain.
+
+Test files, forwards and connections were removed afterwards; the phone keeps its adb key in
+`~/.android` (adb's own place, made by the first connect). A shared folder (a bind mount of an
+Ubuntu Touch folder into Android's storage, as Waydroid's documentation suggests) was not tried:
+Android writes with its own owners, and its media index does not see changes made underneath it.
+
+## W8: sharing, the inventory (2026-12-10)
+
+As stage 7 did for Ubuntu Touch's own components: each change, who else it helps, where it belongs,
+and what upstream has. Nothing sent yet.
+
+### How it was checked
+
+- Waydroid's three Android 16 repositories (`waydroid/android_device_waydroid_waydroid`,
+  `android_hardware_waydroid`, `android_vendor_waydroid`, branch `dev/lineage-23.2`) cloned again:
+  their heads are still the bases this port's tree was synced at (device `3d278f5` of 2026-11-06,
+  hardware `2341e57` of 2026-12-04, vendor `d671dd1` of 2026-11-30), so every patch applies as it
+  is. Same for `WayDroid-ATV/android_external_minigbm` (`lineage-23.2`, `9b85c0b` of 2026-05-19).
+- Who works there: since August, all of the device tree's commits and nearly all of the hardware
+  and vendor ones are TheKit's, pushed directly. Outside pull requests go to `lineage-20`
+  (Android 13), and are merged there by Waydroid's maintainers.
+- Open pull requests and UBports' merge requests read with `gh` and `glab`; python-gbinder's
+  source read at its head (`86b8feb`, 1.3.1).
+
+### What the check found
+
+1. **Waydroid's `system/core` 0020 (ashmem) no longer applies** to LineageOS 23.2 since
+   "ashmem: Only handle size-sealed memfds" (b/498720726, LineageOS `833a078`, merged
+   2026-08-19; not the December update, as W3 said), and `apply-waydroid-patches` stops there (W3, our first build
+   run). Nobody can build `dev/lineage-23.2` against current LineageOS without a fix. Our rebase
+   (`tools/waydroid/patches/base-patches-36/system/core/0020`) keeps the new seals check. The most
+   urgent item, and useful to everyone.
+2. **The playback buffer fix is already offered.** `android_hardware_waydroid` PR #91 (Sebby37,
+   to `lineage-20`, open, reviewed) makes the same change as `hardware_waydroid/0002`, and also
+   scales the period with the sample rate (since #80, Android 13 opens up to 192 kHz). Our part:
+   a test report there (the pops on a phone's PulseAudio, gone with the 4-period buffer), and a
+   word that `dev/lineage-23.2` needs it too.
+3. **Codec2 overlaps, without conflict.** TheKit passes a host's **AIDL** Codec2 stores through
+   (`android_vendor_waydroid` `535c33d`, 2026-11-07; UBports' `waydroid` package MR !38, open).
+   Qualcomm's store is still **HIDL** on Android 16 hosts, which that cannot reach; our
+   `device_waydroid_waydroid/0005` runs the host's Qualcomm service inside the container instead.
+   The two cover different hosts.
+4. **GPS overlaps, from another source.** Device PR #13 and hardware PR #67 (ayasa520, to
+   `lineage-20`, open since 2025-10, no review) add a HIDL 1.0 GNSS HAL reading NMEA from a serial
+   port. Ours (0006 and the bridge) serves AIDL `IGnss` from the host's location service. No
+   conflict either.
+5. **A fixed volume overlaps a default.** Device PR #17 (supechicken, `lineage-20`) sets Android's
+   default volume to its maximum; our 0003 fixes it there (with the media role, the host's volume
+   is the only one).
+6. **python-gbinder's faults are not fixed upstream** (`erfanoabdi/gbinder-python`, 1.3.1, the
+   version UBports packages): `append_local_object(None)` dereferences a null pointer (Cython lets
+   `None` through a typed argument), `append_int32` takes `unsigned int`, and callbacks get a
+   `void*` to a Python object it does not keep alive. That last one is issue #22 (open,
+   2026-11), and is likely what our death handlers hit (a callback on an object of the wrong kind).
+7. **UBports' `waydroid` package** has 13 patches, and MR !39 (TheKit, open): a
+   `waydroid-session.service` user unit that the app entries start, so closing the launcher no
+   longer stops Waydroid. Nothing there yet stops a session from the shell (W7).
+
+### The inventory
+
+| Change | In this port | Upstream (branch) | Who else | Size |
+| --- | --- | --- | --- | --- |
+| ashmem 0020, rebased on the memfd seals check (b/498720726) | `base-patches-36/system/core/0020` | `android_vendor_waydroid` (`dev/lineage-23.2`), replacing its 0020 | everyone building Android 16 images | 15 |
+| Host gralloc4 (an AIDL allocator) and host AIDL HALs: IR emitter, vibrator | device 0001, `vendor_extra/0001` | device and vendor (`dev/lineage-23.2`) | hosts with gralloc4 and those HALs (most Android 13 and later phones) | 64, 3 |
+| Bluetooth and NFC left to the host, Settings without Bluetooth | device 0002, `frameworks_base/0001`, `packages_apps_Settings/0001` | device; the two as `base-patches-36` patches in vendor | every Ubuntu Touch and Droidian host, where the host owns Bluetooth | 62, 15, 8 |
+| A PulseAudio media role, a fixed Android volume | device 0003, `hardware_waydroid/0001` | device, hardware | hosts that set volume by role (Lomiri) | 18, 9 |
+| PulseAudio streams kept over underruns | device 0004 | device | any PulseAudio host (the volume reset) | 13 |
+| The playback buffer | `hardware_waydroid/0002` | hardware: PR #91 has it (`lineage-20`) | every host | 6 |
+| Qualcomm's HIDL Codec2 store in the container | device 0005 | device | Qualcomm hosts (Android 12 to 16) | 58 |
+| A GNSS HAL served by the host, and its bridge | device 0006; `waydroid-gnss-bridge.py` and its user unit | device; the bridge: UBports (the `waydroid` package, or beside `waydroid-sensors`) | every Ubuntu Touch host with GPS | 16; the bridge |
+| `show-full-ui` gets its window on a still screen | `lineage-sdk/0001` | vendor, as `base-patches-36/lineage-sdk/0026` | every host (a launcher or setup wizard left blank) | 31 |
+| The external camera provider on 64-bit-only products | `hardware_interfaces/0001` | vendor, as a `base-patches-36` patch | 64-bit-only builds (upstream added an x86 one, `19347d3`) | 4 |
+| The minigbm wrapper only with Mesa | `external_minigbm/0001` | `WayDroid-ATV/android_external_minigbm` (`lineage-23.2`) | builds without Mesa (all Halium hosts) | 4 |
+| python-gbinder: null objects, signed numbers, callback lifetimes | worked around in the bridge | `erfanoabdi/gbinder-python` (`main`); UBports packages it | anyone writing gbinder services in Python | not written |
+| `showFullUI()` instead of the status bar hack; a Stop entry; the allocator declared on gralloc4 hosts | not changed (W4, W7) | UBports' `waydroid` package | every Ubuntu Touch device | not written |
+
+The device switches are build-time options, off by default, so they change nothing for Waydroid's
+own images. Upstream may prefer some of them as runtime choices (for example, 0005 started only
+when the host has Qualcomm's service). That is a question for TheKit, not something to decide in
+a pull request.
+
+### A first order (proposal)
+
+1. **The ashmem 0020 rebase**, a pull request to `android_vendor_waydroid` `dev/lineage-23.2`:
+   small, a build fix, and needed by everyone now.
+2. **A test report on hardware PR #91**, which also asks for it on `dev/lineage-23.2`.
+3. **One issue on `android_device_waydroid_waydroid`**, to TheKit, listing the rest of the Android
+   16 changes (device 0001 to 0006, the `base-patches-36` additions, minigbm), with links to the
+   patches in this repository, and asking which he wants, as switches or at run time. A pile of
+   unasked pull requests to a branch one person pushes to directly would be harder to review.
+4. **python-gbinder**: a pull request for the three faults, built and tested against the bridge on
+   the phone first, and a comment on issue #22.
+5. **UBports' `waydroid` package**: after 3, as merge requests (the GNSS bridge's home, a Stop
+   entry, `showFullUI()`), since TheKit reviews both.
+
+### Drafts 1 to 3 (2026-12-10)
+
+Prepared at the maintainer's request, for them to read before anything is sent:
+
+- **The ashmem 0020 pull request.** A closer look changed the picture. The conflicting LineageOS
+  commit is "ashmem: Only handle size-sealed memfds" (`833a078`, merged 2026-08-19), not the
+  December update. Waydroid's exported 0020 (exported 2026-11-06) still has the context from
+  before it, so it fails on a fresh sync. WayDroid-ATV's `android_system_core` fork, from which
+  the patches are exported, has its own resolution (`d322297`), which returns
+  `has_memfd_support()` at once on EPERM and so also skips the new seals check. Ours keeps that
+  check. Checked: upstream's 0011, 0019 and our 0020 apply in order to LineageOS's current
+  `ashmem-dev.cpp` (`eb2de73`), with the same result as the file our builds compiled; upstream's
+  0020 does not apply. One commit on a local branch of `android_vendor_waydroid`, with the patch
+  message made neutral (no Change-Id); this repository's copy now has the same message (the code
+  is unchanged).
+- **A comment on hardware PR #91**: the pops and their fix on this phone, and the request for
+  `dev/lineage-23.2`.
+- **An issue to TheKit** (GitHub `NotKit`) on the device repository, listing the other changes
+  with links to the patches here, and asking which he wants, as switches or at run time.
+
+Sent the same day, at the maintainer's OK, from the maintainer's GitHub account:
+
+| What | Where |
+| --- | --- |
+| Draft pull request "base-patches-36: rebase 0020 on the memfd seals check" (one commit, `4c7e58b`, from the fork `alpha-liu-01/android_vendor_waydroid`, branch `ashmem-0020-seals-check`) | [android_vendor_waydroid#66](https://github.com/waydroid/android_vendor_waydroid/pull/66), base `dev/lineage-23.2` |
+| The test report | [a comment on android_hardware_waydroid#91](https://github.com/waydroid/android_hardware_waydroid/pull/91#issuecomment-7608681269) |
+| "Android 16 (dev/lineage-23.2): changes from an Ubuntu Touch phone port. Which would you want?" | [android_device_waydroid_waydroid#19](https://github.com/waydroid/android_device_waydroid_waydroid/issues/19) |
+
+Next, as the order above: python-gbinder (4) and UBports' `waydroid` package (5), the latter
+after TheKit's answer to #19. #66 stays a draft until the maintainer marks it ready.
+
+### python-gbinder: five fixes, tested on the phone (2026-12-10)
+
+Our earlier error messages, found again in the W6 test logs, gave the causes:
+`'gbinder.Client' object has no attribute 'notify_func_callback'` (a death notification reaching
+a freed `RemoteObject` whose memory a `Client` had taken) and
+`'gbinder.ServiceManager' object has no attribute 'registration_func'` (an undeclared attribute).
+Reading the source found two more of the same kind.
+
+Five commits on gbinder-python's `main` (`86b8feb`), kept in `tools/gbinder-python/0001` to
+`0005` (the port's images do not use them; the bridges keep their workarounds until a fixed
+package exists):
+
+1. `append_int32` and `append_int64` take signed values too, and pass the bits on.
+2. `None` writes a null object (libgbinder writes a NULL object without an offset, so the kernel
+   passes it as null). `Reader.read_object()` returns `None` for a null object, as the reply and
+   request versions already did. Until then, our `qcrilam-bridge.py`'s `obj is None` check could
+   never be true: the null-object half of this fault showed up only in the test.
+3. `ServiceManager` declares `registration_func` and `add_service_func`.
+4. Death, presence and registration handlers hold a reference to their Python object until
+   removed; `remove_handlers()` no longer leaks its id array.
+5. A `LocalObject` that owns its callback clears it on deallocation
+   (`gbinder_local_object_drop()`); `drop()` no longer leaves its pointer for a second unref.
+   This covers issue #22 only partly: a transaction already on its way on another thread at
+   that moment is not covered.
+
+Built for arm64 in `tools/biometryd`'s Docker image (UBports' libgbinder 1.1.52, Cython 3.0.8,
+Python 3.12), `-Wall` without warnings, each commit on its own. Tested on the phone with the
+maintainer's OK: `tools/gbinder-python/gbtest.py` (a test service and a client, two processes,
+on Waydroid's binder, `giuliac.gbtest` registered only during the test), from the phone's
+`/tmp`, with the fixed build and with `main` built the same way:
+
+| Check | `main` | Fixed |
+| --- | --- | --- |
+| registration handler | AttributeError | called |
+| `append_int32(-7)`, `append_int64(-5)` | OverflowError | -7 and -5 arrive |
+| `append_local_object(None)` | segmentation fault | a null object arrives |
+| a transaction after the service let go of its `LocalObject` | the service segfaults (5 of 5) | status -74, the service runs on (5 of 5) |
+| a death handler on a `RemoteObject` nobody keeps | the client segfaults (5 of 5) | called (5 of 5) |
+
+Afterwards: `/tmp/gbtest` removed, no test process left, `giuliac.gbtest` not registered,
+Android booted, the GNSS bridge active and registered.
+
+Two slips on the way, neither ran anything harmful: a build command with `rm -rf` on a variable
+path (stopped by Claude Code's safety check before it ran; the builds then used new folders), and
+a `pgrep -fa` listing whose pattern matched the calling shell (it only listed). The first link
+also put the libraries before the source file, so `--as-needed` dropped libgbinder; fixed by the
+order.
+
+A draft pull request and a comment on #22 are written, not sent.
+
 ## Status and next steps (2026-12-10)
 
 Working, on the phone, from the images `build.sh` makes (no file of the system image changed, no
@@ -1082,6 +1288,7 @@ overlay file):
   (W5).
 - Waydroid's app entries in Lomiri's app drawer (`waydroid.*.desktop`), written by Waydroid's user
   monitor.
+- Files in and out of Android with `adb`, from the phone and from a computer (W7).
 
 Bluetooth and NFC are off in Waydroid's Android (build 9, the W1 leftovers section above); both
 stay Ubuntu Touch's.
@@ -1108,7 +1315,8 @@ The next steps, in this order, each ending with a dated section:
 5. **W5, camera.** Done the same day (the W5 section above).
 6. **W7, an optional install.** Done the same day (the W7 section above): OTA channels, tested
    over the USB network; publishing them with v0.1.0-alpha.4 is the maintainer's step.
-7. **W8, sharing.** Candidates so far:
+7. **W8, sharing.** The inventory and a first order: the W8 section above (2026-12-10). The
+   candidates as first listed:
    - Waydroid's vendor tree and device tree: `lineage-sdk/0001` (the window without a frame),
      `device_waydroid_waydroid/0001` (gralloc4 hosts, host IR and vibrator), `0002` (Bluetooth and
      NFC left to the host), `0003` (a fixed volume, a PulseAudio media role), `0004` (underruns),
@@ -1116,7 +1324,7 @@ The next steps, in this order, each ending with a dated section:
      GNSS HAL from the host),
      `hardware_waydroid/0001` (the media role) and `0002` (the playback buffer, a plain bug fix),
      `vendor_extra/0001` (`hostaidls.conf`), the rebased `system/core` 0020 (ashmem, after the
-     December 2026 security update).
+     memfd seals check of 2026-08-19).
    - AOSP or Waydroid: `hardware_interfaces/0001` (`prefer32`, 64-bit only products);
      `external_minigbm/0001` (the Mesa wrapper without Mesa); `frameworks_base/0001` and
      `packages_apps_Settings/0001` (media output and the Sound page without Bluetooth).

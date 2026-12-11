@@ -166,6 +166,20 @@ What to know:
 - **Closing Waydroid's window** leaves Android running in the background; it does not keep the
   phone from sleeping. To stop it: `waydroid session stop` (if Ubuntu Touch's camera is in use at
   that moment, it loses the camera for a few seconds).
+- **Files:** Android's storage is not shown in Ubuntu Touch's apps or over MTP. Copy files in and
+  out with `adb`: in Android, turn on Settings > About phone > Build number (tap it seven times),
+  then System > Developer options > USB debugging. On the phone, run `waydroid adb connect` and
+  tap **Allow** in Android's window. Then, for example:
+
+  ```sh
+  adb -s 192.168.240.112:5555 push ~/Music/song.mp3 /sdcard/Music/
+  adb -s 192.168.240.112:5555 pull /sdcard/DCIM/Camera ~/Pictures/
+  ```
+
+  From a computer, with Ubuntu Touch's developer mode on and the phone connected as above: on the
+  phone `adb -s 192.168.240.112:5555 forward tcp:5556 tcp:5555`, then on the computer
+  `adb forward tcp:5557 tcp:5556` and `adb connect localhost:5557` (Android asks once more, for
+  the computer). `adb -s localhost:5557` then pushes, pulls and installs apps.
 - **Updates:** `sudo waydroid upgrade` downloads newer images when there are any, and restarts
   Android.
 - **Removing it:** `sudo systemctl stop waydroid-container`, then
