@@ -1267,7 +1267,103 @@ a `pgrep -fa` listing whose pattern matched the calling shell (it only listed). 
 also put the libraries before the source file, so `--as-needed` dropped libgbinder; fixed by the
 order.
 
-A draft pull request and a comment on #22 are written, not sent.
+Sent on 2026-12-11. `erfanoabdi/gbinder-python` now redirects to `waydroid/gbinder-python`, so
+both landed there:
+
+| What | Link |
+| --- | --- |
+| Draft pull request, the five commits, from the fork `alpha-liu-01/gbinder-python` | https://github.com/waydroid/gbinder-python/pull/24 |
+| Comment on issue #22 (the `LocalObject` crash), pointing at #24 and at what it does not fix | https://github.com/waydroid/gbinder-python/issues/22#issuecomment-7624303863 |
+
+## A Waydroid Helper for this port (2026-12-11)
+
+The maintainer asked for an app like Waydroid Helper that works with this port, without its
+emojis, so that Waydroid needs no terminal. Waydroid Helper (GPL-3.0, Python and QML, about 1,700
+lines) is forked as `alpha-liu-01/WaydroidHelper`, branch `giuliac`, in
+`~/Documents/GitHub/WaydroidHelper`; four commits on upstream's `1e85952` (3.4.0). Pushed on
+2026-12-11 (https://github.com/alpha-liu-01/WaydroidHelper/tree/giuliac); not published. The app id is `waydroidhelper.alphaliu01`, so it installs next to the original.
+
+### What the original does here
+
+Read from its source and on the phone:
+
+- **Install:** official or Volla images, which do not start here (W7), and a Google apps option.
+  It drives `bash` and `sudo -s` with pexpect and waits for image names in the output, so a failed
+  download leaves it waiting for good; on an installed Waydroid it says "Installation complete!"
+  although `waydroid init` did nothing ("Already initialized").
+- **Show or hide apps:** it sets `NoDisplay` in Waydroid's `waydroid.<package>.desktop`. UBports'
+  `waydroid` 1.6.3 sets `NoDisplay=true` on every app entry each time Android starts
+  (`services/user_manager.py`, `updateDesktopFile`, "Hide semi-broken per-app launchers by default
+  for now"), so a shown app is hidden again at the next start. On the phone all 13 entries were
+  hidden; the `INSTALL.md` line "Android's apps appear in the app list too" was wrong and is
+  corrected.
+- **Stop entry, uninstall:** they work here as they are.
+- Nothing to start, stop or update Android, and nothing shows whether it runs.
+
+### The fork
+
+- **Emojis:** the five main menu entries ended in an emoji and `>`; plain titles now, with
+  Lomiri's chevron (`ProgressionSlot`), also in the four translations.
+- **Ports with images of their own** (`src/port.py`): this phone is known by
+  `ro.product.device` (`OP5D2BL1`) or `/usr/libexec/giuliac`. There, the installer uses the port's
+  channels and offers no Google apps; it refuses before v0.1.0-alpha.4 (it checks for
+  `waydroid-gnss-bridge.py`). Images from Waydroid's or Volla's servers are named as ones that do
+  not start; then, or with any other source (the test server), "Switch to this port's images"
+  runs `waydroid init -f` with the port's channels. A forced init replaces the images and leaves
+  `~/.local/share/waydroid` alone (`actions/initializer.py`), so Android's apps and data stay; read
+  in the code, the switch itself is not tested.
+- **Main page:** Android's state (from `waydroid status` and `waydroid.cfg`: installed, running or
+  stopped, the images' date and source), every 4 seconds while the page is shown; Open
+  (`application:///Waydroid.desktop` through the URL dispatcher) and Stop
+  (`waydroid session stop`).
+- **Updates:** a page for `sudo waydroid upgrade`, with download progress.
+- **Android apps:** an app switched on gets an entry of its own,
+  `waydroidhelper.<package>.desktop`, copied from Waydroid's (marked `X-WaydroidHelper-Source`),
+  refreshed from it, and removed with the app. Waydroid only rewrites and cleans up
+  `waydroid.*.desktop`.
+- **Root commands:** `sudo -S` on the command itself, in a thread of their own, ending with its
+  exit status: wrong passwords, failures (Waydroid's `ERROR:` line) and "already installed" are
+  reported, and the status keeps updating meanwhile.
+- The stop entry is a switch on the main page; the help page lists commands for using Waydroid
+  (status, stop, upgrade, `adb connect`, logs) instead of `waydroid`'s options.
+
+### Tests
+
+On the PC: the app list logic against copies of the phone's entries; the root command runner
+against a fake `sudo` printing Waydroid 1.6.3's output (progress, both images, a wrong password,
+nothing new, a failure); the status on three channel setups (the test server, the port's
+channels, Waydroid's servers); `clickable build`; `qmllint` on every QML file.
+
+On the phone (the maintainer's OK of 2026-12-11; this image has no `pkcon`, so the click was
+installed with `sudo click install --user=phablet --allow-unauthenticated`). Screenshots with
+`mirscreencast`, one frame through `/run/user/32011/mir_socket`. The buttons were not tapped;
+their code was run from the shell on the phone (the installed app's `src/`), and the app was
+watched for the result:
+
+| Check | Result |
+| --- | --- |
+| The app starts | yes, after one fix: `Label.padding` is not in Lomiri.Components 1.3, and the first build quit at once (`qmllint` does not see that) |
+| Main page | Stopped, "Images of 2026-12-10, from 10.15.19.13:8765.", Open and Stop, "Switch to this port's images"; no emojis |
+| Status | 0.18 s for one check; the page went from Stopped to Running by itself |
+| Open (the URL the button opens, sent with `lomiri-url-dispatcher`) | Android started, its home screen shown |
+| Stop (`session.stop()`) | stopped in 1.2 s |
+| Calendar switched on | `waydroidhelper.org.lineageos.etar` in `lomiri-app-launch-appids`; launched from it with Android stopped, Android started and Calendar opened |
+| The next Android start | Waydroid rewrote its own Calendar entry (`NoDisplay=true`), ours stayed (`NoDisplay=false`) |
+| Stop entry | listed; launched, Android stopped within 3 s, no unit left behind |
+| Switched off again | our entries gone, Waydroid's untouched |
+| Check for updates, Android stopped, the test server down | 0.4 s, "ERROR: Failed to get system OTA channel"; `waydroid.cfg` unchanged |
+
+Found on the way: an app entry started with Android stopped becomes Android's session itself
+(`waydroid app launch` starts the session in the entry's systemd unit). Lomiri does not treat it as
+a running app (Android's window is not attached to it): `lomiri-app-stop`, which closing a card
+runs, did nothing, and in the background the process was not paused (30 s, `cgroup.freeze` 0).
+UBports' own Waydroid icon starts the session the same way. Stopping Android ends the unit.
+
+Not tested: the pages behind the menu (apps, help, updates, the installer) and the password
+prompt on screen, the switch to the port's channels (about 1 GB), and the uninstaller.
+
+Afterwards: Android stopped (as before the test), Calendar hidden, no stop entry, the app
+installed and open; `/tmp/whtest` removed.
 
 ## Status and next steps (2026-12-10)
 

@@ -12,7 +12,7 @@ Files in this repository that come from, or are based on, other projects:
 | `kernel/patches/0001`-`0008` | UBports `kernel-android-common` (branch `android14-6.1-halium`), with the original authors; `0001` and `0003` adapted to 6.1.175 | GPL-2.0 |
 | `kernel/patches/0009`, `kernel/patches/0010` | ours, on the kernel tree (`certs/extract-cert.c`; `mm/vmscan.c`) | GPL-2.0 |
 | `tools/waydroid/patches/base-patches-36/system/core/0020-ashmem-Fallback-to-old-method-for-checking-memfd-whe.patch` (SupeChicken666's patch from Waydroid's `android_vendor_waydroid`, rebased by us on AOSP's memfd seals check, b/498720726), applied by `tools/waydroid/build.sh` to Waydroid's Android images, which are not in the repository | AOSP `system/core` (`libcutils/ashmem-dev.cpp`), with Waydroid's change | Apache-2.0 |
-| `tools/gbinder-python/0001`-`0005` (for upstream, not used by the port's images) | ours, on gbinder-python, github.com/erfanoabdi/gbinder-python (`86b8feb`, 1.3.1; Erfan Abdi) (`gbinder.pyx`) | GPL-3.0 |
+| `tools/gbinder-python/0001`-`0005` (for upstream, not used by the port's images) | ours, on gbinder-python, github.com/waydroid/gbinder-python, formerly erfanoabdi/gbinder-python (`86b8feb`, 1.3.1; Erfan Abdi) (`gbinder.pyx`) | GPL-3.0 |
 | `tools/waydroid/patches/giuliac/external_minigbm/0001` | ours, on ChromiumOS `minigbm` (`gbm_mesa_driver/Android.mk`) | BSD-3-Clause |
 | `tools/waydroid/patches/giuliac/frameworks_base/0001` | ours, on AOSP `frameworks/base` (SettingsLib's `LocalMediaManager.java`, `InfoMediaManager.java`) | Apache-2.0 |
 | `tools/waydroid/patches/giuliac/hardware_waydroid/0001`, `0002` | ours, on Waydroid's `android_hardware_waydroid` (`audio/audio_hw.c`, The Android Open Source Project's) | Apache-2.0 |

@@ -154,7 +154,8 @@ sudo waydroid init -c https://raw.githubusercontent.com/alpha-liu-01/giuliac-ut/
 ```
 
 Then open **Waydroid** from the app list. The first start takes about a minute and ends in
-LineageOS's setup. Android's apps appear in the app list too.
+LineageOS's setup. Android's own apps open from Android's window; Waydroid keeps them out of
+Ubuntu Touch's app list.
 
 What to know:
 
