@@ -1281,7 +1281,8 @@ The maintainer asked for an app like Waydroid Helper that works with this port, 
 emojis, so that Waydroid needs no terminal. Waydroid Helper (GPL-3.0, Python and QML, about 1,700
 lines) is forked as `alpha-liu-01/WaydroidHelper`, branch `giuliac`, in
 `~/Documents/GitHub/WaydroidHelper`; four commits on upstream's `1e85952` (3.4.0). Pushed on
-2026-12-11 (https://github.com/alpha-liu-01/WaydroidHelper/tree/giuliac); not published. The app id is `waydroidhelper.alphaliu01`, so it installs next to the original.
+2026-12-11 (https://github.com/alpha-liu-01/WaydroidHelper/tree/giuliac); not published. The app
+id is `waydroidhelper.alphaliu01`, so it installs next to the original.
 
 ### What the original does here
 
@@ -1364,6 +1365,40 @@ prompt on screen, the switch to the port's channels (about 1 GB), and the uninst
 
 Afterwards: Android stopped (as before the test), Calendar hidden, no stop entry, the app
 installed and open; `/tmp/whtest` removed.
+
+### App entries left Android showing one app (2026-12-11)
+
+The maintainer switched F-Droid on in the helper and opened it from its entry. From F-Droid,
+Android's Home button did not lead back to Android's launcher, and the Waydroid icon seemed to
+crash at once.
+
+- **The cause.** An entry runs `waydroid app launch <package>` (`waydroid app intent` for its "App
+  Settings" action), which sets `waydroid.active_apps` to the app's package. Without
+  `persist.waydroid.multi_windows` (off here), `hardware/waydroid`'s hwcomposer then shows one
+  window for that app only (`non_compositing_single_window_mode`). Home brought Android's launcher
+  (task 9) to the front, but it had no window: F-Droid's window kept its last picture ("Frozen card
+  org.fdroid.fdroid#16"), and each touch on it moved Android's focus back to F-Droid. This is
+  likely why UBports hides the per-app entries ("semi-broken per-app launchers", above).
+- **The Waydroid icon did not crash.** Each tap ran `waydroid show-full-ui`, and the hwcomposer
+  made the full window (`creating toplevel task=0 app=Waydroid`); the two `Failed with code: -1` are
+  the status bar refresh Android refuses (W1). F-Droid was Android's top app, so the full window
+  showed the same F-Droid screen, and the tap's process ended within a second. Ten seconds later
+  the F-Droid entry was opened again, back to one app. Through Lomiri (`lomiri-app-launch
+  Waydroid`) with Android in the full window, the window stayed, 1 and 5 s after.
+- **Fixed on the phone without a change:** one `waydroid show-full-ui`, then Android's Home
+  (`input keyevent KEYCODE_HOME` in the container) showed the launcher.
+- **The fix, in the fork (3.5.1).** The helper's entries run `src/open-app.sh` (by the click's
+  `current` folder, which outlives a version) instead of `waydroid app`: it runs the same
+  `waydroid app` command, then `waydroid show-full-ui`, so the app opens on top of Android's full
+  window. With Android stopped, `waydroid app` starts and hosts the session as before, and a watcher
+  in the same unit switches to the full window once `waydroid.active_apps` names the app. The
+  helper rewrites its existing entries when it starts. Commit `da1a9b4`, pushed to the fork's
+  `giuliac` branch on 2026-12-11; not published.
+
+Tested on the phone with 3.5.1 installed: the F-Droid entry rewritten at the helper's start (both
+`Exec` lines); launched with `lomiri-app-launch` with Android running, F-Droid shown and
+`active_apps` `Waydroid`; with Android stopped, Android up in about 5 s, F-Droid's window at
+18:38:23.8, the full window at 18:38:26.3; Home then showed Android's launcher both times.
 
 ## Status and next steps (2026-12-10)
 
