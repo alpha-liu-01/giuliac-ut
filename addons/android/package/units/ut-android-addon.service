@@ -1,0 +1,15 @@
+[Unit]
+Description=Android apps addon: Waydroid with a window per app
+RequiresMountsFor=/userdata/ut-android-addon /usr/lib/waydroid
+ConditionPathExists=/userdata/ut-android-addon/bin/addon
+Before=waydroid-container.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/userdata/ut-android-addon/bin/addon start
+ExecStop=/userdata/ut-android-addon/bin/addon stop
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Switch for Android's shared storage in the home folder
+RequiresMountsFor=/home/phablet
+
+[Path]
+# Comes and goes with the switch in Waydroid Helper
+PathChanged=/home/phablet/.local/share/waydroid/shared-folder
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target

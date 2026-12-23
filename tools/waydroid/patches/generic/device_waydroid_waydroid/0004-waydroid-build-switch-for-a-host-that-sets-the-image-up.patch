@@ -1,0 +1,57 @@
+From 54bfaf73feb69e0a10d4eeccff48db73713c39bf Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:09:07 -0500
+Subject: [PATCH] waydroid: build switch for a host that sets the image up
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ BoardConfig.mk              | 3 +++
+ configs/waydroid-autoconfig | 1 +
+ device.mk                   | 9 +++++++++
+ 3 files changed, 13 insertions(+)
+ create mode 100644 configs/waydroid-autoconfig
+
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index 253a4b6..e36bbd1 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -58,9 +58,12 @@ WIFI_HIDL_UNIFIED_SUPPLICANT_SERVICE_RC_ENTRY := true
+ DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/manifest.xml
+ # The HIDL allocator 4.0: not on a host whose allocator is AIDL only, as libui waits for a
+ # declared HIDL allocator forever before it tries the AIDL one
++# (with WAYDROID_AUTOCONFIG=true it is a fragment of its own, device.mk)
+ ifneq ($(WAYDROID_HOST_QTI_GRALLOC4),true)
++ifneq ($(WAYDROID_AUTOCONFIG),true)
+ DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/manifest_allocator_hidl4.xml
+ endif
++endif
+ # The simulated Bluetooth HCI: not when Bluetooth is left to the host (device.mk)
+ ifneq ($(WAYDROID_NO_BLUETOOTH),true)
+ DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/manifest_bluetooth_hidl.xml
+diff --git a/configs/waydroid-autoconfig b/configs/waydroid-autoconfig
+new file mode 100644
+index 0000000..ffeb5c5
+--- /dev/null
++++ b/configs/waydroid-autoconfig
+@@ -0,0 +1 @@
++waydroid-autoconfig: this image expects the host to write what its vendor lends Android into the overlay
+diff --git a/device.mk b/device.mk
+index e360c98..59de1a0 100644
+--- a/device.mk
++++ b/device.mk
+@@ -94,6 +94,15 @@ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/configs/manifest_host_hidl_camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host_hidl_camera.xml
+ endif
+ 
++# With WAYDROID_AUTOCONFIG=true, one image for every phone: waydroid-autoconfig on the host writes what
++# its vendor lends into Waydroid's overlay, and looks for this file first. The HIDL allocator is
++# declared in a file of its own, which the overlay can replace.
++ifeq ($(WAYDROID_AUTOCONFIG),true)
++PRODUCT_COPY_FILES += \
++    $(LOCAL_PATH)/configs/waydroid-autoconfig:$(TARGET_COPY_OUT_VENDOR)/etc/waydroid-autoconfig \
++    $(LOCAL_PATH)/configs/manifest_allocator_hidl4.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_allocator_hidl4.xml
++endif
++
+ # Bluetooth HAL, or with WAYDROID_NO_BLUETOOTH=true none, and no Bluetooth feature: Bluetooth is
+ # then the host's alone, and Android's Bluetooth service does not start
+ ifeq ($(WAYDROID_NO_BLUETOOTH),true)

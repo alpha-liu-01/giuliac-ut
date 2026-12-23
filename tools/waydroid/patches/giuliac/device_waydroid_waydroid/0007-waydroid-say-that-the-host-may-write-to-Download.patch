@@ -1,0 +1,34 @@
+From 2db3eb7bd4c1a5c0a8f3b100d075df386d6136dc Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:24:43 -0500
+Subject: [PATCH] waydroid: say that the host may write to Download
+
+Only with MediaProvider's patch for it; the host's waydroid-share looks
+for this file and shows the folder read-only without it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ configs/waydroid-share-download | 1 +
+ device.mk                       | 1 +
+ 2 files changed, 2 insertions(+)
+ create mode 100644 configs/waydroid-share-download
+
+diff --git a/configs/waydroid-share-download b/configs/waydroid-share-download
+new file mode 100644
+index 0000000..4f0e028
+--- /dev/null
++++ b/configs/waydroid-share-download
+@@ -0,0 +1 @@
++Download is not cached by MediaProvider, so the host may write to it (giuliac-ut, waydroid-share)
+diff --git a/device.mk b/device.mk
+index 127980f..4a6ec95 100644
+--- a/device.mk
++++ b/device.mk
+@@ -60,6 +60,7 @@ PRODUCT_COPY_FILES += \
+     $(LOCAL_PATH)/manifest_waydroid.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_waydroid.xml \
+     $(LOCAL_PATH)/configs/empty_vintf.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest.disabled/empty_vintf.xml \
+     $(LOCAL_PATH)/configs/empty_vintf.xml:$(TARGET_COPY_OUT_VENDOR)/etc/vintf/manifest/manifest_host.xml \
++    $(LOCAL_PATH)/configs/waydroid-share-download:$(TARGET_COPY_OUT_VENDOR)/etc/waydroid-share-download \
+     hardware/waydroid/audio/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
+     frameworks/av/media/libeffects/data/audio_effects.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_effects.xml \
+     frameworks/av/services/audiopolicy/config/a2dp_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/a2dp_audio_policy_configuration.xml \

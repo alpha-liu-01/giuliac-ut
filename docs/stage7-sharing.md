@@ -391,3 +391,11 @@ Not done yet:
 - Marking !13 and !28 ready, together (the maintainer's call).
 - Retiring the watcher's binder (`usb-recheck.py`), once a usb-moded with !28 is in UBports'
   repository and in an image.
+
+## State on 2026-12-22
+
+UBports now labels merge requests "AI-generated Content (do not merge)": qtmir !192 and !193 and adbd
+!12 have it, the other open ones do not. ofono-binder-plugin-ext-qti !30 was merged by hand on
+2026-12-14 (`cc1011f`, on `main`). libncicore #46 is merged. What this changes for the plan is in
+[stage9-addons.md](stage9-addons.md), "Upstream, since December 2026". No new merge requests go to
+UBports from here.

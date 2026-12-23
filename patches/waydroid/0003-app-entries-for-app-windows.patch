@@ -1,0 +1,88 @@
+From f3485db1cf01e9a49ffebe529b668de499df8153 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:24:57 -0500
+Subject: [PATCH] app entries that open app windows, and show in the app list
+
+With a window per app (persist.waydroid.multi_windows) nothing in the app
+list opened Android: Waydroid hides its own entry in that mode, and
+Ubuntu Touch's package hides every app's. Show the apps' entries then,
+except Android's own versions of what the phone has. X-WayDroid-Show in
+an entry is the user's choice and is kept.
+
+Start Android through waydroid-session.service only in that mode. In one
+window for all of Android, the window closes with the program that opened
+it, so that program goes on running the session itself.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ usr/lib/waydroid/tools/actions/app_manager.py |  5 ++++-
+ .../waydroid/tools/services/user_manager.py   | 20 ++++++++++++++++---
+ 2 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/usr/lib/waydroid/tools/actions/app_manager.py b/usr/lib/waydroid/tools/actions/app_manager.py
+index a34ba3d..ce58706 100644
+--- a/usr/lib/waydroid/tools/actions/app_manager.py
++++ b/usr/lib/waydroid/tools/actions/app_manager.py
+@@ -68,7 +68,10 @@ def maybeLaunchLater(args, launchNow):
+             logging.error("Failed to unfreeze container. Trying to launch anyways...")
+         launchNow()
+     except dbus.DBusException:
+-        if tools.actions.session_manager.start_service(args):
++        # Only with a window per app: Android's single window belongs to the program that opened it
++        # and closes with it, so there that program has to stay and run the session.
++        multiwin_path = tools.config.session_defaults["waydroid_user_state"] + "/multi-windows"
++        if os.path.exists(multiwin_path) and tools.actions.session_manager.start_service(args):
+             try:
+                 tools.helpers.ipc.DBusSessionService()
+                 launchNow()
+diff --git a/usr/lib/waydroid/tools/services/user_manager.py b/usr/lib/waydroid/tools/services/user_manager.py
+index 46bc3ed..2204fd4 100644
+--- a/usr/lib/waydroid/tools/services/user_manager.py
++++ b/usr/lib/waydroid/tools/services/user_manager.py
+@@ -55,13 +55,16 @@ def start(args, session, unlocked_cb=None):
+         "com.android.email",
+         "com.android.gallery3d",
+         "com.android.inputmethod.latin",
++        "com.android.privatespace",
+         "com.android.settings",
+         "com.google.android.gms",
+         "org.lineageos.aperture",
+         "org.lineageos.eleven",
+         "org.lineageos.etar",
++        "org.lineageos.glimpse",
+         "org.lineageos.jelly",
+-        "org.lineageos.recorder"
++        "org.lineageos.recorder",
++        "org.lineageos.twelve"
+     ]
+ 
+     def prepend_list(old_list, new_list):
+@@ -152,8 +155,13 @@ def start(args, session, unlocked_cb=None):
+         # Android turns its picture by itself, inside a window that has to stay upright.
+         desktop_file.set_string("Desktop Entry", "X-Lomiri-Supported-Orientations",
+                                 "portrait,landscape,invertedLandscape" if multiwin else "portrait")
+-        # Hide semi-broken per-app launchers by default for now
+-        desktop_file.set_boolean("Desktop Entry", "NoDisplay", True)
++        # With a window per app the entries are how apps are opened: show them, except Android's own
++        # versions of what the phone has already. X-WayDroid-Show (true or false) is the user's
++        # choice for this app. In one window for all of Android they stay hidden, as before.
++        shown = packageName not in system_apps
++        with suppress(GLib.GError):
++            shown = desktop_file.get_boolean("Desktop Entry", "X-WayDroid-Show")
++        desktop_file.set_boolean("Desktop Entry", "NoDisplay", not (multiwin and shown))
+         glib_key_file_prepend_string_list(desktop_file, "Desktop Entry", "Actions", ["app-settings"])
+         if packageName in system_apps and not glib_key_file_has_value(desktop_file, "Desktop Entry", "NoDisplay"):
+             desktop_file.set_boolean("Desktop Entry", "NoDisplay", True)
+@@ -185,6 +193,12 @@ def start(args, session, unlocked_cb=None):
+                     existing.unlink()
+ 
+             makeWaydroidDesktopFile(str(apps_dir), multiwin)
++            # Read when Android is off and its properties cannot be (tools.actions.app_manager)
++            multiwin_path = waydroid_user_state_dir / "multi-windows"
++            if multiwin:
++                multiwin_path.touch()
++            else:
++                multiwin_path.unlink(missing_ok=True)
+         if unlocked_cb:
+             unlocked_cb()
+ 

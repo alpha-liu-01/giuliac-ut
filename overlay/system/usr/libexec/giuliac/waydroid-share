@@ -1,0 +1,224 @@
+#!/usr/bin/python3 -I
+# Android's shared storage in the user's home folder (giuliac-ut, docs/stage9-addons.md).
+#
+# While ~/.local/share/waydroid/shared-folder exists, ~/Android shows Waydroid's Download, DCIM and
+# the rest. The files belong to Android's media user, so this is an idmapped mount: a second view of
+# the folder in which that user and the phone's trade places. Android sees the phone's files as its
+# own. Needs Linux 5.12.
+#
+# Android keeps what it has read of a file and does not notice changes made here, so its next write
+# can undo them. So everything is read-only here. Download can be written only with an Android image
+# that keeps it out of that cache and has no write-back cache; such an image has the file UNCACHED.
+# It can be seen only while Android's file systems are mounted, so this also runs when they are.
+#
+# Run by waydroid-share.service, as root, at boot and when the file comes or goes.
+#
+# Everything below the user's home is opened without following symbolic links, since the user can
+# put one anywhere there.
+import ctypes
+import os
+import pwd
+import signal
+import stat
+import struct
+import sys
+import time
+
+USER = pwd.getpwnam("phablet")
+MEDIA = 1023  # AID_MEDIA_RW
+STATE = ".local/share/waydroid"
+SOURCE = STATE + "/data/media/0"
+SWITCH = STATE + "/shared-folder"
+NAME = "Android"
+WRITABLE = "Download"
+ANDROID = "/var/lib/waydroid/rootfs/vendor/etc"
+UNCACHED = ANDROID + "/waydroid-share-download"
+TARGET = os.path.join(USER.pw_dir, NAME)
+
+# The same numbers on every architecture
+SYS_open_tree, SYS_move_mount, SYS_mount_setattr = 428, 429, 442
+AT_EMPTY_PATH, OPEN_TREE_CLONE = 0x1000, 1
+MOVE_MOUNT_F_EMPTY_PATH, MOVE_MOUNT_T_EMPTY_PATH = 0x4, 0x40
+MOUNT_ATTR_RDONLY = 0x1
+MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_IDMAP = 0x2, 0x4, 0x8, 0x100000
+MNT_DETACH, UMOUNT_NOFOLLOW = 2, 8
+MS_PRIVATE = 1 << 18
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def check(result, what):
+    if result < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, "%s: %s" % (what, os.strerror(e)))
+    return result
+
+
+def syscall(what, number, *args):
+    return check(libc.syscall(ctypes.c_long(number), *args), what)
+
+
+def open_dir(path, base):
+    """A folder below base, no link followed on the way."""
+    fd = os.dup(base)
+    for part in path.split("/"):
+        try:
+            fd, old = os.open(part, DIR, dir_fd=fd), fd
+        except OSError:
+            os.close(fd)
+            raise
+        os.close(old)
+    return fd
+
+
+def mounted(path=TARGET):
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+        return any(line.split()[4] == path for line in f)
+
+
+def user_namespace():
+    """A user namespace with the translation: the media user and the phone's trade places, everyone
+    else stays. Linux refuses writes to files of owners that are missing here, so all are listed."""
+    a, b, end = MEDIA, USER.pw_uid, 0xffffffff
+    ids = "0 0 %d\n%d %d 1\n%d %d %d\n%d %d 1\n%d %d %d\n" % (
+        a, a, b, a + 1, a + 1, b - a - 1, b, a, b + 1, b + 1, end - b - 1)
+    ready, wait = os.pipe(), os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(wait[1])
+            os.unshare(os.CLONE_NEWUSER)
+            os.write(ready[1], b"1")
+            os.read(wait[0], 1)
+        finally:
+            os._exit(0)
+    try:
+        os.close(ready[1])
+        if os.read(ready[0], 1) != b"1":
+            raise OSError("no user namespace")
+        for name in ("uid_map", "gid_map"):
+            with open("/proc/%d/%s" % (pid, name), "w") as f:
+                f.write(ids)
+        return os.open("/proc/%d/ns/user" % pid, os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        for fd in (ready[0], wait[0], wait[1]):
+            os.close(fd)
+
+
+# Owner and group may do everything, others nothing. Without it, what the phone's programs create
+# is read-only for Android's apps. New folders inherit it.
+ACL = struct.pack("<I", 2) + b"".join(
+    struct.pack("<HHI", tag, perm, 0xffffffff) for tag, perm in ((0x01, 7), (0x04, 7), (0x20, 0)))
+
+
+def add_rule(fd):
+    """Give a folder of Android's and those in it the default ACL, once."""
+    st = os.fstat(fd)
+    if st.st_gid != MEDIA or not st.st_mode & stat.S_IWGRP:
+        return
+    if "system.posix_acl_default" not in os.listxattr(fd):
+        os.setxattr(fd, "system.posix_acl_default", ACL)
+    with os.scandir(fd) as entries:
+        names = [e.name for e in entries if e.is_dir(follow_symlinks=False)]
+    for name in names:
+        try:
+            sub = os.open(name, DIR, dir_fd=fd)
+        except OSError:
+            continue  # gone or replaced since
+        try:
+            add_rule(sub)
+        finally:
+            os.close(sub)
+
+
+def show(source, target, userns, flags=0):
+    """Mount the folder source on the folder target, with the owners translated."""
+    tree = syscall("open_tree", SYS_open_tree, source, b"",
+                   ctypes.c_uint(OPEN_TREE_CLONE | os.O_CLOEXEC | AT_EMPTY_PATH))
+    # struct mount_attr: set, clear, propagation, user namespace. Private, because a copy of a
+    # shared mount goes on sharing with it: what is mounted in ~/Android would then also cover
+    # Android's own folder.
+    attr = struct.pack("<QQQQ", flags | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC
+                       | MOUNT_ATTR_IDMAP, 0, MS_PRIVATE, userns)
+    syscall("mount_setattr", SYS_mount_setattr, tree, b"", ctypes.c_uint(AT_EMPTY_PATH), attr,
+            ctypes.c_size_t(len(attr)))
+    syscall("move_mount", SYS_move_mount, tree, b"", target, b"",
+            ctypes.c_uint(MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH))
+
+
+def turn_on(home):
+    source = open_dir(SOURCE, home)
+    if os.fstat(source).st_uid != MEDIA:
+        raise OSError("%s is not Android's" % SOURCE)
+    try:
+        os.mkdir(NAME, 0o755, dir_fd=home)
+        os.chown(NAME, USER.pw_uid, USER.pw_gid, dir_fd=home, follow_symlinks=False)
+    except FileExistsError:
+        pass
+    target = os.open(NAME, DIR, dir_fd=home)
+    if os.fstat(target).st_uid != USER.pw_uid or os.listdir(target):
+        raise OSError("%s has files of its own; move them first" % TARGET)
+    show(source, target, user_namespace(), MOUNT_ATTR_RDONLY)
+
+
+def set_writable(home, on):
+    if on:
+        folder = open_dir(SOURCE + "/" + WRITABLE, home)
+        add_rule(folder)
+        show(folder, open_dir(NAME + "/" + WRITABLE, home), user_namespace())
+    else:
+        check(libc.umount2((TARGET + "/" + WRITABLE).encode(), MNT_DETACH | UMOUNT_NOFOLLOW), "umount")
+    print("%s/%s: %s" % (TARGET, WRITABLE, "writable" if on else "read-only"))
+
+
+def turn_off(home):
+    # Programs that still have a file open keep it; the folder is gone for everyone else
+    check(libc.umount2(TARGET.encode(), MNT_DETACH | UMOUNT_NOFOLLOW), "umount")
+    try:
+        os.rmdir(NAME, dir_fd=home)
+    except OSError:
+        pass
+
+
+def wanted(home):
+    try:
+        os.stat(SWITCH, dir_fd=home, follow_symlinks=False)
+        return True
+    except OSError:
+        return False
+
+
+def is_writable():
+    return mounted(TARGET + "/" + WRITABLE)
+
+
+def writable_wanted():
+    """Follows the Android that runs. Without one nothing is cached, and it stays as it is."""
+    return os.path.exists(UNCACHED) if os.path.isdir(ANDROID) else is_writable()
+
+
+def main():
+    home = os.open(USER.pw_dir, DIR)
+    # A change made while this runs may start nothing new: look again until all is quiet
+    while True:
+        want = wanted(home)
+        if want != mounted():
+            (turn_on if want else turn_off)(home)
+            print("%s: %s" % (TARGET, "on" if want else "off"))
+        if want and writable_wanted() != is_writable():
+            try:
+                set_writable(home, not is_writable())
+            except OSError as e:
+                sys.exit("waydroid-share: %s: %s" % (WRITABLE, e))
+        time.sleep(0.3)
+        if wanted(home) == mounted() and (not mounted() or writable_wanted() == is_writable()):
+            return
+
+
+try:
+    main()
+except OSError as e:
+    sys.exit("waydroid-share: %s" % e)

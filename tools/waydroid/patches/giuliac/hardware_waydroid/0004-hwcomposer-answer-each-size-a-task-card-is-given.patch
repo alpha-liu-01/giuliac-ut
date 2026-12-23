@@ -1,0 +1,90 @@
+From 1fa90c9b385ef8e49c512805f1045fd71949d146 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:53:34 -0500
+Subject: [PATCH] hwcomposer: answer each size a task card is given after a
+ rotation
+
+Mir 1 sends a client a size only if it differs from the one the client last
+drew, and repeats the last one sent when the window is activated. A card in the
+background keeps its frozen picture, so after a rotation there and back it is
+told about the first turn only, and comes to the front in the wrong
+orientation. Under Lomiri, Android then stayed in landscape on an upright phone.
+
+Set the window geometry to each size as it comes: Mir takes it for the drawn
+size, and so sends the next one. Only once a card has turned and only if it is
+as wide as the screen, as a decorated window that echoes its size shrinks.
+Also log the sizes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ hwcomposer/wayland-hwc.cpp | 32 ++++++++++++++++++++++++++++++++
+ hwcomposer/wayland-hwc.h   |  6 ++++++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index 9a9e215..ef5819e 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -257,6 +257,14 @@ xdg_surface_handle_configure(void *data, struct xdg_surface *surface,
+ 
+     xdg_surface_ack_configure(surface, serial);
+ 
++    if (window->answers_size) {
++        std::scoped_lock lock(window->conn->dpy->windowsMutex);
++        xdg_surface_set_window_geometry(surface, 0, 0, window->offered_width,
++                                        window->offered_height);
++        wl_surface_commit(window->surface);
++        wl_display_flush(window->conn->display);
++    }
++
+     window->configured = true;
+ 
+     /* First task-stream buffer posted before this configure: attach it now
+@@ -676,6 +684,30 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
+     }
+ #endif
+ 
++    if (!window->conn->is_ctl) {
++        ALOGI("configure %s#%s: %dx%d activated=%d, display %dx%d", window->appID.c_str(),
++              window->taskID.c_str(), width, height, is_activated,
++              (int)display->width, (int)display->height);
++        if (width > 1 && height > 1) {
++            /* Mir 1 sends a size only if it differs from the one the client
++             * last drew, and repeats the last one it sent on activation. A
++             * card in the background keeps its frozen picture and does not
++             * draw a new size, so after a rotation there and back Mir says
++             * nothing about the second one, and the card comes to the front
++             * with the size of the first. Answer every size at once with the
++             * window geometry, which Mir takes for the drawn size.
++             *
++             * From the first turn on, and only for a card as wide as the
++             * screen: a decorated window that echoes its size shrinks (below). */
++            const bool turned = window->offered_width
++                    && (width > height) != (window->offered_width > window->offered_height);
++            if (turned && (width == display->full_width || width == display->full_height))
++                window->answers_size = true;
++            window->offered_width = width;
++            window->offered_height = height;
++        }
++    }
++
+     if (width <= 1 || height <= 1) {
+ 		/* Compositor is deferring to us */
+         /* or invalid during calibration */
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index d166a85..4f59e1d 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -403,6 +403,12 @@ struct window {
+      * Only ever true for one window at a time; see window_owns_display_geometry. */
+     bool owns_display_geometry = false;
+ 
++    /* The last size the host gave this card, and whether the card answers each
++     * size with its window geometry (see xdg_toplevel_handle_configure). Only used on the
++     * connection's wayland thread. */
++    int32_t offered_width = 0, offered_height = 0;
++    bool answers_size = false;
++
+     /* Last time engagement on this window re-asserted its Android task focus
+      * (see reassert_task_focus); bounds how often a stream of touches can
+      * repeat the call. Guarded by windowsMutex. */

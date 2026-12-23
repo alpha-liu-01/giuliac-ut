@@ -1,0 +1,100 @@
+#!/bin/sh
+# The Android apps addon on the phone: /userdata/ut-android-addon/bin/addon COMMAND, as root
+#   start        show the patched Waydroid in place of the system's (at boot, ut-android-addon.service)
+#   stop         the system's own again
+#   autoconfig   run waydroid-autoconfig, if Waydroid does not do it itself
+#   status       what is in use, and why not
+#   uninstall    remove the addon. Android, its apps and its data stay
+set -eu
+A=/userdata/ut-android-addon
+TOOLS=/usr/lib/waydroid/tools
+UNITS=/etc/systemd/system
+PHONE_USER=phablet
+HOME_DIR=$(getent passwd $PHONE_USER | cut -d: -f6)
+
+# One sum for a tools/ folder: every file's name and content, but Python's own cache
+sum_of() { (cd "$1" && find . -type f ! -path '*/__pycache__/*' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 sha256sum | sha256sum | cut -c1-64); }
+in_use() { awk -v t="$TOOLS" '$5 == t { found = 1 } END { exit !found }' /proc/self/mountinfo; }
+built_in() { [ -e /usr/libexec/waydroid-autoconfig ]; }
+running() { waydroid status 2>/dev/null | grep -q '^Session:.*RUNNING'; }
+# In the user's home folder only as the user: links there may point anywhere
+as_user() { runuser -u $PHONE_USER -- env XDG_RUNTIME_DIR="/run/user/$(id -u $PHONE_USER)" "$@"; }
+
+start() {
+	built_in && { echo "this system has all of it built in; the addon does nothing"; return 0; }
+	in_use && { echo "already in use"; return 0; }
+	[ -d "$TOOLS" ] || { echo "no Waydroid on this system"; return 0; }
+	stock=$(sum_of "$TOOLS")
+	new=$A/tools/$stock
+	if [ ! -d "$new" ]; then
+		echo "Waydroid's files are none the addon was made for ($stock)."
+		echo "They stay as they are: no window per app. There may be a newer addon."
+		return 0
+	fi
+	[ "$(sum_of "$new")" = "$(cat "$new.sum")" ] || { echo "$new is damaged; Waydroid stays as it is" >&2; return 1; }
+	mount --bind "$new" "$TOOLS"
+	echo "Waydroid with a window per app: in use ($(cat "$new.version"))"
+}
+
+stop() {
+	in_use || return 0
+	umount -l "$TOOLS"
+	echo "the system's own Waydroid is in use"
+}
+
+autoconfig() {
+	# A patched Waydroid runs it at each start of Android; twice does no harm, but takes time
+	built_in || in_use || exec "$A/bin/waydroid-autoconfig" --wait 20
+}
+
+status() {
+	echo "addon: $(cat $A/version)"
+	if built_in; then echo "Waydroid: this system has the changes built in; the addon does nothing"
+	elif in_use; then echo "Waydroid: patched, a window per app is possible"
+	else echo "Waydroid: the system's own ($(start_would))"; fi
+	[ -e $A/bin/waydroid-share ] && echo "shared folder: $(systemctl is-active waydroid-share.path)" ||
+		echo "shared folder: not possible with this kernel ($(uname -r); needs 5.12)"
+	echo "location bridge: $(as_user systemctl --user is-active waydroid-gnss.service 2>/dev/null || true)"
+	[ -e /var/lib/waydroid/autoconfig/report.txt ] && { echo "hardware, at Android's last start:"; sed 's/^/  /' /var/lib/waydroid/autoconfig/report.txt; } ||
+		echo "hardware: Android has not been started with the addon yet"
+}
+start_would() {
+	[ -d "$TOOLS" ] || { echo "not installed"; return; }
+	[ -d "$A/tools/$(sum_of "$TOOLS")" ] && echo "the addon has patches for it, but is not started" || echo "the addon has no patches for this version"
+}
+
+uninstall() {
+	running && { echo "Android is running. Stop it first: waydroid session stop" >&2; exit 1; }
+	# The switch first: its unit takes the shared folder out of the home folder
+	if [ -e $A/bin/waydroid-share ] && ! built_in; then
+		as_user rm -f "$HOME_DIR/.local/share/waydroid/shared-folder"
+		$A/bin/waydroid-share || true
+	fi
+	# One by one: systemctl disables none of them if one is missing
+	as_user systemctl --user disable --now waydroid-gnss.service 2>/dev/null || true
+	for unit in waydroid-share.path waydroid-share.service ut-android-addon.service; do
+		systemctl disable --now $unit 2>/dev/null || true
+	done
+	systemctl stop waydroid-container.service 2>/dev/null || true
+	stop
+	$A/bin/waydroid-autoconfig --remove
+	while read -r f; do
+		case $f in
+		"$UNITS"/*) rm -f "$f" ;;
+		"$HOME_DIR"/.config/systemd/user/*) as_user rm -f "$f" ;;
+		esac
+	done <$A/installed
+	rmdir "$UNITS/waydroid-container.service.d" "$UNITS/var-lib-waydroid-rootfs-vendor.mount.wants" 2>/dev/null || true
+	systemctl daemon-reload
+	as_user systemctl --user daemon-reload 2>/dev/null || true
+	rm -r /userdata/ut-android-addon
+	echo "The addon is gone. Android, its apps and its data are still there, but the addon's Android"
+	echo "image finds this phone's hardware only with the addon: to use Waydroid without it, install"
+	echo "another image (waydroid init -f)."
+}
+
+[ "$(id -u)" = 0 ] || { echo "run it as root: sudo $0 ${1:-status}" >&2; exit 1; }
+case "${1:-}" in
+start | stop | autoconfig | status | uninstall) "$1" ;;
+*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

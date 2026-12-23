@@ -1,17 +1,26 @@
 #!/bin/bash
-# Builds Waydroid's Android 16 images (system.img and vendor.img, LineageOS 23.2) for this phone's
-# Halium 16 host (docs/stage8-waydroid.md, W3): Waydroid's own dev/lineage-23.2 tree, whose
-# base-patches-36 already pass the host's gralloc allocator and camera provider through
-# /dev/host_binder and read their callbacks; without Mesa, so Waydroid's Android uses the vendor's
-# Adreno driver from the host's /vendor; without Google's apps or Widevine, which are not even
-# fetched (local_manifests/03-giuliac-no-google.xml). Runs on the build computer, no container (the
-# host builds LineageOS 23.2 as it is).
+# Builds Waydroid's Android 16 images (system.img and vendor.img, LineageOS 23.2) for Halium phones,
+# this one and others (docs/stage8-waydroid.md, W3; docs/stage9-addons.md, W3): Waydroid's own
+# dev/lineage-23.2 tree, whose base-patches-36 already pass the host's gralloc allocator and camera
+# provider through /dev/host_binder and read their callbacks; without Mesa, so Waydroid's Android
+# uses the vendor's Adreno driver from the host's /vendor; without Google's apps or Widevine, which
+# are not even fetched (local_manifests/03-giuliac-no-google.xml). Runs on the build computer, no
+# container (the host builds LineageOS 23.2 as it is).
+#
+# No phone's hardware is built in: addons/android/autoconfig/waydroid-autoconfig finds it on the
+# phone and writes it into Waydroid's overlay. Until build 19 this phone had an image of its own.
 #
 #   WAYDROID_TREE=/path/to/tree bash tools/waydroid/build.sh setup   local manifests (Waydroid's at
 #                                                                    $WAYDROID_VENDOR_REV, then ours)
 #   WAYDROID_TREE=... bash tools/waydroid/build.sh sync              repo sync
 #   WAYDROID_TREE=... bash tools/waydroid/build.sh build             patches once, then the images,
 #                                                                    copied to out/waydroid-images/
+#
+#   WAYDROID_DEVICE=waydroid_arm64 WAYDROID_TREE=... bash tools/waydroid/build.sh build
+#                                                                    with 32-bit apps, for phones whose
+#                                                                    processor runs them, to
+#                                                                    out/waydroid-images-waydroid_arm64/
+#   WAYDROID_IMAGES=/a/folder                                        copy the images there instead
 #
 # The tree is a LineageOS 23.2 repo checkout (repo init -u https://github.com/LineageOS/android.git
 # -b lineage-23.2 --depth=1); the first one here was a copy-on-write copy of another LineageOS 23.2
@@ -57,25 +66,31 @@ build)
 		set +u; apply-waydroid-patches; set -u
 		git -C vendor/extra rev-parse HEAD >.waydroid-patches-applied
 	fi
-	# Our own patches on top, from tools/waydroid/patches/giuliac/<project path with / as _>/,
-	# each once (.giuliac-patches-applied/ records them)
-	mkdir -p .giuliac-patches-applied
-	for dir in "$ROOT"/tools/waydroid/patches/giuliac/*/; do
-		proj=$(basename "$dir" | tr _ /)
-		for p in "$dir"*.patch; do
-			mark=".giuliac-patches-applied/$(basename "$dir")-$(basename "$p")"
-			[ -f "$mark" ] && continue
-			echo "giuliac: $(basename "$p") on $proj"
-			git -C "$proj" am -q "$p"
-			touch "$mark"
+	# Our own patches on top, from tools/waydroid/patches/<set>/<project path with / as _>/, each
+	# once (.<set>-patches-applied/ records them): giuliac/, made for Ubuntu Touch on this phone,
+	# then generic/, from stone-droidian, for phones with older vendors (HIDL HALs, 5.4 kernels)
+	for set in giuliac generic; do
+		mkdir -p ".$set-patches-applied"
+		for dir in "$ROOT/tools/waydroid/patches/$set"/*/; do
+			proj=$(basename "$dir" | tr _ /)
+			for p in "$dir"*.patch; do
+				mark=".$set-patches-applied/$(basename "$dir")-$(basename "$p")"
+				[ -f "$mark" ] && continue
+				echo "$set: $(basename "$p") on $proj"
+				git -C "$proj" am -q "$p"
+				touch "$mark"
+			done
 		done
 	done
 	export TARGET_USE_MESA=false ANDROID_USE_GAPPS=false ANDROID_USE_WIDEVINE=false
-	# This phone's host: Qualcomm's gralloc4 (an AIDL allocator, a HIDL mapper 4.0), an AIDL IR
-	# emitter and an AIDL vibrator, all reached through /dev/host_binder
-	# (patches/giuliac/device_waydroid_waydroid/0001)
-	export WAYDROID_HOST_QTI_GRALLOC4=${WAYDROID_HOST_QTI_GRALLOC4:-true}
-	export WAYDROID_HOST_AIDL_HALS=${WAYDROID_HOST_AIDL_HALS-ir vibrator}
+	# The images are published: not the build computer's user and host name in ro.build.user,
+	# ro.build.host and the build number
+	export BUILD_USERNAME=${BUILD_USERNAME:-giuliac} BUILD_HOSTNAME=${BUILD_HOSTNAME:-localhost}
+	# The host's waydroid-autoconfig sets the image up (patches/generic/device_waydroid_waydroid/0004):
+	# none of the switches that build one phone's HALs in, whatever the environment has
+	export WAYDROID_AUTOCONFIG=true
+	export WAYDROID_HOST_QTI_GRALLOC4=false WAYDROID_HOST_AIDL_HALS="" WAYDROID_HOST_HIDL_HALS=""
+	export WAYDROID_HOST_QTI_C2=false WAYDROID_HOST_GNSS_BRIDGE=false WAYDROID_HOST_HIDL_NO_GNSS=true
 	# Bluetooth and NFC are Ubuntu Touch's (BlueZ, nfcd): no Bluetooth or NFC feature in Android,
 	# no Bluetooth HAL (patches/giuliac/device_waydroid_waydroid/0002)
 	export WAYDROID_NO_BLUETOOTH=${WAYDROID_NO_BLUETOOTH:-true}
@@ -85,26 +100,23 @@ build)
 	# hardware_waydroid/0001)
 	export WAYDROID_FIXED_VOLUME=${WAYDROID_FIXED_VOLUME:-true}
 	export WAYDROID_PULSE_MEDIA_ROLE=${WAYDROID_PULSE_MEDIA_ROLE-multimedia}
+	# Lomiri cuts icons into its own shape: whole squares, not Android's circles
+	# (patches/giuliac/lineage-sdk/0002, device_waydroid_waydroid/0008)
+	export WAYDROID_SQUARE_ICONS=${WAYDROID_SQUARE_ICONS:-true}
 	# A late buffer must not replace the PulseAudio stream (patches/giuliac/device_waydroid_waydroid/0004)
 	export WAYDROID_PULSE_IGNORE_UNDERRUN=${WAYDROID_PULSE_IGNORE_UNDERRUN:-true}
-	# Hardware video codecs: Qualcomm's Codec2 service from the host's /vendor, run in the container,
-	# with the host's codec list for this chip, SM8650 "pineapple"
-	# (patches/giuliac/device_waydroid_waydroid/0005)
-	export WAYDROID_HOST_QTI_C2=${WAYDROID_HOST_QTI_C2:-true}
-	export WAYDROID_HOST_QTI_C2_CODECS=${WAYDROID_HOST_QTI_C2_CODECS:-media_codecs_pineapple.xml}
-	export WAYDROID_HOST_QTI_C2_TARGET_VARIANT=${WAYDROID_HOST_QTI_C2_TARGET_VARIANT:-_pineapple}
-	# Location: an AIDL GNSS HAL served by the port's waydroid-gnss-bridge.py on the host, fed by
-	# lomiri-location-service (patches/giuliac/device_waydroid_waydroid/0006)
-	export WAYDROID_HOST_GNSS_BRIDGE=${WAYDROID_HOST_GNSS_BRIDGE:-true}
 	source vendor/lineage/vars/aosp_target_release
 	target="lineage_${DEVICE}-${aosp_target_release}-userdebug"
 	echo "lunch $target"
 	set +u; lunch "$target"; set -u
 	make systemimage vendorimage -j"$JOBS"
-	mkdir -p "$ROOT/out/waydroid-images"
-	cp -v out/target/product/"$DEVICE"/system.img out/target/product/"$DEVICE"/vendor.img \
-		"$ROOT/out/waydroid-images/"
-	(cd "$ROOT/out/waydroid-images" && sha256sum system.img vendor.img | tee SHA256SUMS)
+	# out/waydroid-images/ is what this port publishes (make-ota.sh)
+	IMAGES=$ROOT/out/waydroid-images
+	[ "$DEVICE" = waydroid_arm64_only ] || IMAGES=$IMAGES-$DEVICE
+	IMAGES=${WAYDROID_IMAGES:-$IMAGES}
+	mkdir -p "$IMAGES"
+	cp -v out/target/product/"$DEVICE"/system.img out/target/product/"$DEVICE"/vendor.img "$IMAGES/"
+	(cd "$IMAGES" && sha256sum system.img vendor.img | tee SHA256SUMS)
 	;;
 *)
 	echo "usage: WAYDROID_TREE=... bash $0 setup|sync|build" >&2

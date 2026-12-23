@@ -1,0 +1,70 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:20:00 -0500
+Subject: [PATCH] user_manager: landscape for app windows
+
+Every app entry says X-Lomiri-Supported-Orientations=portrait. With a
+window per app (persist.waydroid.multi_windows) Lomiri then keeps the
+window upright on a phone lying on its side. Allow landscape in that
+mode. In the full Android window and the single-app one Android turns
+the picture itself, so the window stays portrait there.
+
+Android's own auto-rotation has to be off with a window per app, or both
+turn.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/usr/lib/waydroid/tools/services/user_manager.py
++++ b/usr/lib/waydroid/tools/services/user_manager.py
+@@ -115,8 +115,11 @@
+                     desktop_file.save_to_file(str(app))
+             migrated_apps_path.touch()
+ 
++    def isMultiWindow(platformService):
++        return platformService.getprop("persist.waydroid.multi_windows", "false") == "true"
++
+     # Creates, deletes, or updates desktop file
+-    def updateDesktopFile(appInfo):
++    def updateDesktopFile(appInfo, multiwin):
+         if appInfo is None:
+             return
+ 
+@@ -145,7 +148,10 @@
+         desktop_file.set_string("Desktop Entry", "Icon", str(waydroid_data_icons_dir / f"{packageName}.png"))
+         glib_key_file_prepend_string_list(desktop_file, "Desktop Entry", "Categories", ["X-WayDroid-App"])
+         desktop_file.set_string_list("Desktop Entry", "X-Purism-FormFactor", ["Workstation", "Mobile"])
+-        desktop_file.set_string("Desktop Entry", "X-Lomiri-Supported-Orientations", "portrait")
++        # With a window per app Lomiri turns the window and Android follows its size. Otherwise
++        # Android turns its picture by itself, inside a window that has to stay upright.
++        desktop_file.set_string("Desktop Entry", "X-Lomiri-Supported-Orientations",
++                                "portrait,landscape,invertedLandscape" if multiwin else "portrait")
+         # Hide semi-broken per-app launchers by default for now
+         desktop_file.set_boolean("Desktop Entry", "NoDisplay", True)
+         glib_key_file_prepend_string_list(desktop_file, "Desktop Entry", "Actions", ["app-settings"])
+@@ -170,15 +176,15 @@
+ 
+         platformService = IPlatform.get_service(args)
+         if platformService:
++            multiwin = isMultiWindow(platformService)
+             appsList = platformService.getAppsInfo()
+             for app in appsList:
+-                updateDesktopFile(app)
++                updateDesktopFile(app, multiwin)
+             for existing in apps_dir.glob("waydroid.*.desktop"):
+                 if existing.name not in map(lambda appInfo: f"waydroid.{appInfo['packageName']}.desktop", appsList):
+                     existing.unlink()
+ 
+-            multiwin = platformService.getprop("persist.waydroid.multi_windows", "false")
+-            makeWaydroidDesktopFile(str(apps_dir), multiwin == "true")
++            makeWaydroidDesktopFile(str(apps_dir), multiwin)
+         if unlocked_cb:
+             unlocked_cb()
+ 
+@@ -190,7 +196,7 @@
+                 desktop_file_path.unlink(missing_ok=True)
+             else:
+                 appInfo = platformService.getAppInfo(packageName)
+-                updateDesktopFile(appInfo)
++                updateDesktopFile(appInfo, isMultiWindow(platformService))
+ 
+     def service_thread():
+         while not stopping:

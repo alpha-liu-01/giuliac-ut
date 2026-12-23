@@ -1,0 +1,63 @@
+From 1f9a88e17efe0f5c2516afce1f6d3116ff24e83d Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 15:55:32 -0500
+Subject: [PATCH] app_manager: raise the window of a running app
+
+Opening an app that was already running, from anything but Lomiri's own
+launcher, left its window in the background: "waydroid app launch" and
+"app intent" are over at once, so lomiri-app-launch does not know that
+the app still runs and does not ask Lomiri to show it. Ask here.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ usr/lib/waydroid/tools/actions/app_manager.py | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/usr/lib/waydroid/tools/actions/app_manager.py b/usr/lib/waydroid/tools/actions/app_manager.py
+index ce58706..bcf6b65 100644
+--- a/usr/lib/waydroid/tools/actions/app_manager.py
++++ b/usr/lib/waydroid/tools/actions/app_manager.py
+@@ -10,6 +10,7 @@ import tools.helpers.ipc
+ from tools.interfaces import IPlatform
+ from tools.interfaces import IStatusBarService
+ import dbus
++import dbus.lowlevel
+ 
+ def install(args):
+     try:
+@@ -81,6 +82,19 @@ def maybeLaunchLater(args, launchNow):
+         logging.error("Starting waydroid session")
+         tools.actions.session_manager.start(args, launchNow, background=False)
+ 
++def raiseWindow(package):
++    """Bring the window of an app that is already running to the front. Lomiri does this for its own
++    launcher only; other programs ask with the signal that lomiri-app-launch sends for its apps.
++    Without that window, or without Lomiri, nothing listens to it."""
++    try:
++        signal = dbus.lowlevel.SignalMessage("/", "com.lomiri.LomiriAppLaunch", "LomiriFocusRequest")
++        signal.append("waydroid." + package, "", signature="ss")
++        bus = dbus.SessionBus()
++        bus.send_message(signal)
++        bus.flush()
++    except dbus.DBusException as e:
++        logging.debug("Could not raise the window of {}: {}".format(package, e))
++
+ def launch(args):
+     def justLaunch():
+         platformService = IPlatform.get_service(args)
+@@ -95,6 +109,7 @@ def launch(args):
+             else:
+                 platformService.settingsPutString(
+                     2, "policy_control", "immersive.full=*")
++                raiseWindow(args.PACKAGE)
+         else:
+             logging.error("Failed to access IPlatform service")
+     maybeLaunchLater(args, justLaunch)
+@@ -158,6 +173,7 @@ def intent(args):
+             else:
+                 platformService.settingsPutString(
+                     2, "policy_control", "immersive.full=*")
++                raiseWindow(pkg)
+         else:
+             logging.error("Failed to access IPlatform service")
+     maybeLaunchLater(args, justLaunch)

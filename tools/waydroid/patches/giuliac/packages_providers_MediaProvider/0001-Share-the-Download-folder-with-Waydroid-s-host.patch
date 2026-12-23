@@ -1,0 +1,44 @@
+From 6c58010dc4350e6d09f793c93829ad81fe198f32 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:19:57 -0500
+Subject: [PATCH] Share the Download folder with Waydroid's host
+
+A host that shows Android's Download folder too writes to it below
+MediaProvider's file system. Android then went on with its cached
+contents and size: a line added on the host was overwritten by the next
+append from Android. Keep Download out of the cache, and leave the
+write-back cache off while there is such a folder, as for ChromeOS.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ jni/FuseDaemon.cpp    | 4 +++-
+ res/values/config.xml | 1 +
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/jni/FuseDaemon.cpp b/jni/FuseDaemon.cpp
+index ca7260c..f497cfa 100644
+--- a/jni/FuseDaemon.cpp
++++ b/jni/FuseDaemon.cpp
+@@ -799,7 +799,9 @@ static void pf_init(void* userdata, struct fuse_conn_info* conn) {
+                      FUSE_CAP_EXPORT_SUPPORT | FUSE_CAP_FLOCK_LOCKS);
+     // Disable writeback cache if it's uncached mode or if it's ARC. In ARC, due to the Downloads
+     // bind-mount, we need to disable it on the primary emulated volume as well as on StubVolumes.
+-    if (fuse->uncached_mode || is_arc) {
++    // The same goes for uncached paths: with it, the kernel keeps its own idea of a file's size, and
++    // an append from here overwrites what was added below in the meantime.
++    if (fuse->uncached_mode || is_arc || !fuse->supported_uncached_relative_paths.empty()) {
+         mask &= ~FUSE_CAP_WRITEBACK_CACHE;
+     }
+ 
+diff --git a/res/values/config.xml b/res/values/config.xml
+index d7f1d28..f08d767 100644
+--- a/res/values/config.xml
++++ b/res/values/config.xml
+@@ -19,6 +19,7 @@
+       <item>DCIM/Camera/</item>
+     </string-array>
+     <string-array name="config_supported_uncached_relative_paths" translatable="false">
++      <item>Download/</item>
+     </string-array>
+ 
+     <!-- Configs for Cloud-Media-in-Photo-Picker -->

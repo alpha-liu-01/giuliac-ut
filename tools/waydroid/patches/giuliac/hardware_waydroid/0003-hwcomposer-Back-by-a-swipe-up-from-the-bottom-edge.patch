@@ -1,0 +1,293 @@
+From 54e6a90a20e694d986dc4c3c3fd66699e9a3f76e Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 14:39:31 -0500
+Subject: [PATCH] hwcomposer: Back by a swipe up from the bottom edge of a task
+ window
+
+A task window shows no navigation bar, and with targeted touches Android's
+gesture monitors never see the finger, so an app has no Back. The host may own
+both side edges (Lomiri does). The bottom edge is free: Android keeps it for
+Home, which means nothing when each task has a window of its own.
+
+Hold a touch that starts there. Let go after 40 dp upwards, it is KEY_BACK;
+a tap, a sideways swipe, a long press or a second finger goes to the app as
+before. persist.waydroid.back_swipe_dp sets the strip's height (32), 0 is off.
+
+On an app's first screen Android closes the task or, for most apps, only moves
+it behind the launcher. Its card would stay up with a frozen picture, so
+minimize it. On Lomiri this needs qtmir not to abort when a window that
+minimized itself is activated again.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ hwcomposer/WaydroidWindow.cpp |  20 +++++
+ hwcomposer/wayland-hwc.cpp    | 149 ++++++++++++++++++++++++++++++++++
+ hwcomposer/wayland-hwc.h      |  14 ++++
+ 3 files changed, 183 insertions(+)
+
+diff --git a/hwcomposer/WaydroidWindow.cpp b/hwcomposer/WaydroidWindow.cpp
+index e876701..63ce23c 100644
+--- a/hwcomposer/WaydroidWindow.cpp
++++ b/hwcomposer/WaydroidWindow.cpp
+@@ -234,6 +234,26 @@ Return<void> WaydroidWindow::taskFocusChanged(uint32_t taskID, bool focused) {
+         const auto& card = group == mDisplay->task_cards.end() ? tid : group->second;
+         if (group != mDisplay->task_cards.end())
+             mDisplay->card_focus_tasks[card] = tid;
++        /* Back on an app's first screen: Android keeps most tasks and only
++         * moves them behind the launcher. The host window would stay up with a
++         * frozen picture, so minimize it: the app is left, not closed. Not
++         * when the focus went to another task on the same card. */
++        if (const uint32_t left = mDisplay->back_swipe_task; left && left != taskID) {
++            const std::string left_tid = std::to_string(left);
++            auto left_group = mDisplay->task_cards.find(left_tid);
++            const std::string left_card = left_group == mDisplay->task_cards.end()
++                    ? left_tid : left_group->second;
++            auto left_win = mDisplay->windows.find(left_card);
++            if (left_card != card && left_win != mDisplay->windows.end()
++                    && left_win->second->activated
++                    && std::chrono::steady_clock::now() - mDisplay->back_swipe_time
++                            < std::chrono::milliseconds(1500)) {
++                ALOGI("back left task %u: minimizing its card", left);
++                left_win->second->minimize();
++            }
++            mDisplay->back_swipe_task = 0;
++        }
++
+         auto win = mDisplay->windows.find(card);
+         if (win != mDisplay->windows.end())
+             request_window_activation(win->second.get());
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index 3be79c3..9a9e215 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -2513,6 +2513,139 @@ task_touch_down(struct wl_conn *conn, struct wl_surface *surface, int32_t id,
+     return true;
+ }
+ 
++/* Back swipe. Task windows have no navigation bar, targeted touches pass
++ * Android's own gesture monitors by, and a host shell may own both side edges
++ * (Lomiri does). The bottom edge is free: Android keeps it for the Home
++ * gesture, which means nothing when every task has a window of its own. So a
++ * swipe up from there, let go while still up, is the Back key.
++ *
++ * persist.waydroid.back_swipe_dp is the height of the strip it starts in,
++ * 32 dp like Android's own bottom gesture; 0 turns it off. */
++static constexpr int32_t kBackSwipeStripDp = 32;
++static constexpr int32_t kBackSwipeTravelDp = 40;
++static constexpr int32_t kBackSwipeSlopDp = 8;
++static constexpr uint32_t kBackSwipeHoldMs = 300;
++
++static float
++dp_to_px(float dp)
++{
++    return dp * property_get_int32("ro.sf.lcd_density", 160) / 160.0f;
++}
++
++static void
++touch_handle_down(void *data, struct wl_touch *, uint32_t, uint32_t time,
++                  struct wl_surface *surface, int32_t id, wl_fixed_t x_w, wl_fixed_t y_w);
++
++/* Take a touch that starts in the strip. Only the first finger. */
++static bool
++edge_back_down(struct wl_conn *conn, struct wl_surface *surface, int32_t id,
++               uint32_t time, wl_fixed_t x_w, wl_fixed_t y_w)
++{
++    struct display *display = conn->dpy;
++    auto &e = conn->edge_back;
++    if (e.held || e.replaying || conn->is_ctl || !display->task_streams_active
++            || conn->task_touch.state != wl_conn::task_touch::IDLE)
++        return false;
++
++    const int32_t strip = property_get_int32("persist.waydroid.back_swipe_dp", kBackSwipeStripDp);
++    if (strip <= 0)
++        return false;
++    float x, y;
++    touch_position(conn, surface, x_w, y_w, &x, &y);
++    if (y < static_cast<float>(display->height * display->scale) - dp_to_px(strip))
++        return false;
++
++    e = {.held = true, .id = id, .down_time = time,
++         .down_x = x_w, .down_y = y_w, .x = x_w, .y = y_w};
++    return true;
++}
++
++/* It was an ordinary touch: deliver the down that was held back. */
++static void
++edge_back_release(struct wl_conn *conn)
++{
++    auto &e = conn->edge_back;
++    if (!e.held)
++        return;
++    e.held = false;
++
++    struct wl_surface *surface = nullptr;
++    {
++        /* hwc_set may have destroyed the surface meanwhile: compare only. */
++        std::scoped_lock lock(conn->dpy->windowsMutex);
++        auto held = conn->touch_surfaces.find(e.id);
++        for (auto const &[key, window] : conn->dpy->windows) {
++            (void)key;
++            if (held == conn->touch_surfaces.end() || window->conn != conn)
++                continue;
++            if (window->surface == held->second)
++                surface = held->second;
++            for (auto const &layer : window->layers) {
++                if (layer.surface == held->second)
++                    surface = held->second;
++            }
++        }
++    }
++    e.replaying = true;
++    touch_handle_down(conn, nullptr, 0, e.down_time, surface, e.id, e.down_x, e.down_y);
++    e.replaying = false;
++}
++
++/* True while the touch stays held. */
++static bool
++edge_back_motion(struct wl_conn *conn, int32_t id, uint32_t time, wl_fixed_t x_w, wl_fixed_t y_w)
++{
++    auto &e = conn->edge_back;
++    if (!e.held || e.id != id)
++        return false;
++    e.x = x_w;
++    e.y = y_w;
++
++    const double scale = conn->dpy->scale;
++    const double up = wl_fixed_to_double(e.down_y - y_w) * scale;
++    const double side = std::abs(wl_fixed_to_double(x_w - e.down_x)) * scale;
++    const double slop = dp_to_px(kBackSwipeSlopDp);
++    /* Sideways first, or resting on the spot (a long press): the app's. */
++    if ((side > slop && side > up)
++            || (up <= slop && side <= slop && time - e.down_time > kBackSwipeHoldMs)) {
++        edge_back_release(conn);
++        return false;
++    }
++    return true;
++}
++
++/* True when the lift belonged to the swipe and the app must not see it. */
++static bool
++edge_back_up(struct wl_conn *conn, int32_t id)
++{
++    auto &e = conn->edge_back;
++    if (!e.held || e.id != id)
++        return false;
++
++    const double scale = conn->dpy->scale;
++    const double up = wl_fixed_to_double(e.down_y - e.y) * scale;
++    const double side = std::abs(wl_fixed_to_double(e.x - e.down_x)) * scale;
++    if (up <= dp_to_px(kBackSwipeSlopDp) && side <= dp_to_px(kBackSwipeSlopDp)) {
++        edge_back_release(conn); /* a tap */
++        return false;
++    }
++
++    e.held = false;
++    conn->touch_surfaces[id] = NULL;
++    /* Short of the distance, or brought back down: called off. */
++    if (up >= dp_to_px(kBackSwipeTravelDp) && up > side) {
++        ALOGI("back swipe on task %u", conn->task_id);
++        {
++            std::scoped_lock lock(conn->dpy->windowsMutex);
++            conn->dpy->back_swipe_task = conn->task_id;
++            conn->dpy->back_swipe_time = std::chrono::steady_clock::now();
++        }
++        send_key_event(conn->dpy, KEY_BACK, WL_KEYBOARD_KEY_STATE_PRESSED);
++        send_key_event(conn->dpy, KEY_BACK, WL_KEYBOARD_KEY_STATE_RELEASED);
++    }
++    return true;
++}
++
+ static void
+ touch_handle_down(void *data, struct wl_touch *,
+           uint32_t, uint32_t time, struct wl_surface *surface,
+@@ -2538,7 +2671,11 @@ touch_handle_down(void *data, struct wl_touch *,
+      * whatever is in front instead. */
+     reassert_task_focus(conn, surface, "touch");
+ 
++    /* A second finger: the first one was not a Back swipe. */
++    edge_back_release(conn);
+     conn->touch_surfaces[id] = surface;
++    if (edge_back_down(conn, surface, id, time, x_w, y_w))
++        return;
+     if (task_touch_down(conn, surface, id, time, x_w, y_w))
+         return;
+ 
+@@ -2575,6 +2712,9 @@ touch_handle_up(void *data, struct wl_touch *,
+     struct timespec rt;
+     unsigned int res, n = 0;
+ 
++    if (edge_back_up(conn, id))
++        return;
++
+     auto &t = conn->task_touch;
+     if (t.state == wl_conn::task_touch::TASK) {
+         flush_task_touch_motion(conn);
+@@ -2625,6 +2765,9 @@ touch_handle_motion(void *data, struct wl_touch *,
+     int x, y;
+     unsigned int res, n = 0;
+ 
++    if (edge_back_motion(conn, id, time, x_w, y_w))
++        return;
++
+     auto &t = conn->task_touch;
+     if (t.state == wl_conn::task_touch::TASK) {
+         for (auto &p : t.points) {
+@@ -2684,6 +2827,10 @@ touch_handle_cancel(void *data, struct wl_touch *)
+     unsigned int res, n;
+     int i, id;
+ 
++    if (conn->edge_back.held)
++        conn->touch_surfaces[conn->edge_back.id] = NULL;
++    conn->edge_back = {};
++
+     if (conn->task_touch.state == wl_conn::task_touch::TASK) {
+         send_task_touch(conn, kActionCancel);
+         for (const auto &p : conn->task_touch.points)
+@@ -3949,6 +4096,7 @@ static void wl_conn_reconnect_backoff(struct wl_conn *conn) {
+ static void wl_conn_reconnect(struct wl_conn *conn) {
+     conn->layers.clear();
+     conn->touch_surfaces.clear();
++    conn->edge_back = {};
+     conn->task_touch = {};
+     conn->tablet_tools.clear();
+     conn->tablet_tools_evt.clear();
+@@ -4136,6 +4284,7 @@ static void destroy_dying_conn(struct dying_task_conn &dying)
+         dying.conn->buffer_map.clear();
+         dying.conn->layers.clear();
+         dying.conn->touch_surfaces.clear();
++        dying.conn->edge_back = {};
+         dying.conn->tablet_tools.clear();
+         dying.conn->tablet_tools_evt.clear();
+         ALOGI("task %u: connection torn down", dying.conn->task_id);
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index e2127c6..d166a85 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -263,6 +263,16 @@ struct wl_conn {
+         std::vector<std::pair<int32_t, ::vendor::waydroid::task::V1_1::IWaydroidTask::TouchPoint>>
+             points;
+     } task_touch;
++    /* A touch from the bottom edge of a task window, held until it is known
++     * to be the Back swipe or an ordinary touch. */
++    struct edge_back {
++        bool held = false;
++        bool replaying = false;
++        int32_t id = 0;
++        uint32_t down_time = 0;
++        wl_fixed_t down_x = 0, down_y = 0;
++        wl_fixed_t x = 0, y = 0;
++    } edge_back;
+     struct wl_surface *pointer_surface;
+     struct wl_surface *tablet_surface;
+     std::list<struct zwp_tablet_tool_v2 *> tablet_tools;
+@@ -867,6 +877,10 @@ struct display {
+     sp<IWaydroidTask> task;
+     /* Set when task@1.1 is there and persist.waydroid.targeted_input allows. */
+     sp<::vendor::waydroid::task::V1_1::IWaydroidTask> task_input;
++    /* The task the last Back swipe went to, and when (see edge_back_up and
++     * taskFocusChanged). 0 once it is dealt with. Guarded by windowsMutex. */
++    uint32_t back_swipe_task = 0;
++    std::chrono::steady_clock::time_point back_swipe_time {};
+ 
+     const hwc_procs_t *procs;
+     bool needHotplug;

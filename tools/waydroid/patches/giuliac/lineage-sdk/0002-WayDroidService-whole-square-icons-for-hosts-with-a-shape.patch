@@ -1,0 +1,101 @@
+From 988d5585c535e2d6a8fa466a2e6cdfb771c1fd17 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:39:00 -0500
+Subject: [PATCH] WayDroidService: whole square icons for hosts with a shape of
+ their own
+
+Lomiri cuts every icon into its rounded shape, which is a little wider
+than tall. Android's icons came as finished circles and lost their top
+and bottom. With ro.vendor.waydroid.square_icons, save an adaptive icon's
+layers without the mask, and set other icons on white.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../platform/internal/WayDroidService.java    | 47 ++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+index c771bcf..e64add5 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+@@ -52,12 +52,14 @@ import android.provider.Settings;
+ import android.text.TextUtils;
+ import android.util.Log;
+ import android.net.Uri;
++import android.graphics.drawable.AdaptiveIconDrawable;
+ import android.graphics.drawable.BitmapDrawable;
+ import android.graphics.drawable.Drawable;
+ import android.graphics.drawable.Icon;
+ import android.graphics.Bitmap;
+ import android.graphics.Bitmap.Config;
+ import android.graphics.Canvas;
++import android.graphics.Color;
+ import android.service.notification.NotificationListenerService;
+ import android.service.notification.StatusBarNotification;
+ 
+@@ -106,6 +108,13 @@ public class WayDroidService extends LineageSystemService {
+     private static final String BROADCAST_ACTION_UNINSTALL =
+             "org.lineageos.platform.waydroid.ACTION_UNINSTALL_COMMIT";
+     private static final String ICONS_DIR = "/data/icons";
++    // For hosts that cut icons into a shape of their own (Lomiri): the whole square, not Android's
++    // circle, which such a host would cut a second time
++    private static final boolean SQUARE_ICONS =
++            SystemProperties.getBoolean("ro.vendor.waydroid.square_icons", false);
++    private static final int SQUARE_ICON_MIN_SIZE = 256;
++    // An icon with a shape of its own, on white: about what Launcher3 leaves around it
++    private static final float SHAPED_ICON_SCALE = 0.72f;
+ 
+     private static final String WAYDROID_CHANNEL_ID = "WaydroidService";
+     private static final String WAYDROID_CHANNEL_ID_TV = "WaydroidService.tv";
+@@ -424,7 +433,7 @@ public class WayDroidService extends LineageSystemService {
+         if (icon == null)
+             return;
+ 
+-        Bitmap iconBitmap = drawableToBitmap(icon, false);
++        Bitmap iconBitmap = SQUARE_ICONS ? squareIcon(icon) : drawableToBitmap(icon, false);
+         File imageFile = new File(ICONS_DIR, packageName + ".png");
+         FileOutputStream fileOutStream = null;
+         try {
+@@ -445,6 +454,42 @@ public class WayDroidService extends LineageSystemService {
+         imageFile.setWritable(true, false);
+     }
+ 
++    private static Bitmap squareIcon(Drawable icon) {
++        final int size = Math.max(SQUARE_ICON_MIN_SIZE, icon.getIntrinsicWidth());
++        final Bitmap bitmap = Bitmap.createBitmap(size, size, Config.ARGB_8888);
++        final Canvas canvas = new Canvas(bitmap);
++
++        if (icon instanceof AdaptiveIconDrawable) {
++            // The layers are larger than what is shown of them; the mask is left out
++            final AdaptiveIconDrawable adaptive = (AdaptiveIconDrawable) icon;
++            final int extra = Math.round(size * AdaptiveIconDrawable.getExtraInsetFraction());
++            canvas.drawColor(Color.WHITE);
++            for (Drawable layer : new Drawable[] {
++                    adaptive.getBackground(), adaptive.getForeground() }) {
++                if (layer != null) {
++                    layer.setBounds(-extra, -extra, size + extra, size + extra);
++                    layer.draw(canvas);
++                }
++            }
++            return bitmap;
++        }
++
++        icon.setBounds(0, 0, size, size);
++        icon.draw(canvas);
++        final int last = size - 1;
++        if (Color.alpha(bitmap.getPixel(0, 0)) == 255
++                && Color.alpha(bitmap.getPixel(last, 0)) == 255
++                && Color.alpha(bitmap.getPixel(0, last)) == 255
++                && Color.alpha(bitmap.getPixel(last, last)) == 255) {
++            return bitmap; // a square already
++        }
++        final int margin = Math.round(size * (1 - SHAPED_ICON_SCALE) / 2);
++        canvas.drawColor(Color.WHITE);
++        icon.setBounds(margin, margin, size - margin, size - margin);
++        icon.draw(canvas);
++        return bitmap;
++    }
++
+     private Bitmap drawableToBitmap(Drawable drawable, boolean force) {
+         if (!force && drawable instanceof BitmapDrawable)
+             return ((BitmapDrawable)drawable).getBitmap();

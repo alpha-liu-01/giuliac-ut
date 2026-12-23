@@ -1,0 +1,28 @@
+From c6aa73834f3df9dd8853427fe168a23231749ebe Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:39:00 -0500
+Subject: [PATCH] waydroid: build switch for square app icons
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ device.mk | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/device.mk b/device.mk
+index 4a6ec95..485b098 100644
+--- a/device.mk
++++ b/device.mk
+@@ -310,6 +310,13 @@ PRODUCT_VENDOR_PROPERTIES += \
+     ro.vendor.waydroid.pulse_media_role=$(WAYDROID_PULSE_MEDIA_ROLE)
+ endif
+ 
++# With WAYDROID_SQUARE_ICONS=true, the app icons for the host are whole squares, for a host that cuts
++# icons into its own shape (Lomiri)
++ifeq ($(WAYDROID_SQUARE_ICONS),true)
++PRODUCT_VENDOR_PROPERTIES += \
++    ro.vendor.waydroid.square_icons=true
++endif
++
+ # With WAYDROID_HOST_QTI_C2=true, Qualcomm's hardware video codecs: the host's Codec2 service run
+ # in the container from /vendor_extra, declared, with the host's codec list
+ # (WAYDROID_HOST_QTI_C2_CODECS, the file in the host's /vendor/etc, linked as media_codecs_c2.xml;

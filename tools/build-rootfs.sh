@@ -171,6 +171,22 @@ tar -xzf "$ROOTFS_TAR" -O --wildcards "*$LSSBRIGHT" >"$OUT/PageComponent.qml"
 patch --fuzz=0 -s -o "$GEN/$LSSBRIGHT" "$OUT/PageComponent.qml" "$ROOT"/patches/lomiri-system-settings/0001-*.patch
 chmod 644 "$GEN/$LSSBRIGHT"
 rm -f "$OUT/PageComponent.qml"
+# Waydroid with a window per Android app: entries that show and turn, and Android in a user
+# service (patches/waydroid/, docs/stage9-addons.md, W1 and W2), from the package's files; no fuzz
+WDT=$OUT/waydroid-tools
+rm -rf "$OUT/waydroid-tools"
+mkdir -p "$WDT"
+WDFILES=$(sed -n 's|^--- a/||p' "$ROOT"/patches/waydroid/*.patch | sort -u)
+for f in $WDFILES; do
+	mkdir -p "$WDT/$(dirname "$f")"
+	tar -xzf "$ROOTFS_TAR" -O --occurrence=1 --wildcards "*$f" >"$WDT/$f"
+done
+for p in "$ROOT"/patches/waydroid/*.patch; do patch -d "$WDT" --fuzz=0 -s -p1 <"$p"; done
+(cd "$WDT" && find . -type f -exec install -D -m 644 {} "$GEN/{}" \;)
+rm -rf "$OUT/waydroid-tools"
+# This phone's hardware for the Android image that every phone shares; Waydroid runs it before each
+# start of Android (patches/waydroid/0005; docs/stage9-addons.md, W3)
+install -D -m 755 "$ROOT/addons/android/autoconfig/waydroid-autoconfig" "$GEN/usr/libexec/waydroid-autoconfig"
 # Lomiri's QtMir.Application plugin: the overlay's copy (tools/qtmir/build.sh, two patches: Lomiri
 # no longer deletes or rebinds textures Mir owns; docs/stage3-display-performance.md, item 11)
 # replaces the packaged one. It was built from the package's own qtmir commit, so a different

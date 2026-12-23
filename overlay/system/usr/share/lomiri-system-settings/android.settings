@@ -1,0 +1,16 @@
+{
+    "icon": "/usr/share/icons/hicolor/512x512/apps/waydroid.png",
+    "name": "Android",
+    "category": "system",
+    "priority": 6,
+    "keywords": [
+        "android",
+        "waydroid",
+        "apps",
+        "apk"
+    ],
+    "has-dynamic-keywords": false,
+    "has-dynamic-visibility": false,
+    "visible-if-file-exists": "/usr/bin/waydroid",
+    "page-component": "PageComponent.qml"
+}

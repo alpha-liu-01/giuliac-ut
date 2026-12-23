@@ -1,0 +1,13 @@
+[Unit]
+Description=Android's shared storage in the home folder, on or off
+RequiresMountsFor=/home/phablet
+# A switch may be flipped quickly; each run answers one real change
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/giuliac/waydroid-share
+
+[Install]
+# At boot, and each time Waydroid mounts Android: only then can the script see what that Android allows
+WantedBy=multi-user.target var-lib-waydroid-rootfs-vendor.mount

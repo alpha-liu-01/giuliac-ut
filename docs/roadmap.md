@@ -323,6 +323,14 @@ up to 60 fps, shared with Ubuntu Touch's camera one at a time (W5); an install w
 published with v0.1.0-alpha.4 (W7). Next: sharing (W8). Found on the way, for stage 4's audio: PulseAudio hosts a vendor binder
 service it never answers, which hangs `service list` and leaves the health HAL's updates unread.
 
+### Stage 9: addons for other devices
+
+Planned 2026-12-22 ([stage9-addons.md](stage9-addons.md)): the graphics paths, then Android apps, as
+addons that other Ubuntu Touch 24.04-2.x devices can install, as on Droidian. Since 2026-12-22 this port
+uses the first part itself: one Android image for every phone, whose hardware `waydroid-autoconfig`
+(`addons/android/`) finds each time Android starts. The Android addon has an installer, tried on the
+build computer only; the test on a second phone is next.
+
 ### Later: the Nothing Phone (3)
 
 When Turnip in upstream Mesa (or a branch UTDeck can pin) knows the Adreno 825, and with UBports'

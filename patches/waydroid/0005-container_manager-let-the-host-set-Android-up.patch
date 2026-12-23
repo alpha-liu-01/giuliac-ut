@@ -1,0 +1,38 @@
+From c9beda3093057d0b2ad01836b54e0edb612252b1 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:35:20 -0500
+Subject: [PATCH] container_manager: let the host set Android up before it
+ starts
+
+One Android image for every phone has no phone's hardware in it:
+waydroid-autoconfig looks at what the vendor offers and writes it into
+the overlay. Run it each time a session starts Android, before the
+images are mounted, so that a first start right after "waydroid init"
+and an update are covered as well as a boot. It does nothing for images
+that do not ask for it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ usr/lib/waydroid/tools/actions/container_manager.py | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/usr/lib/waydroid/tools/actions/container_manager.py b/usr/lib/waydroid/tools/actions/container_manager.py
+index 934ca69..cf28df6 100644
+--- a/usr/lib/waydroid/tools/actions/container_manager.py
++++ b/usr/lib/waydroid/tools/actions/container_manager.py
+@@ -212,6 +212,15 @@ def do_start(args, session):
+ 
+     # Mount rootfs
+     cfg = tools.config.load(args)
++    # What the phone's vendor lends Android, written into the overlay for images that ask for it: by
++    # the system's waydroid-autoconfig, or the addon's. At most 20 s: the session, waiting for this
++    # over D-Bus, gives up after 25
++    autoconfig = which("/usr/libexec/waydroid-autoconfig") or which("/userdata/ut-android-addon/bin/waydroid-autoconfig")
++    if autoconfig and cfg["waydroid"]["mount_overlays"] == "True":
++        try:
++            tools.helpers.run.user(args, [autoconfig, "--wait", "20"], check=False)
++        except Exception as e:
++            logging.error("waydroid-autoconfig: %s", e)
+     helpers.images.mount_rootfs(args, cfg["waydroid"]["images_path"], session)
+ 
+     helpers.protocol.set_aidl_version(args)

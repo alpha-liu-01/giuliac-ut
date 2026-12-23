@@ -1,0 +1,12 @@
+[Unit]
+# In the user's session, because the location service asks the user's trust agent, which root has not
+Description=Android's location from Ubuntu Touch's location service
+ConditionPathExists=/userdata/ut-android-addon/bin/waydroid-gnss-bridge.py
+
+[Service]
+ExecStart=/userdata/ut-android-addon/bin/waydroid-gnss-bridge.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

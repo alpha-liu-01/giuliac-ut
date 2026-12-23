@@ -1,0 +1,7 @@
+# UBports' Waydroid packages (http://repo.ubports.com/pool/main/w/waydroid/) that patches/waydroid/ are
+# made for: version, SHA-256. The addon carries a patched copy of each one's tools/ folder and uses
+# it only on a system with exactly that folder. Add a line when UBports publishes a new one.
+1.6.3-0ubports1~20260902082633.3~86dd2ed+ubports24.04.2 02d589226f5308b01553d06c0c664f5c099f8f79c86de3704d4d71dad8fea813
+1.6.3-0ubports1~20260910095715.4~897294e+ubports24.04.2 04d10bae7b289046c98f6275ecc7b25b982e87ab2a216c04790b411ac95b42a4
+1.6.3-0ubports1~20260918093920.5~2c00440+ubports24.04.2 b2cf49e8a3849b194f86944c816fce2c4d748617d26995698d48ca4c70be0998
+1.6.3-0ubports1~20261203103034.3~f3fa404+ubports24.04.2 b53ba1f6eb94961edc5549a06af51f22e1f2e4be7a9e1ae53a6072847dc63341

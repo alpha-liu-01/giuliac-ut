@@ -1,0 +1,619 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 alpha-liu-01 (from droidian-android-addon's andromeda-autoconfig)
+"""waydroid-autoconfig: what this phone's vendor lends Android, for Waydroid's generic image.
+
+Runs as root each time Waydroid starts Android, before it mounts the images (called from Waydroid's
+container_manager: patches/waydroid/0005). It reads the vendor (the
+services Halium runs, the manifests, init scripts and codec lists of the vendor partition, its
+properties) and writes files into Waydroid's overlay, /var/lib/waydroid/overlay/vendor/:
+
+  etc/vintf/manifest/   the host's HALs that Android borrows: graphics memory, camera, IR, vibrator,
+                        and location from Ubuntu Touch where there is a bridge for it
+  etc/init/             Qualcomm's Codec2 service run from /vendor_extra, and a few properties
+  etc/, lib64/hw/       links to the vendor's codec list and graphics mapper, and a copy of the codec
+                        service's settings without a plug-in that cannot work in Waydroid
+
+  lib/, lib64/          for an older vendor, that Android version's libraries, copied from
+                        vndk-compat/<vndk>/ (addons/android/vndk-compat) once, not at each start
+
+Waydroid itself declares AIDL cameras and gralloc5 (its helpers/lxc.py), so they are left to it.
+
+The overlay is also where people put files of their own. This writes only files that are not there,
+notes them in /var/lib/waydroid/autoconfig/files, and removes only those. A file someone else put
+there wins. It writes nothing for an image without /vendor/etc/waydroid-autoconfig: other images do
+not expect these files. What was found, and why, is in /var/lib/waydroid/autoconfig/report.txt.
+
+  --dry-run      print the report and the files, write nothing
+  --show         as --dry-run, with the files' contents
+  --root DIR     write below DIR instead of /var/lib/waydroid, whatever the image
+  --vendor DIR   read DIR as the vendor partition
+  --compat DIR   take an older vendor's libraries from DIR
+  --wait [S]     wait up to S seconds (60) for Halium's services first, for a start at boot. If there is no
+                 graphics memory service by then, what an earlier start wrote stays
+  --remove       remove what this wrote
+"""
+import argparse
+import configparser
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+WORK = "/var/lib/waydroid"
+ADDON = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # where this is ADDON/bin/<name>
+# <vndk>.conf and <vndk>/, for older vendors: with the system, with the addon, or put there by hand
+COMPAT = ["/usr/lib/waydroid-autoconfig/vndk-compat", ADDON + "/vndk-compat", WORK + "/autoconfig/vndk-compat"]
+IMAGE_MARKER = "/etc/waydroid-autoconfig"  # in the vendor image
+NOTE = "waydroid-autoconfig"
+# Serves Android a GNSS HAL from Ubuntu Touch's location service, in the user's session
+GNSS_BRIDGE = "waydroid-gnss-bridge.py"
+
+
+class Phone:
+    """The host: its vendor partition and the Android container that Halium runs."""
+
+    def __init__(self, vendor):
+        self.vendor = vendor
+        self.odm = "/odm" if vendor == "/vendor" else os.path.join(vendor, "odm")
+        self._hidl = None
+
+    def run(self, *cmd, timeout=10):
+        try:
+            r = subprocess.run(["lxc-attach", "-n", "android", "--"] + list(cmd),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               errors="replace", timeout=timeout)
+            return r.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def prop(self, name):
+        value = self.run("/system/bin/getprop", name).strip()
+        if value:
+            return value
+        for f in ("build.prop", "default.prop", "odm/etc/build.prop"):
+            for line in self.read(f).splitlines():
+                if line.startswith(name + "="):
+                    return line.split("=", 1)[1].strip()
+        return ""
+
+    def path(self, rel):
+        return os.path.join(self.vendor, rel)
+
+    def read(self, rel):
+        try:
+            with open(self.path(rel), errors="replace") as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def hidl(self, again=False):
+        """{(package, interface, instance): newest version} of the running HIDL services"""
+        if self._hidl is None or again:
+            self._hidl = {}
+            text = self.run("/system/bin/lshal", timeout=20)
+            for m in re.finditer(r"\b([a-z0-9_.]+)@(\d+\.\d+)::(I\w+)/(\S+)", text):
+                key, version = (m.group(1), m.group(3), m.group(4)), m.group(2)
+                if number(version) > number(self._hidl.get(key, "0.0")):
+                    self._hidl[key] = version
+        return self._hidl
+
+    def aidl(self, name):
+        # One at a time: "service list" never returns on some phones
+        return bool(re.search(r": found\s*$", self.run("/system/bin/service", "check", name), re.M))
+
+    def manifests(self):
+        """The HALs the vendor declares: [(format, name, version, [instances])]"""
+        hals = []
+        for base in (self.path("etc/vintf"), os.path.join(self.odm, "etc/vintf")):
+            for f in [base + "/manifest.xml"] + sorted(glob.glob(base + "/manifest/*.xml")):
+                try:
+                    root = ET.parse(f).getroot()
+                except (ET.ParseError, OSError):
+                    continue
+                for hal in root.iter("hal"):
+                    names = [(e.text or "").strip() for e in hal.iter("fqname")]
+                    names += ["%s/%s" % ((i.findtext("name") or "").strip(), (e.text or "").strip())
+                              for i in hal.iter("interface") for e in i.iter("instance")]
+                    hals.append((hal.get("format", "hidl"), (hal.findtext("name") or "").strip(),
+                                 (hal.findtext("version") or "").strip(), names))
+        return hals
+
+
+def number(version):
+    return tuple(int(n) for n in version.split("."))
+
+
+def manifest(comment, hals):
+    """A VINTF fragment; hals: [(format, name, version or None, fqname)]"""
+    lines = ['<manifest version="1.0" type="device">', "    <!-- %s: %s -->" % (NOTE, comment)]
+    for fmt, name, version, fqname in hals:
+        lines += ['    <hal format="%s">' % fmt, "        <name>%s</name>" % name]
+        if fmt == "hidl":
+            lines.append("        <transport>hwbinder</transport>")
+        if version:
+            lines.append("        <version>%s</version>" % version)
+        lines += ["        <fqname>%s</fqname>" % fqname, "    </hal>"]
+    return "\n".join(lines + ["</manifest>", ""])
+
+
+class Config:
+    """The files to write, relative to the overlay's vendor folder, and the report."""
+
+    def __init__(self):
+        self.files, self.links, self.copies, self.props, self.report = {}, {}, {}, [], []
+
+    def log(self, text):
+        self.report.append(text)
+
+    def fragment(self, name, comment, hals):
+        self.files["etc/vintf/manifest/" + name] = manifest(comment, hals)
+
+
+def graphics(phone, out):
+    """Graphics memory. The image declares the HIDL allocator 4.0, in a file of its own. Android waits
+    forever for a declared HAL that nobody runs, so on any other phone that file is replaced."""
+    alloc = "android.hardware.graphics.allocator"
+    name = "manifest_allocator_hidl4.xml"
+    hidl = phone.hidl().get((alloc, "IAllocator", "default"))
+    aidl = phone.aidl(alloc + ".IAllocator/default")
+    gralloc5 = [i for fmt, n, version, names in phone.manifests() if fmt == "native" and n == "mapper"
+                for i in names + [version] if i.lstrip("@").startswith("5.")]
+    if hidl and number(hidl)[0] == 4:
+        out.log("graphics memory: host HIDL allocator %s, as the image expects" % hidl)
+        return
+    if aidl and gralloc5:
+        out.fragment(name, "the host has an AIDL allocator; Waydroid declares it (gralloc5)", [])
+        out.log("graphics memory: gralloc5, declared by Waydroid; no HIDL allocator")
+    elif aidl:
+        out.fragment(name, "the host has an AIDL allocator, not the HIDL one", [])
+        out.fragment("manifest_host_aidl_allocator.xml",
+                     "the host's AIDL allocator, through /dev/host_binder, with a HIDL mapper 4.0",
+                     [("aidl", alloc, None, "IAllocator/default")])
+        mappers = 0
+        for lib in ("lib64", "lib"):
+            for f in glob.glob(phone.path(lib + "/hw/android.hardware.graphics.mapper@4.0-impl*.so")):
+                rel = "%s/hw/%s" % (lib, os.path.basename(f))
+                out.links[rel] = "../../../vendor_extra/" + rel
+                mappers += 1
+        out.log("graphics memory: host AIDL allocator, %s" % (
+            "HIDL mapper 4.0 (%d linked)" % mappers if mappers
+            else "WARNING but no HIDL mapper 4.0 and no gralloc5: Android will have no picture"))
+    elif hidl:
+        out.fragment(name, "the host's HIDL allocator is %s" % hidl,
+                     [("hidl", alloc, None, "@%s::IAllocator/default" % hidl)] if number(hidl) > (2, 0) else [])
+        out.log("graphics memory: host HIDL allocator %s" % hidl)
+    else:
+        out.log("graphics memory: WARNING no allocator found on the host; left as the image has it")
+
+
+def camera(phone, out):
+    pkg = "android.hardware.camera.provider"
+    if any(fmt == "aidl" and name == pkg for fmt, name, _, _ in phone.manifests()):
+        out.log("camera: AIDL provider, declared by Waydroid")
+        return
+    found = sorted((k[2], v) for k, v in phone.hidl().items() if k[0] == pkg and k[1] == "ICameraProvider")
+    # external/0 is for USB cameras
+    found = [f for f in found if not f[0].startswith("external")] or found
+    if not found:
+        out.log("camera: no provider found on the host")
+        return
+    out.fragment("manifest_host_hidl_camera.xml",
+                 "the host's camera provider. The host's own camera apps use the same one, one at a time",
+                 [("hidl", pkg, None, "@%s::ICameraProvider/%s" % (v, i)) for i, v in found])
+    out.log("camera: host HIDL provider " + ", ".join("%s %s" % f for f in found))
+
+
+def infrared(phone, out):
+    # Waydroid copies the host's consumerir feature, and system_server stops if it then finds no HAL
+    if phone.aidl("android.hardware.ir.IConsumerIr/default"):
+        out.fragment("manifest_host_ir.xml", "the host's IR emitter, through /dev/host_binder",
+                     [("aidl", "android.hardware.ir", None, "IConsumerIr/default")])
+        out.log("IR: host AIDL")
+    elif ("android.hardware.ir", "IConsumerIr", "default") in phone.hidl():
+        out.fragment("manifest_host_ir.xml", "the host's IR emitter, through /dev/host_hwbinder",
+                     [("hidl", "android.hardware.ir", None, "@1.0::IConsumerIr/default")])
+        out.log("IR: host HIDL")
+    else:
+        out.log("IR: none on the host")
+
+
+def vibrator(phone, out):
+    name = "android.hardware.vibrator"
+    if not phone.aidl(name + ".IVibrator/default"):
+        old = any(k[0] == name for k in phone.hidl())
+        out.log("vibrator: " + ("HIDL only, which Android 16 no longer uses" if old else "none found on the host"))
+        return
+    # No version in a manifest means 1
+    version = next((v for fmt, n, v, _ in phone.manifests() if fmt == "aidl" and n == name and v), "1")
+    out.fragment("manifest_host_vibrator.xml", "the host's vibrator, through /dev/host_binder",
+                 [("aidl", name, version, "IVibrator/default")])
+    out.log("vibrator: host AIDL, version " + version)
+
+
+def runs(program):
+    for f in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(f, "rb") as c:
+                if any(os.path.basename(a) == program.encode() for a in c.read().split(b"\0")):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def location(out):
+    # Never the host's own GNSS HAL: it serves one client, and that is Ubuntu Touch. Android waits at
+    # boot for a declared one, for as long as it takes, so only while the bridge runs.
+    if runs(GNSS_BRIDGE):
+        out.fragment("manifest_host_gnss_bridge.xml", "location from Ubuntu Touch, by " + GNSS_BRIDGE,
+                     [("aidl", "android.hardware.gnss", "2", "IGnss/default")])
+        out.log("location: from Ubuntu Touch, through its bridge")
+    else:
+        out.log("location: no bridge to Ubuntu Touch's is running; Android has no GPS")
+
+
+class Compat:
+    """The libraries of an older vendor's Android version, if they are installed"""
+
+    def __init__(self, vndk, folders):
+        self.vndk, self.conf, self.folder = vndk, {}, ""
+        # The image has those of Android 14 (VNDK 34)
+        self.needed = vndk.isdigit() and int(vndk) < 34
+        for d in folders if self.needed else []:
+            try:
+                with open(os.path.join(d, vndk + ".conf")) as f:
+                    self.conf = dict(line.strip().split("=", 1) for line in f
+                                     if "=" in line and not line.startswith("#"))
+            except OSError:
+                continue
+            self.folder = os.path.join(d, vndk)
+            return
+
+    def service(self, out, lib):
+        """All of them, for a vendor's service with 32-bit (lib) or 64-bit (lib64) code; its library path"""
+        found = sorted(glob.glob("%s/%s/*.so" % (self.folder, lib))) if self.folder else []
+        if not found or not self.conf.get(lib):
+            return ""
+        for f in found:
+            out.copies["%s/vndk-%s/%s" % (lib, self.vndk, os.path.basename(f))] = f
+        return self.conf[lib]
+
+
+def gpu(phone, out, compat):
+    """The vendor's GPU driver runs in Android's programs, on the libraries Android gives vendors"""
+    if not compat.needed:
+        return
+    names = compat.conf.get("gpu", "").split()
+    added = []
+    for lib in ("lib", "lib64"):
+        if not os.path.isdir(phone.path(lib + "/egl")):
+            continue
+        for name in names:
+            f = "%s/%s/%s" % (compat.folder, lib, name)
+            if os.path.isfile(f):
+                out.copies["%s/%s" % (lib, name)] = f
+                added.append("%s/%s" % (lib, name))
+    if added:
+        out.log("graphics driver: with VNDK %s's %s" % (compat.vndk, ", ".join(added)))
+    elif not compat.folder:
+        out.log("graphics driver: WARNING a VNDK %s vendor's may need that VNDK's libraries, and they are not "
+                "installed; Android may not start" % compat.vndk)
+
+
+def service_options(phone, binary):
+    """(options, file) of the vendor's own init service for this program"""
+    for f in sorted(glob.glob(phone.path("etc/init/*.rc")) + glob.glob(phone.path("etc/init/hw/*.rc"))):
+        text = phone.read(os.path.relpath(f, phone.vendor))
+        m = re.search(r"^service\s+\S+\s+" + re.escape(binary) + r"(?:[ \t].*)?$((?:\n[ \t]+\S.*)*)", text, re.M)
+        if m:
+            keep = ("class", "user", "group", "ioprio", "capabilities", "task_profiles")
+            lines = [line.strip() for line in m.group(1).splitlines()]
+            return [line for line in lines if line and line.split()[0] in keep], os.path.basename(f)
+    return [], ""
+
+
+def without_vpp(text):
+    """video_system_specs.json without the video post-processing plug-in, or None if it lists none.
+    Text, not JSON: the vendor's file has comments."""
+    entry = r'"libqc2vppfilter\.so"'
+    for pattern, rest in ((r"[ \t]*" + entry + r"\s*,[ \t]*\n?", ""),            # one more follows
+                          (r",((?:\s|//[^\n]*\n)*)" + entry, r"\1"),           # the last of several
+                          (entry, "")):                                        # the only one
+        new, n = re.subn(pattern, rest, text)
+        if n:
+            return new
+    return None
+
+
+def specification(phone, out, folder):
+    """The codec service's settings, etc/media<variant>. One of the plug-ins they list waits for the
+    vendor's vppservice, which Android in Waydroid cannot see: some threads ask servicemanager for it
+    for as long as Android runs (8% of a core on a Snapdragon 8 Gen 3). Videos do not need it."""
+    specs = "video_system_specs.json"
+    text = without_vpp(phone.read("%s/%s" % (folder, specs)))
+    if text is None:
+        out.links[folder] = "../../vendor_extra/" + folder
+        return
+    out.files["%s/%s" % (folder, specs)] = text
+    for name in sorted(os.listdir(phone.path(folder))):
+        if name != specs:
+            out.links["%s/%s" % (folder, name)] = "../../../vendor_extra/%s/%s" % (folder, name)
+    out.log("video codecs: without the post-processing plug-in, whose service Android cannot reach")
+
+
+def codecs(phone, out, compat):
+    """Qualcomm's hardware video codecs: the vendor's Codec2 service, run inside Android"""
+    # The folder can be read by root only; one service per vendor, the audio one is another
+    found = sorted(glob.glob(phone.path("bin/hw/vendor.qti.media.c2@*-service")))
+    if not found:
+        others = sorted(os.path.basename(f) for f in glob.glob(phone.path("bin/hw/*c2*")))
+        out.log("video codecs: no Qualcomm Codec2 service%s; videos are decoded in software"
+                % (" (found %s)" % ", ".join(others) if others else ""))
+        return
+    name = os.path.basename(found[-1])
+    with open(found[-1], "rb") as f:
+        arch = "arm64" if f.read(5)[4:5] == b"\x02" else "arm"
+    lib = "lib64" if arch == "arm64" else "lib"
+    version = phone.hidl().get(("android.hardware.media.c2", "IComponentStore", "default"))
+    if not version:
+        if phone.aidl("android.hardware.media.c2.IComponentStore/default"):
+            out.log("video codecs: %s offers AIDL only, not handled yet; videos are decoded in software" % name)
+            return
+        version = re.search(r"c2@(\d+\.\d+)", name).group(1)
+    variant = phone.prop("vendor.media.target_variant")
+    names = ["media_codecs%s.xml" % variant] if variant.startswith("_") else []
+    names += ["media_codecs_%s.xml" % phone.prop("ro.board.platform"), "media_codecs_vendor.xml", "media_codecs.xml"]
+    codec_list = next((n for n in names if "c2.qti" in phone.read("etc/" + n)), "")
+    if not codec_list:
+        out.log("video codecs: WARNING no list with c2.qti codecs (tried %s); videos are decoded in software"
+                % ", ".join(names))
+        return
+    options, rc_file = service_options(phone, "/vendor/bin/hw/" + name)
+    if not any(o.startswith("user ") for o in options):
+        options = ["class hal", "user mediacodec", "group mediadrm camera drmrpc system", "ioprio rt 4"]
+    if not any(o.startswith("task_profiles") for o in options):
+        options.append("task_profiles ProcessCapacityHigh HighPerformance")
+
+    rc = ["# %s: Qualcomm's Codec2 service from the host's vendor partition, run in Android" % NOTE,
+          "# (%s, %s, media.c2 %s; options from %s)" % (name, arch, version, rc_file or "the defaults"), ""]
+    policies = [p for p in ("codec2.vendor.base-%s.policy" % arch, "codec2.vendor.ext-%s.policy" % arch)
+                if os.path.isfile(phone.path("etc/seccomp_policy/" + p))]
+    if policies:
+        rc += ["# Its seccomp policies may not be links: the host's files over empty ones", "on post-fs"]
+        for p in policies:
+            out.files["etc/seccomp_policy/" + p] = ""
+            rc.append("    mount none /vendor_extra/etc/seccomp_policy/%s /vendor/etc/seccomp_policy/%s bind" % (p, p))
+        rc.append("")
+    rc.append("service vendor.host-qti-media-c2 /vendor_extra/bin/hw/" + name)
+    rc += ["    " + o for o in options]
+    libraries = compat.service(out, lib)
+    if libraries:
+        rc.append("    setenv LD_LIBRARY_PATH " + libraries)
+    out.files["etc/init/init.host_qti_c2.rc"] = "\n".join(rc) + "\n"
+    out.fragment("manifest_host_qti_c2.xml", "Qualcomm's Codec2 service (init.host_qti_c2.rc)",
+                 [("hidl", "android.hardware.media.c2", None, "@%s::IComponentStore/default" % version)])
+    out.log("video codecs: %s (%s), media.c2 %s, options from %s" % (name, arch, version, rc_file or "the defaults"))
+    if libraries:
+        out.log("video codecs: with VNDK %s's libraries" % compat.vndk)
+
+    out.links["etc/media_codecs_c2.xml"] = "../../vendor_extra/etc/" + codec_list
+    included = [i for i in re.findall(r'<Include\s+href="([^"/]+)"', phone.read("etc/" + codec_list))
+                if not i.startswith("media_codecs_google_") and os.path.exists(phone.path("etc/" + i))]
+    for i in included:
+        out.links["etc/" + i] = "../../vendor_extra/etc/" + i
+    out.log("video codecs: list %s, with %s" % (codec_list, ", ".join(sorted(included)) or "no others"))
+    if variant:
+        # Without it the service runs on defaults, without its target's specification
+        out.props.append(("vendor.media.target_variant", variant))
+        if os.path.isdir(phone.path("etc/media" + variant)):
+            specification(phone, out, "etc/media" + variant)
+        out.log("video codecs: target variant " + variant)
+    # ffmpeg's codecs after them, as a fallback
+    out.props.append(("debug.ffmpeg-codec2.rank.video", "0x200"))
+    if compat.needed and not libraries:
+        out.log("video codecs: WARNING a VNDK %s vendor's service needs that VNDK's libraries, "
+                "and they are not installed" % compat.vndk)
+
+
+def missing(phone):
+    """What Android borrows, declared by the vendor and not running (yet)"""
+    allocator, hidl = "android.hardware.graphics.allocator", {k[:2] for k in phone.hidl()}
+    wanted = {allocator: "IAllocator", "android.hardware.ir": "IConsumerIr",
+              "android.hardware.vibrator": "IVibrator", "android.hardware.camera.provider": "ICameraProvider"}
+    absent = set()
+    for fmt, name, _, names in phone.manifests():
+        if fmt == "aidl" and name in wanted and "camera" not in name:  # AIDL cameras are Waydroid's to find
+            if not phone.aidl("%s.%s/default" % (name, wanted[name])):
+                absent.add(name)
+        elif fmt == "hidl" and name in wanted and (name, wanted[name]) not in hidl:
+            absent.add(name)
+    return absent
+
+
+def has_allocator(phone):
+    name = "android.hardware.graphics.allocator"
+    return (name, "IAllocator", "default") in phone.hidl() or phone.aidl(name + ".IAllocator/default")
+
+
+def wait(phone, seconds):
+    """Until all that the vendor declares runs; or, as vendors also declare what a phone does not
+    have, until nothing more came for 15 s. False if there is no allocator even then."""
+    end = time.monotonic() + seconds
+    before, since = None, time.monotonic()
+    while True:
+        phone.hidl(again=True)
+        ready, absent = has_allocator(phone), missing(phone)
+        now = time.monotonic()
+        if ready and not absent:
+            return True
+        state = (ready, absent, sorted(phone.hidl()))
+        if state != before:
+            before, since = state, now
+        if now >= end or (ready and now - since >= 15):
+            return ready
+        time.sleep(1)
+
+
+def look(phone, folders):
+    out = Config()
+    vndk, sdk = phone.prop("ro.vndk.version"), phone.prop("ro.vendor.build.version.sdk")
+    out.log("vendor: %s, SDK %s, VNDK %s, platform %s" % (
+        phone.prop("ro.vendor.build.fingerprint") or "?", sdk or "?", vndk or "none",
+        phone.prop("ro.board.platform") or "?"))
+    if not phone.hidl():
+        out.log("WARNING: no list of services from Halium's Android")
+    compat = Compat(vndk, folders)
+    graphics(phone, out)
+    gpu(phone, out, compat)
+    camera(phone, out)
+    infrared(phone, out)
+    vibrator(phone, out)
+    location(out)
+    codecs(phone, out, compat)
+    if out.props:
+        out.files["etc/init/waydroid-autoconfig.rc"] = "# %s: the vendor's properties\non early-init\n%s" % (
+            NOTE, "".join("    setprop %s %s\n" % p for p in out.props))
+    return out
+
+
+def image_supports_it():
+    """The vendor image has the marker. Read from the image, which is not mounted yet."""
+    cfg = configparser.ConfigParser(interpolation=None)
+    try:
+        cfg.read(WORK + "/waydroid.cfg")
+    except configparser.Error:
+        return False
+    images = cfg.get("waydroid", "images_path", fallback=WORK + "/images")
+    try:
+        r = subprocess.run(["debugfs", "-R", "cat " + IMAGE_MARKER, images + "/vendor.img"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return NOTE in r.stdout
+
+
+class Overlay:
+    def __init__(self, work):
+        self.top = os.path.join(work, "overlay", "vendor")
+        self.state = os.path.join(work, "autoconfig")
+        self.list = os.path.join(self.state, "files")
+
+    def mine(self):
+        try:
+            with open(self.list) as f:
+                return [line.rstrip("\n") for line in f if line.strip()]
+        except OSError:
+            return []
+
+    def unchanged(self, rel, source):
+        """A library copied before. Its time is set last, so a copy cut short does not count."""
+        try:
+            a, b = os.lstat(os.path.join(self.top, rel)), os.stat(source)
+        except OSError:
+            return False
+        return (a.st_size, int(a.st_mtime)) == (b.st_size, int(b.st_mtime))
+
+    def remove(self, keep=()):
+        for rel in self.mine():
+            path = os.path.normpath(os.path.join(self.top, rel))
+            if not path.startswith(self.top + "/") or rel in keep:
+                continue
+            if os.path.lexists(path):
+                os.remove(path)
+            # and the folders this leaves empty
+            folder = os.path.dirname(path)
+            while folder != self.top:
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    break
+                folder = os.path.dirname(folder)
+        if not keep and os.path.exists(self.list):
+            os.remove(self.list)
+
+    def write(self, out):
+        os.makedirs(self.state, exist_ok=True)
+        before = self.mine()
+        keep = {rel for rel, source in out.copies.items() if rel in before and self.unchanged(rel, source)}
+        self.remove(keep)
+        mine = []
+        for rel in sorted(list(out.files) + list(out.links) + list(out.copies)):
+            if rel in keep:
+                mine.append(rel)
+            elif os.path.lexists(os.path.join(self.top, rel)):
+                out.log("%s: there is one in the overlay already, which is kept" % rel)
+            else:
+                mine.append(rel)
+        # noted before they are written, so that a crash leaves nothing unknown behind
+        with open(self.list, "w") as f:
+            f.writelines(rel + "\n" for rel in mine)
+        for rel in mine:
+            path = os.path.join(self.top, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if rel in keep:
+                continue
+            if rel in out.copies:
+                shutil.copy2(out.copies[rel], path)
+                os.chmod(path, 0o644)
+            elif rel in out.links:
+                os.symlink(out.links[rel], path)
+            else:
+                with open(path, "w") as f:
+                    f.write(out.files[rel])
+                os.chmod(path, 0o644)
+
+    def note(self, report):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "report.txt"), "w") as f:
+            f.write("\n".join(report) + "\n")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for flag in ("--dry-run", "--show", "--remove"):
+        p.add_argument(flag, action="store_true")
+    p.add_argument("--wait", nargs="?", type=float, const=60)
+    p.add_argument("--root", default="")
+    p.add_argument("--vendor", default="/vendor")
+    p.add_argument("--compat", default="")
+    args = p.parse_args()
+    os.umask(0o022)
+    overlay = Overlay(args.root or WORK)
+    if args.remove:
+        overlay.remove()
+        return
+    only_look = args.dry_run or args.show
+    if not only_look and not args.root and not image_supports_it():
+        overlay.remove()
+        overlay.note(["Waydroid's image has no %s: nothing to set up" % IMAGE_MARKER])
+        print("this image is not set up by waydroid-autoconfig")
+        return
+    phone = Phone(args.vendor)
+    if args.wait is not None and not wait(phone, args.wait) and not only_look:
+        overlay.note(["No graphics memory service on the host after %g s: left as it was" % args.wait])
+        sys.exit("no graphics memory service on the host: Waydroid's overlay left as it was")
+    out = look(phone, [args.compat] if args.compat else COMPAT)
+    if only_look:
+        print("\n".join(out.report))
+        for rel in sorted(out.files):
+            print("file", rel)
+            if args.show:
+                print("".join("    | %s\n" % line for line in out.files[rel].splitlines()), end="")
+        for rel, target in sorted(out.links.items()):
+            print("link", rel, "->", target)
+        for folder in sorted({os.path.dirname(rel) for rel in out.copies}):
+            names = sorted(os.path.basename(rel) for rel in out.copies if os.path.dirname(rel) == folder)
+            print("copies %s/: %s" % (folder, names[0] if len(names) == 1 else "%d libraries" % len(names)))
+        return
+    overlay.write(out)
+    overlay.note(out.report)
+    print("\n".join(out.report))
+
+
+if __name__ == "__main__":
+    main()
