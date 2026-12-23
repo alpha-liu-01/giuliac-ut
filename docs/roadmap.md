@@ -331,10 +331,10 @@ uses the first part itself: one Android image for every phone, whose hardware `w
 (`addons/android/`) finds each time Android starts. The Android addon has an installer, tried on the
 build computer only; its test on a second phone is parked. The graphics addon (`addons/graphics/`) has its
 first layer, Vulkan and OpenGL drivers, which ran on the Ace 5. Its second, display libraries with
-fixes for UBports' stable release, ran on the Ace 5 from memory; its installer and boot unit wait for a
-phone with an untouched 24.04-2.x. The refresh rate slider for other phones is in it since 0.2.0; its
-service has switched the Ace 5's panel, the slider itself has only run on the build computer. X11 on the
-GPU is an option since 0.3.0 (`--x11`); its files passed their tests on the Ace 5 from memory.
+fixes for UBports' stable release, ran on the Ace 5 from memory. On 2026-12-23 0.3.1 was installed on a
+Nothing Phone (1) with an untouched 24.04-2.x, which now has 60, 90 and 120 Hz with the slider. X11 on the
+GPU is an option since 0.3.0 (`--x11`); it passed its tests on the Ace 5 from memory and,
+installed, on the Phone (1).
 
 ### Later: the Nothing Phone (3)
 

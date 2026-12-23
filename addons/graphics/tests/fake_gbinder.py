@@ -4,6 +4,7 @@ import json
 import os
 import struct
 import time
+import weakref
 
 CONF, ACTIVE, LOG, DEAD = "/tmp/fake.json", "/tmp/fake.active", "/tmp/fake.log", "/tmp/fake.dead"
 AIDL, HIDL = "vendor.qti.hardware.display.config.IDisplayConfig", "vendor.display.config@2.0::IDisplayConfig"
@@ -32,10 +33,13 @@ def set_active(i):
 
 
 class Reader:
-    def __init__(self, items):
-        self.items = list(items)
+    def __init__(self, reply):
+        self.items = list(reply.items)
+        self.reply = weakref.ref(reply)
 
     def _next(self, kind):
+        # The real one does not keep the reply, and then reads freed memory (Nothing Phone (1), 2026-12-23)
+        assert self.reply() is not None, "read after the reply was freed"
         if not self.items or self.items[0][0] != kind:
             return False, 0
         return True, self.items.pop(0)[1]
@@ -58,7 +62,7 @@ class Reply:
         self.items = items
 
     def init_reader(self):
-        return Reader(self.items)
+        return Reader(self)
 
 
 class Request:

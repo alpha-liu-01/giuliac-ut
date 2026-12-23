@@ -159,6 +159,7 @@ class DisplayConfig:
                 req.append_int32(i)
             reply, status = self.client.transact_sync_reply(code, req)
             if reply is not None:
+                self.reply = reply              # the reader points into it, and does not keep it itself
                 r = reply.init_reader()
                 exception = r.read_int32()[1]
                 if exception != 0:

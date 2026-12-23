@@ -7,7 +7,8 @@ own graphics (Lomiri and its apps) stay as they are; only programs started with 
 If you ask for it, it also fixes **Ubuntu Touch's own display**: see "Display libraries with fixes" below.
 
 **This is an early version.** Its driver has run on the OnePlus Ace 5 (Adreno 750). The same source and
-changes have also run on the Adreno 619 and 642L. The installer has not been used on a phone yet.
+changes have also run on the Adreno 619 and 642L. The Nothing Phone (1) (Adreno 642L) was the first phone with the
+whole package installed, on 2026-12-23.
 
 ## Which phones
 
@@ -64,11 +65,12 @@ Touch's own libraries:
 than one and whose maker's display program lets it be changed. Qualcomm's newer ones do, in two ways; the addon
 finds the right one. It takes effect at once, and is kept. A lower rate saves battery. On other phones there is no slider.
 
-This part is new. Its files have run on the OnePlus Ace 5 (Adreno 750), and the same fixes on a phone with an
-Adreno 619. It has not been installed from this package on a phone yet.
+This part is new. It is installed from this package on a Nothing Phone (1) (Adreno 642L), its files have run on the
+OnePlus Ace 5 (Adreno 750), and the same fixes on a phone with an Adreno 619.
 
-The slider's service has switched the screen of the OnePlus Ace 5. The slider itself, and the service on phones with
-Qualcomm's older interface, have only been tried on a computer so far.
+On the Nothing Phone (1), which otherwise stays at 60 Hz, the slider gives 60, 90 and 120 Hz, and Lomiri draws at each of
+them. The phone keeps the maker's rate until you move the slider. The service has also switched the Ace 5's screen,
+through Qualcomm's newer interface.
 
 They are made for **24.04-2.x stable, version 3**. On another version, or after an update that brings a newer
 library, the system's own is used, and nothing breaks; a newer addon brings the fixes back.
@@ -100,7 +102,8 @@ option, which includes `--compositor`, the phone gets another build of it:
 - games can choose lower resolutions, which are scaled up to the screen.
 
 These files passed their tests on the OnePlus Ace 5, upright and in landscape: OpenGL at 117 to 120 frames a second on its
-120 Hz screen, lower resolutions, and the browser beside them. **No other phone has tried them.** To be careful, install `--compositor` first and add this when that works. If X11
+120 Hz screen, lower resolutions, and the browser beside them. On the Nothing Phone (1) they passed as well, at 114 to 116
+frames a second. **No other phone has tried them.** To be careful, install `--compositor` first and add this when that works. If X11
 programs show wrong pictures or do not start, take it out again with `sudo sh install.sh --no-x11` and a restart, and please
 report your phone's model and the output of `gpu-check --x11`. The way back from a black screen is the same as above.
 

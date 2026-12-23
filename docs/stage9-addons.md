@@ -265,8 +265,7 @@ Each step gets a dated section here. Steps that write to a phone wait for the ma
   the addon's own folder, a run command, the report tool.
   *Done when:* `vkcube` and an OpenGL 4.6 program run on both phones, and Lomiri's own graphics are
   unchanged. A tester with a 4.19 phone (the Fairphone 4 first) settles the kernel question.
-- **G2. Refresh rate and governor. Built 2026-12-22** (below); its service works on the Ace 5, the slider waits for
-  another phone. One service with HIDL and AIDL back ends and a neutral D-Bus
+- **G2. Refresh rate and governor. Done 2026-12-23** (below): the slider works on the Phone (1), its service on both. One service with HIDL and AIDL back ends and a neutral D-Bus
   name in place of `io.giuliac.Display1`.
   *Done when:* the rate can be read and set on both phones, and a phone without the service shows no
   slider.
@@ -275,12 +274,12 @@ Each step gets a dated section here. Steps that write to a phone wait for the ma
   takes a new release, rebuilds every patched library and writes the new hashes.
   *Done when:* measured frame rates and the crash tests of stage 3 pass on both phones, and an
   unknown build falls back to stock.
-- **G4. X11 on the GPU. Built 2026-12-22** (below); its files work on the Ace 5 from memory. With
+- **G4. X11 on the GPU. Built 2026-12-22** (below); works on the Ace 5 from memory and installed on the Phone (1). With
   this port's Xwayland (DRI3), as one gated group with its Mir and
   qtmir parts.
 - **G5. Release.** Porting guide and `AGENTS.md` (`addons/graphics/docs/porting.md`, `addons/graphics/AGENTS.md`)
-  and licences: done 2026-12-22. Open: a first installation on an untouched 24.04-2.x (the maintainer is
-  putting the Phone (1) back to Ubuntu Touch for it), its own repository, giuliac-ut switches to it.
+  and licences: done 2026-12-22. First installation on an untouched
+  24.04-2.x: the Phone (1), 2026-12-23, X11 included. Open: its own repository, giuliac-ut switches to it.
 
 **W. Android addon**
 
@@ -1061,6 +1060,44 @@ beside this port's own service. Lomiri was not restarted.
 This port's Brightness page is its own, so the addon leaves it alone on the Ace 5. That needs a phone with an
 untouched 24.04-2.x. The step is done when the rate can be read and set on both phones: the Ace 5's half is.
 
+### The Nothing Phone (1), 2026-12-23: first contact
+
+The maintainer put 24.04-2.3 stable (version 3) back on the Phone (1). Untouched, it has no 120 Hz: the panel's modes
+are 60, 120 and 90 Hz, the composer starts in the first, and nothing in Ubuntu Touch asks for another. **No kernel or
+device patch is needed**, as the kernel already offers all three. The addon's service is meant for exactly this: one
+service, one slider, and the phone's own list of modes. At first it was only read.
+
+- **All 11 system files the addon replaces** (both layers, X11 too) are the versions it was built for.
+- **The older interface (HIDL) answered, but the service read nothing from it.** python3-gbinder's reader points into the
+  reply without keeping it, and the service kept only the reader: it read freed memory. stone's program held the reply by
+  chance. The newer interface (AIDL) had the same mistake and worked on the Ace 5 by luck. Fixed for both in **0.3.1**;
+  five of five tries then gave the three modes (60, 120 and 90 Hz, all 1080x2400).
+- **Why the tests missed it:** the played composer (`tests/fake_gbinder.py`) kept its replies. It now refuses to be
+  read after the reply is gone; 0.3.0 fails with it, 0.3.1 passes. All 109 checks pass on stable and daily.
+- **This port's own service** (`display-config.py`) had the mistake too. Fixed in the source, not yet on the Ace 5.
+- `sudo` asks for the phone's passcode here, so the maintainer runs the installer in a terminal.
+
+**Installed the same morning** (0.3.1, `--compositor`), the first real installation of the addon:
+
+- `--check` and the installer found the Adreno 642L and all five parts fitting. `gpu-check`: Vulkan 1.3.363, OpenGL 4.6.
+- All installed files equal the package's; the X11 files were left out, as asked.
+- After the restart all five parts were in use before Lomiri started, the rate service was ready within a second, and
+  the unlock was noticed. No crash, no graphics fault in the kernel's log.
+- The maintainer moved the slider: no stutter, no flicker. Measured meanwhile on the kernel's own timestamps, while
+  System Settings and Lomiri were scrolled:
+
+| Slider | The panel | Frames shown a second while something moved (mean, best) |
+| --- | --- | --- |
+| 60 | 59.9 Hz | 59, 59.9 |
+| 90 | 89.9 Hz | 88, 89.9 |
+| 120 | 120.0 Hz | 112, 120.0 |
+
+At 120 Hz most frames came 8.34 ms apart; the lower mean is from single missed frames and the pauses of a finger. There
+is no measurement of the untouched system at 120 Hz, as it cannot be switched there.
+
+After the next restart (10:34, for X11, below) the kept 120 Hz came back by itself, set within a second of the service's
+start. Not shown yet: the way back after failed boots.
+
 ## G4, 2026-12-22: X11 programs on the GPU
 
 `ut-graphics-addon-0.3.0.tar.xz` (8.2 MB, 49 MB unpacked) has this port's X11 work as an option of its own, `install.sh
@@ -1119,13 +1156,36 @@ Mir's library, qtmir's server library, `Shell.qml` and the browser setting are t
 
 **Not shown, and to be careful with:**
 
-- **No phone but the Ace 5 has run it.** Two things were measured on the Adreno 750 only: the distance between a picture's
+- **Two phones have run it** (since 2026-12-23, below). Two things were measured on the Adreno 750 and 642L only: the distance between a picture's
   rows (the "pitch") that gralloc and Turnip agree on, and how the driver treats pictures without
   transparency (`xwayland-0002`, `0003`). If the pitch differs on another GPU, Xwayland refuses the picture and logs why.
-- **Older kernels** (dma-buf heaps came with Linux 5.6) may lack `/dev/dma_heap/system`, where Turnip here takes the
-  memory for shared pictures.
-- The real gate, the installer and the boot unit, as for the other parts: they need an untouched 24.04-2.x.
+- **Older kernels** (dma-buf heaps came with Linux 5.6) may lack `/dev/dma_heap/system`, where Turnip on the Ace 5 takes
+  the memory for shared pictures. With 5.4 and ION it works (below); 4.x has not been tried.
 - The start script's change by itself: this phone's device file asks for the GPU anyway.
+
+**On the Nothing Phone (1)** (2026-12-23, 0.3.1, `install.sh --x11`): installed over the running display fixes. After the
+restart the group was in use in place of `mir1` and `qtmir`, and the unlock was noticed.
+
+| Test | Upright | Sideways |
+| --- | --- | --- |
+| The X screen, and sizes to choose from | 1080x2400, 20 | 2400x1080, 33 |
+| `glxgears` (Zink on Turnip), at 120 Hz | 114 to 116 fps | 115 fps |
+| `vkcube` (Turnip) | right picture | not run |
+| Frames of the window's size | 60 of 60 shown without a copy | 60 of 60 |
+| A lower mode of the screen's shape (720x1600, 1600x720) | fills the screen | fills the screen |
+| 1920x1080 | not run | centred, black bars left and right |
+| A smaller picture in a fullscreen window | fills the screen | fills the screen |
+| A borderless window asking for fullscreen as games do | not run | fullscreen |
+
+- **The pitch agrees on the Adreno 642L too:** DRI3 took a program's picture and drew into it (4000 of 4000 sampled
+  pixels each way), and refused the three wrong ones. An opaque window with a low alpha was solid.
+- **An older kernel works:** 5.4 has no `/dev/dma_heap`, only ION, and Turnip uses that. The two test tools in
+  `tools/phone-debug/` now do so as well.
+- No GPU fault, no crash; Lomiri and Xwayland kept their processes.
+- `adbd` crashed once during the tests and came back by itself. It is not part of the addon, and looks like the crash
+  the maintainer's adbd !12 is about.
+- Morph loaded pages (the maintainer: "works fine"), with `--display=none` in the session; closed and opened again
+  without an error, on the GPU's own driver.
 
 **With this, the graphics addon has everything planned for it** but the release itself (G5).
 

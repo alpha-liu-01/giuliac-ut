@@ -40,6 +40,7 @@ import sys
 import time
 
 DMA_HEAP_IOCTL_ALLOC, DMA_BUF_IOCTL_SYNC = 0xC0184800, 0x40086200
+ION_IOC_ALLOC, ION_IOC_HEAP_QUERY = 0xC0184900, 0xC0184908
 SYNC_WRITE, SYNC_END = 2, 4
 MOD_LINEAR = 0
 
@@ -110,7 +111,25 @@ def err_text(e):
     return t
 
 
+def ion_alloc(size):
+    """The same from ION, on kernels before 5.6 (the Nothing Phone (1)'s 5.4), as Turnip does there."""
+    h = os.open("/dev/ion", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        heaps = (C.c_char * (52 * 32))()                    # struct ion_heap_data[32]
+        query = bytearray(struct.pack("<IIQII", 32, 0, C.addressof(heaps), 0, 0))
+        fcntl.ioctl(h, ION_IOC_HEAP_QUERY, query)
+        found = [struct.unpack_from("<32sII", bytes(heaps), 52 * i) for i in range(struct.unpack_from("<I", query)[0])]
+        heap = next(n for name, _, n in found if name.split(b"\0")[0] == b"system")
+        data = bytearray(struct.pack("<QIIII", size, 1 << heap, 0, 0, 0))
+        fcntl.ioctl(h, ION_IOC_ALLOC, data)
+    finally:
+        os.close(h)
+    return struct.unpack("<QIIII", data)[3]
+
+
 def heap_alloc(size):
+    if not os.path.exists("/dev/dma_heap/system"):
+        return ion_alloc(size)
     h = os.open("/dev/dma_heap/system", os.O_RDONLY | os.O_CLOEXEC)
     try:
         data = bytearray(struct.pack("<QIIQ", size, 0, os.O_RDWR | os.O_CLOEXEC, 0))

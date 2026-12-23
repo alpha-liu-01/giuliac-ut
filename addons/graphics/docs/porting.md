@@ -24,10 +24,12 @@ UBports', and the addon leaves that part alone.
 | --- | --- | --- | --- | --- |
 | OnePlus Ace 5 | 750, 6.1 | these files | these files, from memory | these files, from memory |
 | Redmi Note 12 5G (`stone`) | 619, 5.4 | the same source, in other builds | the same fixes, in daily use | no |
-| Nothing Phone (1) | 642L, 5.4 | the same source, under Droidian | no | no |
+| Nothing Phone (1) | 642L, 5.4 | **installed** | **installed**, with the refresh rate slider | **installed** |
 
-The installer, the start at boot and the check of the system's files have only run on a computer so far, in UBports' own
-system in a container. **You may be the first.** Read "If the screen stays black" in the README before you begin.
+The installer, the start at boot and the check of the system's files have run on one phone, the Nothing Phone (1)
+(24.04-2.x stable, version 3, on 2026-12-23), and on a computer in UBports' own system. The way back after two failed
+boots has only run on the computer. **You may be the first with your phone.** Read "If the screen stays black" in the
+README before you begin.
 
 ## Try it, one part at a time
 

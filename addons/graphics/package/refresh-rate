@@ -45,6 +45,28 @@ class Refused(ValueError):
     """The service answered, with an error."""
 
 
+class Reply:
+    """Reads a reply. python3-gbinder's reader points into the reply without keeping it: the reply has to stay
+    until everything is read, or what is read is freed memory."""
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.reader = reply.init_reader()
+
+    def int32(self):
+        return val(self.reader.read_int32())
+
+    def uint64(self):
+        return val(self.reader.read_uint64())
+
+    def bytes(self):
+        try:
+            out = self.reader.read_hidl_vec()
+        except ValueError:                      # python3-gbinder, for an empty one
+            out = None
+        return b"" if out is None else bytes(out)
+
+
 def val(result):
     ok, v = result
     if not ok:
@@ -73,23 +95,23 @@ class Aidl:
         reply, status = self.client.transact_sync_reply(code, req)
         if reply is None:
             raise RuntimeError("call %d failed: %s" % (code, status))
-        r = reply.init_reader()
-        exception = val(r.read_int32())
+        r = Reply(reply)
+        exception = r.int32()
         if exception:
             raise Refused("call %d: exception %d" % (code, exception))
         return r
 
     def modes(self):
         found = {}
-        for i in range(val(self.call(self.COUNT, self.PRIMARY).read_int32())):
+        for i in range(self.call(self.COUNT, self.PRIMARY).int32()):
             r = self.call(self.ATTRIBUTES, i, self.PRIMARY)
-            val(r.read_int32())                 # there is an object
-            val(r.read_int32())                 # its size
-            found[i] = [val(r.read_int32()) for _ in range(3)]
+            r.int32()                           # there is an object
+            r.int32()                           # its size
+            found[i] = [r.int32() for _ in range(3)]
         return found
 
     def active(self):
-        return val(self.call(self.ACTIVE, self.PRIMARY).read_int32())
+        return self.call(self.ACTIVE, self.PRIMARY).int32()
 
     def switch(self, mode):
         self.call(self.SET, self.PRIMARY, mode)
@@ -119,14 +141,14 @@ class Hidl:
         req.append_hidl_string("ut-graphics-addon")
         req.append_local_object(self.callback)
         r = self.reply(self.REGISTER, req)
-        self.handle = val(r.read_uint64())
+        self.handle = r.uint64()
 
     def reply(self, code, req):
         reply, status = self.client.transact_sync_reply(code, req)
         if reply is None:
             raise RuntimeError("call %d failed: %s" % (code, status))
-        r = reply.init_reader()
-        error = val(r.read_int32()) or val(r.read_int32())      # HIDL's own, then the service's
+        r = Reply(reply)
+        error = r.int32() or r.int32()      # HIDL's own, then the service's
         if error:
             raise Refused("call %d: error %d" % (code, error))
         return r
@@ -138,12 +160,7 @@ class Hidl:
         w.append_int32(op)
         w.append_hidl_vec(data, len(data), 1)
         w.append_hidl_vec(None)
-        r = self.reply(self.PERFORM, req)
-        try:
-            out = r.read_hidl_vec()
-        except ValueError:                      # python-gbinder, for an empty one
-            out = None
-        return b"" if out is None else bytes(out)
+        return self.reply(self.PERFORM, req).bytes()
 
     def modes(self):
         count = struct.unpack_from("<I", self.perform(self.COUNT, struct.pack("<i", self.PRIMARY)))[0]
