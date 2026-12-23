@@ -9,13 +9,16 @@ services Halium runs, the manifests, init scripts and codec lists of the vendor 
 properties) and writes files into Waydroid's overlay, /var/lib/waydroid/overlay/vendor/:
 
   etc/vintf/manifest/   the host's HALs that Android borrows: graphics memory, camera, IR, vibrator,
-                        and location from Ubuntu Touch where there is a bridge for it
+                        and location and vibration from Ubuntu Touch where there is a bridge for them
   etc/init/             Qualcomm's Codec2 service run from /vendor_extra, and a few properties
   etc/, lib64/hw/       links to the vendor's codec list and graphics mapper, and a copy of the codec
                         service's settings without a plug-in that cannot work in Waydroid
 
   lib/, lib64/          for an older vendor, that Android version's libraries, copied from
                         vndk-compat/<vndk>/ (addons/android/vndk-compat) once, not at each start
+
+  ../system/            LineageOS's setup assistant, hidden: Waydroid sets its language, time zone and
+                        what else it asks for (patches/waydroid/0006)
 
 Waydroid itself declares AIDL cameras and gralloc5 (its helpers/lxc.py), so they are left to it.
 
@@ -29,6 +32,8 @@ not expect these files. What was found, and why, is in /var/lib/waydroid/autocon
   --root DIR     write below DIR instead of /var/lib/waydroid, whatever the image
   --vendor DIR   read DIR as the vendor partition
   --compat DIR   take an older vendor's libraries from DIR
+  --waydroid DIR read DIR as Waydroid's program folder
+  --sessions DIR read DIR as the folder of the users' runtime folders
   --wait [S]     wait up to S seconds (60) for Halium's services first, for a start at boot. If there is no
                  graphics memory service by then, what an earlier start wrote stays
   --remove       remove what this wrote
@@ -36,9 +41,11 @@ not expect these files. What was found, and why, is in /var/lib/waydroid/autocon
 import argparse
 import configparser
 import glob
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -52,6 +59,9 @@ IMAGE_MARKER = "/etc/waydroid-autoconfig"  # in the vendor image
 NOTE = "waydroid-autoconfig"
 # Serves Android a GNSS HAL from Ubuntu Touch's location service, in the user's session
 GNSS_BRIDGE = "waydroid-gnss-bridge.py"
+# Serves it a vibrator, and says so here in the user's runtime folder once it has found a motor it can drive
+VIBRATOR_BRIDGE, VIBRATOR_STATUS = "waydroid-vibrator-bridge.py", "ut-android-vibration.json"
+SETUP_ASSISTANT = "../system/system_ext/priv-app/LineageSetupWizard"
 
 
 class Phone:
@@ -145,7 +155,7 @@ class Config:
     """The files to write, relative to the overlay's vendor folder, and the report."""
 
     def __init__(self):
-        self.files, self.links, self.copies, self.props, self.report = {}, {}, {}, [], []
+        self.files, self.links, self.copies, self.hidden, self.props, self.report = {}, {}, {}, [], [], []
 
     def log(self, text):
         self.report.append(text)
@@ -222,8 +232,28 @@ def infrared(phone, out):
         out.log("IR: none on the host")
 
 
-def vibrator(phone, out):
+def bridged_vibrator(sessions):
+    for f in glob.glob(sessions + "/*/" + VIBRATOR_STATUS):
+        try:
+            with open(f) as status:
+                pid = int(json.load(status)["pid"])
+            with open("/proc/%d/cmdline" % pid, "rb") as c:
+                if VIBRATOR_BRIDGE.encode() in c.read():
+                    return True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass        # an old one, of a bridge that is gone
+    return False
+
+
+def vibrator(phone, out, sessions):
     name = "android.hardware.vibrator"
+    bridge = bridged_vibrator(sessions)
+    if bridge:
+        out.log("vibrator: through its bridge, with a strength of its own")
+        if not phone.aidl(name + ".IVibrator/default"):
+            out.fragment("manifest_host_vibrator.xml", "the phone's motor, by " + VIBRATOR_BRIDGE,
+                         [("aidl", name, "2", "IVibrator/default")])
+            return
     if not phone.aidl(name + ".IVibrator/default"):
         old = any(k[0] == name for k in phone.hidl())
         out.log("vibrator: " + ("HIDL only, which Android 16 no longer uses" if old else "none found on the host"))
@@ -232,7 +262,7 @@ def vibrator(phone, out):
     version = next((v for fmt, n, v, _ in phone.manifests() if fmt == "aidl" and n == name and v), "1")
     out.fragment("manifest_host_vibrator.xml", "the host's vibrator, through /dev/host_binder",
                  [("aidl", name, version, "IVibrator/default")])
-    out.log("vibrator: host AIDL, version " + version)
+    out.log("vibrator: %shost AIDL, version %s" % ("if the bridge stops, " if bridge else "", version))
 
 
 def runs(program):
@@ -459,7 +489,19 @@ def wait(phone, seconds):
         time.sleep(1)
 
 
-def look(phone, folders):
+def setup_assistant(out, waydroid):
+    # Only with a Waydroid that then tells Android it is set up
+    try:
+        with open(waydroid + "/tools/services/user_manager.py") as f:
+            if "SETUP_ASSISTANT" not in f.read():
+                return
+    except OSError:
+        return
+    out.hidden.append(SETUP_ASSISTANT)
+    out.log("setup assistant: hidden, Waydroid does its part")
+
+
+def look(phone, folders, waydroid, sessions):
     out = Config()
     vndk, sdk = phone.prop("ro.vndk.version"), phone.prop("ro.vendor.build.version.sdk")
     out.log("vendor: %s, SDK %s, VNDK %s, platform %s" % (
@@ -472,9 +514,10 @@ def look(phone, folders):
     gpu(phone, out, compat)
     camera(phone, out)
     infrared(phone, out)
-    vibrator(phone, out)
+    vibrator(phone, out, sessions)
     location(out)
     codecs(phone, out, compat)
+    setup_assistant(out, waydroid)
     if out.props:
         out.files["etc/init/waydroid-autoconfig.rc"] = "# %s: the vendor's properties\non early-init\n%s" % (
             NOTE, "".join("    setprop %s %s\n" % p for p in out.props))
@@ -499,7 +542,8 @@ def image_supports_it():
 
 class Overlay:
     def __init__(self, work):
-        self.top = os.path.join(work, "overlay", "vendor")
+        self.root = os.path.join(work, "overlay")
+        self.top = os.path.join(self.root, "vendor")    # what the names in the list are relative to
         self.state = os.path.join(work, "autoconfig")
         self.list = os.path.join(self.state, "files")
 
@@ -521,13 +565,13 @@ class Overlay:
     def remove(self, keep=()):
         for rel in self.mine():
             path = os.path.normpath(os.path.join(self.top, rel))
-            if not path.startswith(self.top + "/") or rel in keep:
+            if not path.startswith(self.root + "/") or rel in keep:
                 continue
             if os.path.lexists(path):
                 os.remove(path)
             # and the folders this leaves empty
             folder = os.path.dirname(path)
-            while folder != self.top:
+            while folder not in (self.top, self.root):
                 try:
                     os.rmdir(folder)
                 except OSError:
@@ -542,7 +586,7 @@ class Overlay:
         keep = {rel for rel, source in out.copies.items() if rel in before and self.unchanged(rel, source)}
         self.remove(keep)
         mine = []
-        for rel in sorted(list(out.files) + list(out.links) + list(out.copies)):
+        for rel in sorted(list(out.files) + list(out.links) + list(out.copies) + out.hidden):
             if rel in keep:
                 mine.append(rel)
             elif os.path.lexists(os.path.join(self.top, rel)):
@@ -553,7 +597,7 @@ class Overlay:
         with open(self.list, "w") as f:
             f.writelines(rel + "\n" for rel in mine)
         for rel in mine:
-            path = os.path.join(self.top, rel)
+            path = os.path.normpath(os.path.join(self.top, rel))
             os.makedirs(os.path.dirname(path), exist_ok=True)
             if rel in keep:
                 continue
@@ -562,6 +606,11 @@ class Overlay:
                 os.chmod(path, 0o644)
             elif rel in out.links:
                 os.symlink(out.links[rel], path)
+            elif rel in out.hidden:
+                try:
+                    os.mknod(path, stat.S_IFCHR, os.makedev(0, 0))  # overlayfs's sign for "not there"
+                except OSError as e:
+                    out.log("WARNING: %s cannot be hidden: %s" % (os.path.basename(rel), e.strerror))
             else:
                 with open(path, "w") as f:
                     f.write(out.files[rel])
@@ -581,6 +630,8 @@ def main():
     p.add_argument("--root", default="")
     p.add_argument("--vendor", default="/vendor")
     p.add_argument("--compat", default="")
+    p.add_argument("--waydroid", default="/usr/lib/waydroid")
+    p.add_argument("--sessions", default="/run/user")
     args = p.parse_args()
     os.umask(0o022)
     overlay = Overlay(args.root or WORK)
@@ -597,7 +648,7 @@ def main():
     if args.wait is not None and not wait(phone, args.wait) and not only_look:
         overlay.note(["No graphics memory service on the host after %g s: left as it was" % args.wait])
         sys.exit("no graphics memory service on the host: Waydroid's overlay left as it was")
-    out = look(phone, [args.compat] if args.compat else COMPAT)
+    out = look(phone, [args.compat] if args.compat else COMPAT, args.waydroid, args.sessions)
     if only_look:
         print("\n".join(out.report))
         for rel in sorted(out.files):
@@ -606,6 +657,8 @@ def main():
                 print("".join("    | %s\n" % line for line in out.files[rel].splitlines()), end="")
         for rel, target in sorted(out.links.items()):
             print("link", rel, "->", target)
+        for rel in out.hidden:
+            print("hides", os.path.normpath("vendor/" + rel))
         for folder in sorted({os.path.dirname(rel) for rel in out.copies}):
             names = sorted(os.path.basename(rel) for rel in out.copies if os.path.dirname(rel) == folder)
             print("copies %s/: %s" % (folder, names[0] if len(names) == 1 else "%d libraries" % len(names)))

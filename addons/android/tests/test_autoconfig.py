@@ -56,7 +56,8 @@ class Phone:
             json.dump(facts, f)
 
     def run(self, *args, fails=False):
-        r = subprocess.run([sys.executable, "-I", "-B", TOOL, "--vendor", self.vendor, "--root", self.work, *args],
+        r = subprocess.run([sys.executable, "-I", "-B", TOOL, "--vendor", self.vendor, "--root", self.work,
+                            "--waydroid", self.d.name + "/waydroid", "--sessions", self.d.name + "/sessions", *args],
                            env={"PATH": self.bin + ":/usr/bin:/bin"}, capture_output=True, text=True)
         assert (r.returncode != 0) == fails, r.stderr
         return r.stdout
@@ -283,6 +284,52 @@ class Test(unittest.TestCase):
             self.assertIn(gnss, p.tree())
         finally:
             bridge.kill(); bridge.wait()
+
+    def test_vibration_bridge(self):
+        def tell(pid):
+            os.makedirs(p.d.name + "/sessions/32011", exist_ok=True)
+            with open(p.d.name + "/sessions/32011/ut-android-vibration.json", "w") as f:
+                f.write(pid if isinstance(pid, str) else json.dumps({"pid": pid}))
+        p = ace5()
+        bridge = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "/x/waydroid-vibrator-bridge.py"])
+        try:
+            time.sleep(0.2)
+            self.assertNotIn("bridge, with", p.run())   # it runs, but has no motor (yet)
+            tell(bridge.pid)
+            self.assertIn("through its bridge, with a strength", p.run())
+            self.assertEqual(p.hals("manifest_host_vibrator.xml"), [("aidl", "android.hardware.vibrator", "2", "IVibrator/default")])
+            for old in (os.getpid(), "", "[]", '{"pid": null}'):
+                tell(old)
+                self.assertNotIn("bridge, with", p.run())
+            p = Phone(hidl=["android.hardware.vibrator@1.3::IVibrator/default"])
+            self.assertIn("HIDL only", p.run())
+            tell(bridge.pid)
+            self.assertNotIn("HIDL only", p.run())
+            self.assertIn("etc/vintf/manifest/manifest_host_vibrator.xml", p.tree())
+        finally:
+            bridge.kill(); bridge.wait()
+
+    def test_setup_assistant(self):
+        p = ace5()
+        top = p.work + "/overlay"
+        hidden = top + "/system/system_ext/priv-app/LineageSetupWizard"
+        tool = p.d.name + "/waydroid/tools/services/user_manager.py"
+        os.makedirs(os.path.dirname(tool))
+        for text, there in (("", False), ('SETUP_ASSISTANT = "/x"', True), ('SETUP_ASSISTANT = "/x"', True), ("", False)):
+            with open(tool, "w") as f:
+                f.write(text)
+            p.run()
+            self.assertEqual(os.path.lexists(hidden), there)
+            if there:
+                st = os.lstat(hidden)
+                self.assertTrue(stat.S_ISCHR(st.st_mode) and st.st_rdev == 0)
+        self.assertFalse(os.path.exists(top + "/system"))
+        with open(tool, "w") as f:
+            f.write("SETUP_ASSISTANT")
+        os.makedirs(os.path.dirname(hidden)); open(os.path.dirname(hidden) + "/mine", "w").close()
+        self.assertIn("hides system/system_ext/priv-app/LineageSetupWizard", p.run("--dry-run"))
+        p.run(); p.run("--remove")
+        self.assertEqual(os.listdir(os.path.dirname(hidden)), ["mine"])
 
     def test_look_only_writes_nothing(self):
         p = ace5()

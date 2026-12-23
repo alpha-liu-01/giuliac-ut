@@ -1,0 +1,2 @@
+# Where the Android image is, for the installer: the address above system/ and vendor/, which
+# tools/waydroid/make-ota.sh makes. Empty: it has no public address yet, sudo sh install.sh --images ADDRESS

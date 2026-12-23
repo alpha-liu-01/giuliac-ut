@@ -6,16 +6,20 @@ cameras and video hardware. It builds on Waydroid, which Ubuntu Touch already ha
 - a window and an icon for each Android app; the Back gesture, a swipe up from the bottom edge;
   landscape;
 - your phone's hardware, found by itself each time Android starts;
+- a strength for all of Android's vibrations (on phones with a Qualcomm motor);
 - Android's location from Ubuntu Touch;
 - a folder shared with Android, on phones with kernel 5.12 or later.
 
 **This is an early version.** So far it is made for phones with a Qualcomm chip and Android 11 or later
-underneath. The Android side has been used on the OnePlus Ace 5; the addon itself has not been on
-a phone yet. Back up what you would not want to lose.
+underneath. It has been used on the OnePlus Ace 5 (as part of its Ubuntu Touch) and the Nothing Phone (1).
+Back up what you would not want to lose.
 
 ## Before you start
 
 - Ubuntu Touch 24.04-2.x, and about 3 GB free.
+- The graphics addon of the same project with `--compositor`, for a window for each app. Without its fix
+  Lomiri, and all open apps with it, can end when you come back to an Android app that you left with Back.
+  Android then starts in one window.
 - Developer mode, and a terminal: the Terminal app, or `adb shell` from a computer.
 - If you use Waydroid already: your Android apps and data stay, but they will run on another Android
   image. That is not tested when coming from an older Android, so make a backup of
@@ -35,21 +39,31 @@ The last line writes nothing. It says what your phone would get, and warns if so
 If you are happy with it:
 
 ```sh
-sudo sh install.sh
+sudo sh install.sh --images ADDRESS
 ```
 
-Then the Android image. It is not in the archive, and has no public address yet. With the addresses you
-were given for it:
+ADDRESS is where the Android image is: it is not in the archive, and has no public address yet. The
+installer downloads it (over 1 GB) and starts Android once, in your language and time zone. After a minute or
+two **Android Settings** and **Android Browser** are in the app list, and every app you install in Android
+appears there too.
 
-```sh
-sudo waydroid init -f -c SYSTEM-ADDRESS -v VENDOR-ADDRESS
-```
+If the download fails, `sudo /userdata/ut-android-addon/bin/addon images ADDRESS` tries again.
 
-Open **Waydroid** from the app list. The first start takes a minute or more.
+To update the addon later, run `sudo sh install.sh` of the new one. The Android image stays.
 
-For a window for each app: `waydroid prop set persist.waydroid.multi_windows true`, then
-`waydroid session stop`, and open an Android app from the app list. The Waydroid Helper app of the same
-project has a switch for this, and for the shared folder.
+The Waydroid Helper app of the same project has switches for windows, notifications and the shared folder,
+the list of Android's apps, and the vibration strength.
+
+## Vibration strength
+
+100 % is what an Android app asks for, 0 % is off, and 200 % is the most. Above 100 % the motor never gets
+more than the phone's vendor allows: what is at the limit already lasts a little longer or becomes a
+heavier tap instead. On the
+Nothing Phone (1), whose motor is very strong, it starts at 50 %. Without Waydroid Helper:
+`echo 80 > ~/.config/ut-android-addon/vibration-strength`. Android's last
+vibration then comes again at the new strength, or a sample if there was none yet.
+
+This is only for Android; Ubuntu Touch's own vibrations stay as they are.
 
 ## If something is wrong
 
@@ -77,8 +91,9 @@ addon, so install another image afterwards, or remove Waydroid's data too.
 | --- | --- |
 | `/userdata/ut-android-addon/` | the addon |
 | `/etc/systemd/system/` | `ut-android-addon.service`, `waydroid-share.path`, `waydroid-share.service`, `waydroid-container.service.d/ut-android-addon.conf` |
-| `~/.config/systemd/user/` | `waydroid-session.service`, `waydroid-gnss.service` |
-| `/var/lib/waydroid/overlay/` | the files for your phone's hardware, written at each start of Android |
+| `~/.config/systemd/user/` | `waydroid-session.service`, `waydroid-gnss.service`, `waydroid-vibrator.service` |
+| `~/.config/ut-android-addon/` | the vibration strength |
+| `/var/lib/waydroid/overlay/` | the files for your phone's hardware, written at each start of Android, and a mark that hides Android's setup assistant |
 
 Ubuntu Touch's own files are not touched. The changed Waydroid is only shown in place of the system's
 while the addon runs, and only over the exact version it was made from.

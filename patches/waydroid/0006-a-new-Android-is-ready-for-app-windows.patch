@@ -1,0 +1,144 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:30:00 -0500
+Subject: [PATCH] a new Android is ready for app windows, without a setup
+
+After "waydroid init" Android came up as one window with a home screen and
+LineageOS's setup assistant. Start it with a window per app instead, in the
+language and time zone of the session that starts it, and with Android's
+own rotation off. These are only first values: what somebody sets in
+Android is kept by Android, and wins.
+
+A window per app only where Lomiri survives it: leaving an app minimizes
+its window, and UBports' own qtmir ends Lomiri at the second return.
+
+waydroid-autoconfig hides the setup assistant. What that one sets at its
+end is set here.
+
+A new Android had no visible entry, as all its apps are Android's versions
+of what the phone has. Show its settings and its browser, named as
+Android's.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/usr/lib/waydroid/tools/actions/session_manager.py
++++ b/usr/lib/waydroid/tools/actions/session_manager.py
+@@ -86,6 +86,11 @@
+ 
+     session["background_start"] = "true" if background else "false"
+ 
++    # Android starts in the user's language and time zone (tools.helpers.images.first_values)
++    session["lang"] = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
++    zone = os.path.realpath("/etc/localtime")
++    session["timezone"] = zone.split("/zoneinfo/", 1)[1] if "/zoneinfo/" in zone else ""
++
+     mainloop = GLib.MainLoop()
+ 
+     def sigint_handler(data):
+--- a/usr/lib/waydroid/tools/helpers/images.py
++++ b/usr/lib/waydroid/tools/helpers/images.py
+@@ -6,6 +6,7 @@
+ import hashlib
+ import shutil
+ import os
++import re
+ import tools.config
+ from contextlib import suppress
+ from tools import helpers
+@@ -126,6 +127,31 @@
+     if os.path.isdir(tools.config.defaults["overlay_work"]):
+         shutil.rmtree(tools.config.defaults["overlay_work"])
+ 
++def lomiri_restores_minimized():
++    """Leaving an app window by Back minimizes it. UBports' own qtmir ends Lomiri when such a window
++    comes back for the second time; one with the fix says this in its log instead."""
++    try:
++        with open("/usr/lib/aarch64-linux-gnu/libqt5mir1server.so.1", "rb") as f:
++            return b"no state to restore the minimized window" in f.read()
++    except OSError:
++        return False
++
++def first_values(cfg):
++    """What Android starts with until somebody changes it. Android keeps a persist.* property that was
++    set in it, and that one wins over these."""
++    values = {}
++    if lomiri_restores_minimized():
++        values["persist.waydroid.multi_windows"] = "true"
++        values["persist.waydroid.task_streams"] = "true"
++    # The session's, so the user's. LANG is language[_COUNTRY][.charset][@modifier]
++    m = re.fullmatch(r"([a-z]{2,3})(?:_([A-Z]{2}))?(?:\.[^@]*)?(?:@(\w+))?", cfg.get("lang", ""))
++    if m:
++        script = {"latin": "Latn", "cyrillic": "Cyrl"}.get(m.group(3))
++        values["persist.sys.locale"] = "-".join(filter(None, (m.group(1), script, m.group(2))))
++    if re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", cfg.get("timezone", "")):
++        values["persist.sys.timezone"] = cfg["timezone"]
++    return values
++
+ def make_prop(args, cfg, full_props_path):
+     if not os.path.isfile(args.work + "/waydroid_base.prop"):
+         raise RuntimeError("waydroid_base.prop Not found")
+@@ -153,6 +179,9 @@
+     dpi = cfg["lcd_density"]
+     if dpi != "0":
+         props.append("ro.sf.lcd_density=" + dpi)
++    # waydroid.cfg's [properties] are among props already, and win
++    given = {prop.split("=", 1)[0] for prop in props}
++    props += [k + "=" + v for k, v in first_values(cfg).items() if k not in given]
+ 
+     with open(full_props_path, "w") as f:
+         for prop in props:
+--- a/usr/lib/waydroid/tools/services/user_manager.py
++++ b/usr/lib/waydroid/tools/services/user_manager.py
+@@ -12,6 +12,8 @@
+ from gi.repository import GLib
+ 
+ stopping = False
++SECURE, SYSTEM, GLOBAL = 0, 1, 2  # Android's tables of settings, as IPlatform numbers them
++SETUP_ASSISTANT = "/system/system_ext/priv-app/LineageSetupWizard"
+ 
+ 
+ def makeWaydroidDesktopFile(apps_dir, hide):
+@@ -56,16 +58,17 @@
+         "com.android.gallery3d",
+         "com.android.inputmethod.latin",
+         "com.android.privatespace",
+-        "com.android.settings",
+         "com.google.android.gms",
+         "org.lineageos.aperture",
+         "org.lineageos.eleven",
+         "org.lineageos.etar",
+         "org.lineageos.glimpse",
+-        "org.lineageos.jelly",
+         "org.lineageos.recorder",
+         "org.lineageos.twelve"
+     ]
++    # Shown from the start, or a new Android could not be opened at all: its settings, and a browser to
++    # get apps with. The phone has both too, so these say whose they are.
++    named_apps = ["com.android.settings", "org.lineageos.jelly"]
+ 
+     def prepend_list(old_list, new_list):
+         for s in reversed(new_list):
+@@ -146,7 +149,8 @@
+             desktop_file.load_from_file(str(desktop_file_path), flags)
+ 
+         desktop_file.set_string("Desktop Entry", "Type", "Application")
+-        desktop_file.set_string("Desktop Entry", "Name", appInfo["name"])
++        desktop_file.set_string("Desktop Entry", "Name",
++                                ("Android " if packageName in named_apps else "") + appInfo["name"])
+         desktop_file.set_string("Desktop Entry", "Exec", f"waydroid app launch {packageName}")
+         desktop_file.set_string("Desktop Entry", "Icon", str(waydroid_data_icons_dir / f"{packageName}.png"))
+         glib_key_file_prepend_string_list(desktop_file, "Desktop Entry", "Categories", ["X-WayDroid-App"])
+@@ -185,6 +189,14 @@
+         platformService = IPlatform.get_service(args)
+         if platformService:
+             multiwin = isMultiWindow(platformService)
++            if multiwin:
++                # Lomiri turns the windows; with Android's own rotation on, both would
++                platformService.settingsPutInt(SYSTEM, "accelerometer_rotation", 0)
++                platformService.settingsPutInt(SYSTEM, "user_rotation", 0)
++            # waydroid-autoconfig hides the setup assistant, which would have set these at its end
++            if os.path.lexists(tools.config.defaults["overlay"] + SETUP_ASSISTANT):
++                platformService.settingsPutInt(GLOBAL, "device_provisioned", 1)
++                platformService.settingsPutInt(SECURE, "user_setup_complete", 1)
+             appsList = platformService.getAppsInfo()
+             for app in appsList:
+                 updateDesktopFile(app, multiwin)

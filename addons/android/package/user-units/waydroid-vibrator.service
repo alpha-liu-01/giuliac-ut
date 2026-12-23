@@ -1,0 +1,13 @@
+[Unit]
+# In the user's session: the strength is the user's, and the motor's device is open to the user
+Description=Android's vibrations, with a strength of their own
+ConditionPathExists=/userdata/ut-android-addon/bin/waydroid-vibrator-bridge.py
+
+[Service]
+ExecStart=/userdata/ut-android-addon/bin/waydroid-vibrator-bridge.py
+# It ends by itself, without an error, on a phone with another kind of motor
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

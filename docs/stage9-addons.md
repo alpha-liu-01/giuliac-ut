@@ -877,6 +877,146 @@ Three faults it found, fixed:
 Halium's answers are made up, and Android itself does not start. The order at boot, the hook before
 Android's start, location, and everything that needs the hardware are for the test on the phone.
 
+### On the Nothing Phone (1), 2026-12-23: the first installation
+
+The Android addon's first time on a phone, and the generic image's first time on an older vendor (Android 11,
+kernel 5.4), on an untouched 24.04-2.3 with the graphics addon. **Android 16 started at the first try.**
+
+- `install.sh` 0.1.0 ran without a restart. The patched Waydroid was put over the known version (18 September).
+- **The image came the way others will get it:** `make-ota.sh`'s channels served on the build computer, through the USB
+  cable (`adb reverse`), with `sudo waydroid init -f -c ... -v ...`. Both images arrived bit for bit.
+- Ready 49 s after the first tap, 20 s at the second start.
+- `waydroid-autoconfig` found the HIDL allocator, the camera provider (HIDL 2.4), the vibrator (AIDL) and Qualcomm's video
+  service, and brought VNDK 30's `libion` and libraries. The location bridge connected.
+- **The maintainer's tests all passed:** picture and touch, a photo and a video, playing it with sound, vibration, rotation,
+  and Ubuntu Touch's own camera afterwards.
+- Of the device files that Droidian's Android had reset (Bluetooth, fingerprint, NFC), none changed. `/dev/video0` and
+  `video1` went from `system` to `root`, with the same mode and group; both sides' cameras still work.
+- No shared folder, as the kernel is older than 5.12.
+- App windows were then switched on by hand (both settings, and Android's own rotation off, as the helper does).
+
+**What a new user would meet, and should not.** The addon leaves plain Waydroid behind until somebody changes its settings:
+
+1. All of Android is in one window, with a home screen of its own. App windows should be on from the first start.
+2. LineageOS's setup assistant comes first. Droidian's addon ends it; there it even hid the first apps opened.
+   Without it, the language has to come from Ubuntu Touch, or Android is in English.
+3. **With app windows on, a fresh Android has no icon at all:** `patches/waydroid/0003` hides Android's own apps, and there
+   are no others yet. Not noticed on the Ace 5, which had apps already.
+4. The image needs a long command, and nothing opens Android once before its icons exist.
+
+### Version 0.2.0, 2026-12-23: ready from the first start, and a vibration strength
+
+Answers the list above, and a request of the maintainer: Android's vibrations are far too strong on the Nothing Phone
+(1) and too weak on the Ace 5, while Ubuntu Touch's own are fine, so they need a strength of their own, set in
+Waydroid Helper. Its first run on a phone is at the end of this section.
+
+**Ready from the first start** (`patches/waydroid/0006`, `waydroid-autoconfig`, `install.sh`):
+
+- *App windows* are on, as a first value in `waydroid.prop` that Android's own setting overrides later. **Only with a qtmir
+  that has our fix 0003**, recognised by a line of its log in the library: with UBports' own, Lomiri ends when a window left
+  by Back comes back for the second time. So the graphics addon (`--compositor`) comes first; without it Android stays in
+  one window, and the installer says why.
+- *Language and time zone* come from the user's session. Android's own rotation is off while there are app windows.
+- *The setup assistant* is hidden by an overlayfs whiteout (a character device 0/0) in Waydroid's overlay. It normally marks
+  Android as set up; the patched Waydroid does that instead, and the assistant is hidden only with such a Waydroid.
+- *Icons:* Android's Settings and its browser are shown, as "Android Settings" and "Android Browser".
+- *The image:* `install.sh --images ADDRESS` downloads it and starts Android once. `addon images ADDRESS` repeats that after a
+  failed download. An installed image is left alone. The public address goes into `package/images-address`, empty so far.
+
+**The vibration strength** (`addons/android/vibration/waydroid-vibrator-bridge.py`, a service in the user's session):
+
+- Qualcomm's vibrator HAL never goes below half of the motor's drive, whatever Android asks for. So the bridge gives Android a
+  vibrator of its own (`IVibrator/default` in Waydroid's service manager, which Android asks before the host's) and plays
+  on the motor's input device. Without the bridge, or with another kind of motor, Android uses the HAL as before.
+- 0 to 200 %, in `~/.config/ut-android-addon/vibration-strength`; a change is felt at once (see the end of this section for what comes). 100 %
+  is what the app asks for. Above that the drive still ends at the vendor's limit; a tap at the limit gets longer (at
+  most 2.5 times), and an effect at its limit becomes a stronger one or a plain push.
+- **The Nothing Phone (1) starts at 50 %, with long vibrations at 8 % of the full drive:** both values were found right by the
+  maintainer on Droidian. Between a tap (50 ms) and a long one (150 ms) it goes over gradually. The Ace 5 starts at 200 %, others at 100 %.
+- *Two things the kernel sources showed, that would have gone wrong:* on the Ace 5, "stop" does nothing on this device; only
+  erasing the effect stops the motor. And the Phone (1) calls itself `halium_arm64` in `ro.product.device`; with that name it
+  would have started at full strength. The bridge reads the vendor's name, and waits until there is one.
+- The Ace 5's system image gets it too (`giuliac-waydroid-vibrator.service`, `tools/build-rootfs.sh`).
+- Waydroid Helper 3.8.0 has the slider under "Android options", shown only where the bridge runs. It also recognises phones with
+  the addon now, and no longer offers them Waydroid's own images.
+
+**Checks:** `test_package.sh`, now six parts, 57 checks on stable version 3 and on the daily build; `test_vibrator.py`, 26 tests
+with a motor that behaves like the Ace 5's; `test_autoconfig.py`, 17 tests (one skipped: it needs the Android source tree); the
+helper's page drawn with Lomiri's components and a simulated finger. Not covered by them: Android calling the bridge, how
+any strength feels, and a first start without the assistant.
+
+**On the Nothing Phone (1), the same day:** 0.2.0 went over 0.1.0, and Waydroid Helper 3.8.0 was installed for the first time.
+
+- The bridge found the motor and all six of the vendor's effects, at 50 %. The maintainer: the slider works. They left it at 45 %.
+- `waydroid-autoconfig` put the whiteout in place, Android got its locale and time zone (`en-US`, `America/New_York`), and Settings
+  and the browser have their entries. **Not shown by this:** a first start, as this Android was set up already.
+- Android 16 found the bridge in Waydroid's service manager and asked for its abilities. It also asked version 3's questions (transactions
+  22 to 29), which got a plain error instead of "not supported". Android's source takes that as a failed query, asks once
+  more, and uses the rest. Corrected in 0.2.1.
+- That Android's own vibrations go through the bridge is not in this log, as 0.2.0 does not write them down. 0.2.1 notes each
+  kind once after each start of Android.
+- **The maintainer: at 45 % Android feels just right, but the slider's own vibration quite weak**, so finding a strength takes a few
+  trips between the panel and an app. The sample was a guess, a CLICK effect and a long one at 8 % of the drive at 50 %. By
+  Android's source its keyboard asks for that same CLICK, so what felt stronger is not known yet. 0.2.1 therefore **plays
+  Android's last vibration again** at the new strength (a long one for 0.6 s at most), and logs each kind that Android asks for.
+- The installer said "through the phone's own service", because it asked before the bridge had its motor. 0.2.1 waits up to 5 s.
+
+**0.2.1 on the same phone, with Waydroid Helper 3.8.1: the slider now feels exactly as Android does** (the maintainer). They left it at 40 %.
+
+- *What Android asked for:* the CLICK effect, and 2.6 ms later 20 ms at full strength, its replacement for an effect that reports a
+  length of 0 ms. **That length was a mistake of the bridge, not the phone's.** The driver wants the size of the effect's data in
+  bytes (6), the bridge gave the number of values (3, as in `linux/input.h`), and the driver then reports success and loads nothing. Found on
+  the Ace 5, where all six effects had 0 ms as well. So up to 0.2.1 no effect of the vendor's was ever played: the first
+  sample and Android's taps were whatever the motor had been set to last, and then the replacement. Corrected in 0.2.2, which
+  also refuses effects without a length. **On this phone taps will feel different with 0.2.2**, so 50 % has to be tried again.
+- *Waydroid Helper did not open after its update.* Lomiri had paused the old one in the background, and it never finished
+  closing; Lomiri queued every new start behind it. `sudo click install` normally ends the app first, but had no connection to the
+  user's session bus. The old one has to be closed before an update. 3.8.2 also ignores answers for a page that is closed.
+
+**The Ace 5, the same day**, with the corrected bridge started from `/tmp` in place of an installed one, and Waydroid Helper 3.8.2:
+
+- **First test: 20 % and 200 % felt the same.** Android had not been restarted (its `system_server` was from the evening before), so it
+  still used the vendor's HAL; it looks for a vibrator only when it starts. The bridge now reports whether Android has asked it for
+  anything, and Waydroid Helper 3.8.3 says "Not in use yet" with what to do.
+- The slider's own samples were weak for another reason. The driver's effects are stand-ins here, all six the same with 3.6 V, and a plain push
+  gets 1.26 V. **The vendor's HAL plays waveforms of its own**, from `libqtivibratoreffect.oplus.giuliac.so`: a click of 8.7 ms with up to
+  7.7 V. Android asks for it at medium strength (5.8 V), Ubuntu Touch's keyboard at full.
+- So the bridge now reads the waveforms from the vendor's library, as the HAL does, and scales their voltage. The Nothing Phone (1)'s
+  library has two, for click and double click; its other effects are the driver's. Nothing of the vendor's is in this repository or in the
+  package.
+- At 133 % Android's click is what Ubuntu Touch's keyboard plays. Above that it becomes the vendor's heavy click, up to 7.7 V. The vendor has
+  no stronger tap, so that is the end of the scale.
+- **Second test, after a restart of Android: it works, and 200 % feels just right** (the maintainer). Android asked for the click at medium
+  strength, and the driver's log has 18 heavy clicks at full strength. 200 % is therefore this phone's starting value. It is also the
+  end of the scale. Only the click was asked for: long presses and longer vibrations were not in this test.
+- Installed for good until a system image has it: the bridge in `/var/lib/waydroid/giuliac/`, started by
+  `~/.config/systemd/user/giuliac-waydroid-vibrator-early.service`, which does nothing once `/usr/libexec/giuliac/` has the bridge. With
+  Waydroid Helper 3.8.3. After a restart of the phone Android's taps are still strong (the maintainer).
+
+**0.2.2 on the Nothing Phone (1), the same day: Android's taps weak at any strength.** A step back from 0.2.1, caused by the corrections above:
+
+- This phone's driver has none of the vendor's effects, and its library only Qualcomm's sample, one sine wave of 6 ms for click and double
+  click. 0.2.1 loaded nothing, so Android played its replacement of 20 ms, which had felt right at 45 %. 0.2.2 played the sample instead.
+- Above 135 % a push was to take over, but it kept the sample's 6 ms, so it was as weak.
+- **0.2.3:** a phone that has no HEAVY_CLICK has no effects made for it. The bridge then plays every effect as a push: 20 ms for a click, as Android's
+  replacement, 10 for a tick, 30 for a heavy click. Checked with a made-up motor: 45 % is the push that was right, and each step
+  up to 200 % is stronger. **On the phone since 13:02: the strength is back** (the maintainer), at 45 %. Only a click was asked for, and
+  the slider was not moved with it. Nothing changes for the Ace 5, which has all six effects.
+
+**The first start of a fresh Android, 0.2.3 on the Nothing Phone (1), the same day: all tests passed** (the maintainer).
+
+- `tools/phone-debug/waydroid-first-start.sh begin` set the phone's Android data and app entries aside by renaming them, and started Android as
+  the installer does. `back` returned them afterwards, and the old Android started with its own entries. It needs no root.
+- Ready 34 s after the start, without anything opened by hand. Android Settings and Android Browser were in the app list with their icons, everything
+  else of Android's hidden, "Waydroid" too.
+- App windows on, time zone `America/New_York`, no setup assistant. The locale was `en-US` as well, which says nothing, as it is Android's own default.
+- The maintainer's tests: both apps open in windows of their own, switching, Back twice, rotation, keyboard, vibration, the time.
+- Lomiri ran through all of it, and no service of the addon restarted.
+- Not part of it: the image download by `install.sh --images` (checked in a container, and by hand with 0.1.0), and another language.
+
+With this, everything on the list of what a new user would meet has been answered. **What is left before others can use the addon** is a public address for
+the image, and the release itself.
+
 ## G1, 2026-12-22: the graphics addon's drivers
 
 The maintainer parked the test of the Android addon on the Nothing Phone (1), which runs Droidian now, and

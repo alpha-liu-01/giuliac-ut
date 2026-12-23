@@ -187,6 +187,8 @@ rm -rf "$OUT/waydroid-tools"
 # This phone's hardware for the Android image that every phone shares; Waydroid runs it before each
 # start of Android (patches/waydroid/0005; docs/stage9-addons.md, W3)
 install -D -m 755 "$ROOT/addons/android/autoconfig/waydroid-autoconfig" "$GEN/usr/libexec/waydroid-autoconfig"
+# Android's vibrations with a strength of their own (giuliac-waydroid-vibrator.service)
+install -D -m 755 "$ROOT/addons/android/vibration/waydroid-vibrator-bridge.py" "$GEN/usr/libexec/giuliac/waydroid-vibrator-bridge.py"
 # Lomiri's QtMir.Application plugin: the overlay's copy (tools/qtmir/build.sh, two patches: Lomiri
 # no longer deletes or rebinds textures Mir owns; docs/stage3-display-performance.md, item 11)
 # replaces the packaged one. It was built from the package's own qtmir commit, so a different

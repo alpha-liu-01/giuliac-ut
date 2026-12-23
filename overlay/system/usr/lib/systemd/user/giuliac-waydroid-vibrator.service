@@ -1,0 +1,14 @@
+[Unit]
+# Android's vibrations in Waydroid, with a strength of their own (Waydroid Helper's slider), played
+# on the motor's input device (addons/android/vibration/waydroid-vibrator-bridge.py;
+# docs/stage9-addons.md). In the user's session, as the strength is the user's. It ends by itself,
+# without an error, where there is no motor it can drive; Android then uses the vendor's HAL.
+Description=Android's vibrations, with a strength of their own
+
+[Service]
+ExecStart=/usr/libexec/giuliac/waydroid-vibrator-bridge.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the Android apps addon for Ubuntu Touch 24.04-2.x phones:
 #   out/ut-android-addon/ut-android-addon-<version>.tar.xz, and its SHA-256
-# from package/ (the installer, units), autoconfig/, vndk-compat/, this port's shared folder and
+# from package/ (the installer, units), autoconfig/, vibration/, vndk-compat/, this port's shared folder and
 # location bridge, and UBports' Waydroid packages with patches/waydroid/ (package/waydroid.lock).
 # No Android image is in it: tools/waydroid/build.sh. The same files give the same archive.
 #
@@ -22,6 +22,7 @@ mkdir -p "$D"/{bin,tools,units,user-units,licenses}
 
 install -m 755 "$HERE/package/install.sh" "$D/install.sh"
 install -m 755 "$HERE/package/addon" "$HERE/autoconfig/waydroid-autoconfig" \
+	"$HERE/vibration/waydroid-vibrator-bridge.py" \
 	"$ROOT"/overlay/system/usr/libexec/giuliac/{waydroid-share,waydroid-gnss-bridge.py} "$D/bin/"
 install -m 644 "$HERE"/package/units/* "$D/units/"
 install -m 644 "$HERE"/package/user-units/* "$D/user-units/"
@@ -30,6 +31,7 @@ install -m 644 "$ROOT/LICENSE" "$D/licenses/MIT"
 install -m 644 /usr/share/common-licenses/GPL-3 "$D/licenses/GPL-3"
 install -m 644 "$HERE/package/LICENSES.md" "$D/licenses/README.md"
 echo "$VERSION" >"$D/version"
+install -m 644 "$HERE/package/images-address" "$D/images-address"
 
 # Waydroid's tools/ folder of each known version, patched; no fuzz. Named by the sum of the one it
 # replaces (the same command as in package/addon and package/install.sh)

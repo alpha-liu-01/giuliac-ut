@@ -3,6 +3,7 @@
 #   start        show the patched Waydroid in place of the system's (at boot, ut-android-addon.service)
 #   stop         the system's own again
 #   autoconfig   run waydroid-autoconfig, if Waydroid does not do it itself
+#   images [ADDRESS]  get the Android image, and start it once, so that its icons appear
 #   status       what is in use, and why not
 #   uninstall    remove the addon. Android, its apps and its data stay
 set -eu
@@ -47,6 +48,26 @@ autoconfig() {
 	built_in || in_use || exec "$A/bin/waydroid-autoconfig" --wait 20
 }
 
+images() {
+	base=${1:-$(grep -v '^#' $A/images-address || true)}
+	base=${base%/}
+	[ -n "$base" ] || { echo "The addon has no address for the image yet: $0 images ADDRESS" >&2; return 1; }
+	running && { echo "Android is running. Stop it first: waydroid session stop" >&2; return 1; }
+	free=$(df -Pk /userdata | awk 'NR == 2 { print $4 }')
+	[ "$free" -gt 3145728 ] || { echo "Android needs 3 GB free, and there are $((free / 1024)) MB" >&2; return 1; }
+	echo "Getting the Android image, over 1 GB. This takes a while."
+	# Waydroid prints its errors, and may still end as if there were none
+	if ! waydroid init -f -c "$base/system" -v "$base/vendor" || [ ! -s /var/lib/waydroid/images/vendor.img ]; then
+		echo "The image did not arrive. To try again: sudo $0 images $base" >&2
+		return 1
+	fi
+	if as_user systemctl --user start --no-block waydroid-session.service; then
+		echo "Android starts for the first time. In a minute or two its Settings and Browser are in the app list."
+	else
+		echo "Now open Waydroid from the app list."
+	fi
+}
+
 status() {
 	echo "addon: $(cat $A/version)"
 	if built_in; then echo "Waydroid: this system has the changes built in; the addon does nothing"
@@ -55,6 +76,8 @@ status() {
 	[ -e $A/bin/waydroid-share ] && echo "shared folder: $(systemctl is-active waydroid-share.path)" ||
 		echo "shared folder: not possible with this kernel ($(uname -r); needs 5.12)"
 	echo "location bridge: $(as_user systemctl --user is-active waydroid-gnss.service 2>/dev/null || true)"
+	vibration=$(sed -n 's/.*"strength": \([0-9]*\).*/\1/p' "/run/user/$(id -u $PHONE_USER)/ut-android-vibration.json" 2>/dev/null || true)
+	echo "vibration: $([ -n "$vibration" ] && echo "through its bridge, strength $vibration %" || echo "through the phone's own service, without a strength")"
 	[ -e /var/lib/waydroid/autoconfig/report.txt ] && { echo "hardware, at Android's last start:"; sed 's/^/  /' /var/lib/waydroid/autoconfig/report.txt; } ||
 		echo "hardware: Android has not been started with the addon yet"
 }
@@ -71,10 +94,14 @@ uninstall() {
 		$A/bin/waydroid-share || true
 	fi
 	# One by one: systemctl disables none of them if one is missing
-	as_user systemctl --user disable --now waydroid-gnss.service 2>/dev/null || true
+	for unit in waydroid-gnss.service waydroid-vibrator.service; do
+		as_user systemctl --user disable --now $unit 2>/dev/null || true
+	done
 	for unit in waydroid-share.path waydroid-share.service ut-android-addon.service; do
 		systemctl disable --now $unit 2>/dev/null || true
 	done
+	as_user rm -f "$HOME_DIR/.config/ut-android-addon/vibration-strength"
+	as_user rmdir "$HOME_DIR/.config/ut-android-addon" 2>/dev/null || true
 	systemctl stop waydroid-container.service 2>/dev/null || true
 	stop
 	$A/bin/waydroid-autoconfig --remove
@@ -95,6 +122,7 @@ uninstall() {
 
 [ "$(id -u)" = 0 ] || { echo "run it as root: sudo $0 ${1:-status}" >&2; exit 1; }
 case "${1:-}" in
+images) images "${2:-}" ;;
 start | stop | autoconfig | status | uninstall) "$1" ;;
-*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+*) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

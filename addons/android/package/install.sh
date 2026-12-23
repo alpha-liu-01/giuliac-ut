@@ -3,6 +3,7 @@
 #   sudo sh install.sh            install
 #   sudo sh install.sh --check    only say what it would do; writes nothing
 #   --no-location                 leave out Android's location from Ubuntu Touch
+#   --images ADDRESS              get the Android image from there, also in place of one that is installed
 # It writes to /userdata/ut-android-addon, /etc/systemd/system and ~/.config/systemd/user; the system
 # itself is not changed. sudo /userdata/ut-android-addon/bin/addon uninstall takes it off again.
 set -eu
@@ -10,13 +11,15 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 A=/userdata/ut-android-addon
 UNITS=/etc/systemd/system
 PHONE_USER=phablet
-CHECK= LOCATION=1
-for arg; do
-	case $arg in
+CHECK= LOCATION=1 IMAGES=
+while [ $# -gt 0 ]; do
+	case $1 in
 	--check) CHECK=1 ;;
 	--no-location) LOCATION= ;;
-	*) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2 ;;
+	--images) IMAGES=${2:-}; [ $# -gt 1 ] && shift ;;
+	*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
 	esac
+	shift
 done
 no() { echo "Not installed: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || no "run it as root: sudo sh $0"
@@ -70,6 +73,20 @@ else
 fi
 [ -n "$LOCATION" ] && echo "Location: Android gets it from Ubuntu Touch" || echo "Location: left out"
 
+if LC_ALL=C grep -qaF "no state to restore the minimized window" /usr/lib/aarch64-linux-gnu/libqt5mir1server.so.1; then
+	echo "App windows: from the first start on"
+else
+	echo "App windows: not by themselves. Without the graphics addon Lomiri ends when a left app comes back"
+fi
+echo "Vibration: with a strength of its own, if the motor is one the addon knows"
+# The image: a new one is got only if there is none, or if asked for
+get=$IMAGES
+if [ -z "$get" ] && [ ! -e /var/lib/waydroid/images/system.img ]; then
+	get=$(grep -v '^#' "$HERE/images-address" || true)
+	[ -n "$get" ] || echo "Android image: none is installed, and the addon has no address for it yet: --images ADDRESS"
+fi
+[ -z "$get" ] || echo "Android image: from $get"
+
 need=$(($(du -sk "$HERE" | cut -f1) + 102400))
 free=$(df -Pk /userdata | awk 'NR == 2 { print $4 }')
 [ "$free" -gt "$need" ] || no "it needs $((need / 1024)) MB free, and there are $((free / 1024)) MB"
@@ -86,7 +103,7 @@ done
 new=$A.new
 [ -e "$new" ] && rm -r /userdata/ut-android-addon.new
 mkdir "$new"
-cp -R "$HERE/bin" "$HERE/tools" "$HERE/licenses" "$HERE/version" "$HERE/README.md" "$new/"
+cp -R "$HERE/bin" "$HERE/tools" "$HERE/licenses" "$HERE/version" "$HERE/images-address" "$HERE/README.md" "$new/"
 [ -n "$SHARE" ] || rm "$new/bin/waydroid-share"
 [ -n "$LOCATION" ] || rm "$new/bin/waydroid-gnss-bridge.py"
 mkdir "$new/vndk-compat"
@@ -121,7 +138,7 @@ if [ -n "$SHARE" ]; then
 fi
 user_units=$HOME_DIR/.config/systemd/user
 as_user mkdir -p "$user_units"
-for f in waydroid-session.service ${LOCATION:+waydroid-gnss.service}; do
+for f in waydroid-session.service waydroid-vibrator.service ${LOCATION:+waydroid-gnss.service}; do
 	as_user sh -c 'cat >"$1"' sh "$user_units/$f" <"$HERE/user-units/$f"
 	echo "$user_units/$f" >>"$list"
 done
@@ -139,7 +156,16 @@ systemctl enable --now ut-android-addon.service
 as_user systemctl --user daemon-reload || true
 [ -z "$LOCATION" ] || as_user systemctl --user enable --now waydroid-gnss.service ||
 	echo "The location bridge starts after the next restart of the phone"
+as_user systemctl --user enable --now waydroid-vibrator.service ||
+	echo "Android's vibration strength works after the next restart of the phone"
+# It looks for the motor first, and the status below should have what it found
+for _ in 1 2 3 4 5; do
+	[ ! -e "/run/user/$(id -u $PHONE_USER)/ut-android-vibration.json" ] &&
+		as_user systemctl --user is-active -q waydroid-vibrator.service || break
+	sleep 1
+done
 echo
 $A/bin/addon status
 echo
-echo "Installed. Next: the addon's Android image, see README.md."
+echo "Installed."
+[ -z "$get" ] || $A/bin/addon images "$get"
