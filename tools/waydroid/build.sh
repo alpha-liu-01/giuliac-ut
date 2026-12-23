@@ -21,6 +21,9 @@
 #                                                                    processor runs them, to
 #                                                                    out/waydroid-images-waydroid_arm64/
 #   WAYDROID_IMAGES=/a/folder                                        copy the images there instead
+#   WAYDROID_KEYS=/a/private/folder                                  sign with these keys
+#                                                                    (tools/waydroid/make-keys.sh);
+#                                                                    default ~/.android-certs/waydroid
 #
 # The tree is a LineageOS 23.2 repo checkout (repo init -u https://github.com/LineageOS/android.git
 # -b lineage-23.2 --depth=1); the first one here was a copy-on-write copy of another LineageOS 23.2
@@ -105,11 +108,32 @@ build)
 	export WAYDROID_SQUARE_ICONS=${WAYDROID_SQUARE_ICONS:-true}
 	# A late buffer must not replace the PulseAudio stream (patches/giuliac/device_waydroid_waydroid/0004)
 	export WAYDROID_PULSE_IGNORE_UNDERRUN=${WAYDROID_PULSE_IGNORE_UNDERRUN:-true}
+	# Our own signing keys, or everything is signed with the public test keys of Android's source.
+	# They are in the tree only during the build (a link won't do: the build doesn't follow it)
+	KEYS=${WAYDROID_KEYS:-$HOME/.android-certs/waydroid}
+	PRIV=$T/vendor/lineage-priv/keys
+	if [ -d vendor/lineage-priv ] && [ ! -f vendor/lineage-priv/.from-giuliac-ut ]; then
+		echo "vendor/lineage-priv is not from this script; move it away first" >&2
+		exit 1
+	fi
+	drop_keys() { [ ! -f "$T/vendor/lineage-priv/.from-giuliac-ut" ] || rm -rf "$T/vendor/lineage-priv"; }
+	drop_keys
+	if [ -f "$KEYS/keys.mk" ]; then
+		trap drop_keys EXIT
+		(umask 077; mkdir vendor/lineage-priv; touch vendor/lineage-priv/.from-giuliac-ut; cp -rp "$KEYS" "$PRIV")
+		echo "signing with the keys in $KEYS"
+	else
+		echo "WARNING: no keys in $KEYS: signing with public test keys, not for sharing" >&2
+	fi
 	source vendor/lineage/vars/aosp_target_release
 	target="lineage_${DEVICE}-${aosp_target_release}-userdebug"
 	echo "lunch $target"
 	set +u; lunch "$target"; set -u
 	make systemimage vendorimage -j"$JOBS"
+	if [ -f "$KEYS/keys.mk" ]; then
+		python3 -I "$ROOT/tools/waydroid/check-keys.py" "$T" "$KEYS" \
+			out/target/product/"$DEVICE"/system out/target/product/"$DEVICE"/vendor
+	fi
 	# out/waydroid-images/ is what this port publishes (make-ota.sh)
 	IMAGES=$ROOT/out/waydroid-images
 	[ "$DEVICE" = waydroid_arm64_only ] || IMAGES=$IMAGES-$DEVICE

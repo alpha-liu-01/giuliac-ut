@@ -1029,7 +1029,50 @@ index files for `waydroid/ota/`, the text, the steps for the maintainer (`PUBLIS
 - **Open: the signing keys.** The images are signed with AOSP's public test keys (`framework-res.apk`: `27:19:6E:38...`), so an app that somebody
   signs with them gets the rights of a system app. LineageOS's build takes own keys from `vendor/lineage-priv/keys`. A later change is likely to cost
   users their Android data, as Android refuses system apps whose signature differs from the one in its data. To be decided before the first release.
+  Decided and done the same day, see the next section.
 - `NOTICE.md` now names `patches/waydroid/0006`.
+
+### The images' own keys, 2026-12-23
+
+The maintainer decided for own keys before the first release. The release is now `waydroid-20261223`, and the files of the day before are gone.
+
+- **`tools/waydroid/make-keys.sh FOLDER`** makes 56 keys (RSA, 4096 bits, no password, as the build signs without asking): 8 general ones, 35 for
+  Android's own modules (APEX), 1 shared by the two modules of the vendor partition, 11 for apps inside modules, and `testkey` as a copy of
+  `releasekey`. It never replaces a key and refuses a folder inside a git repository. The maintainer's are in `~/.android-certs/waydroid`.
+- **`tools/waydroid/build.sh`** copies them into the tree for the build only and removes them afterwards (`WAYDROID_KEYS` names another folder).
+  Without keys it warns and signs with the public ones.
+- **`tools/waydroid/check-keys.py`** then looks at each app and module, at the apps inside modules and at the modules' inner seals, and stops the
+  build if one isn't signed with our keys or if a private key is in a file. It turns the old images down (206 findings in the system
+  partition) and finds planted keys. It also found the two vendor modules, which the first list had missed.
+- Its first version reported private keys in nearly every app. That was the check: it looked for a piece of the key's public half, which is part of
+  every signature. It now looks for a piece of the private exponent.
+- Both images, 176 signed files each: all ours. The one exception is `com.android.apex.cts.shim` with its two apps, an empty module that
+  Android accepts only as Google built it.
+- Compared with the images before, file by file: the same files; other signatures; `build.prop` with other dates and `release-keys`; and
+  the certificate lists (`otacerts.zip`, `*_mac_permissions.xml`). Nothing else differs, and the 1183 source versions are the same.
+- **Android data from before should survive, from reading the source** (tried below). Android reads all signatures again when it sees an update, and it
+  recognises one by `ro.build.version.incremental`, which each build changes (the fingerprint stays the same). For apps of the system it then
+  takes the new signature and keeps the data (`ReconcilePackageUtils`).
+- **On the Nothing Phone (1) since 14:06 the same day, over the Android it had.** `tools/phone-debug/waydroid-new-images.sh` copies Android's
+  data, sets the old images aside and starts the new ones; `back` undoes it. It was tried in a container first.
+- Ready 29 s after the start, at the first try, without a restart of Android's system process. Android's own record
+  (`data/system/uiderrors.txt`) names 135 system packages, each once, with "signature changed; retaining data", and no mismatch. Among them are
+  `networkstack` and `networkstack.tethering`, which share an identity, the second one inside a module.
+- App windows, time zone and language are still set; the vibration and location services connected by themselves.
+- After a restart of the phone all of the maintainer's tests passed: windows, Back, rotation, keyboard, vibration, sound, camera. The log agrees:
+  Android ready in 22 s, one start of its system process, no service restarted, paused while its windows were closed and running again
+  when one opened.
+- The phone came up without adb (the debugging connection) after that restart, with USB storage only, until the maintainer reconnected it. The
+  cause was not found. Which mode USB comes up in is up to Ubuntu Touch's `usb-moded`, which was not changed.
+- Not shown there: apps the user installed, as that phone has none.
+- **On the Ace 5 since 14:31, the arm64_only image, in the same way.** Ready 17 s after the start. Android wrote "Upgrading from ... (1797980954) to ...
+  (1798052153)", then 136 times "signature changed; retaining data", and no mismatch. The 7 apps the maintainer had installed are all there, with
+  the same installation files, the same user numbers and as many data files as before. The maintainer's tests passed. The log up to
+  15:26 has no crash of an app, one start of Android's system process, no service restarted, and Android paused from 14:33 to 15:10 while unused.
+  The phone itself had not been restarted by then (up since 12:40).
+- **Restarted at 16:04, all of the maintainer's tests passed again.** Android ready in 13 s, one start of its system process, no crash, vibration and
+  location connected by themselves, the shared folder in place, the 7 apps there. With this both images have passed on a phone each.
+- The images before are kept in `out/waydroid-images-old-test-keys/`.
 
 ## G1, 2026-12-22: the graphics addon's drivers
 
