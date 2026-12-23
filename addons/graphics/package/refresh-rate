@@ -1,0 +1,350 @@
+#!/usr/bin/python3 -I
+"""The screen's refresh rate for System Settings' slider (ut-graphics-addon-rate.service, root).
+
+Mir only knows the rate the composer (the vendor's display program) started with. Qualcomm's composer also
+has a service that lists the panel's modes and switches between them while everything runs. The new mode
+starts with the next frame, so the composer is asked for one. Mir then sees the new rate, and Lomiri and the
+apps follow it: that needs the addon's mir-android2-platform and qtubuntu.
+
+The vendor's service comes in two forms, and this uses the one that answers:
+  AIDL  vendor.qti.hardware.display.config.IDisplayConfig, on /dev/binder (newer phones)
+  HIDL  vendor.display.config@2.0::IDisplayConfig, on /dev/hwbinder (older ones)
+
+On the system bus, io.github.alphaliu01.utgraphics.Display1 at /io/github/alphaliu01/utgraphics/Display1:
+  property RefreshRates (au)   the panel's rates, ascending
+  property RefreshRate (u)     the rate now
+  method SetRefreshRate(u hz)  switch now, and use it from every boot on
+  PropertiesChanged            when it changes
+Any local user may call it; only the panel's own rates are taken. If the phone has no such service, the name
+does not exist, and the slider stays hidden.
+
+  refresh-rate serve           the service
+  refresh-rate probe WAY       one try, for the service: prints the modes, or fails
+"""
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+
+NAME = "io.github.alphaliu01.utgraphics.Display1"
+PATH = "/" + NAME.replace(".", "/")
+STATE = os.path.join(os.environ.get("UT_GRAPHICS_ADDON", "/userdata/ut-graphics-addon"), "state/refresh-rate")
+STATUS = "/run/ut-graphics-addon/rate"
+# The composer starts with the Android container. Seconds between the tries; after these, there is none
+WAITS = [float(s) for s in os.environ.get("UT_GRAPHICS_RATE_WAITS", "1 2 2 4 4 8 8 15 30 45").split()]
+MIN_HZ = 48     # some panels also list rates like 1 or 10 Hz, for a still picture: no phone to use
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+class Refused(ValueError):
+    """The service answered, with an error."""
+
+
+def val(result):
+    ok, v = result
+    if not ok:
+        raise RuntimeError("the reply is too short")
+    return v
+
+
+class Aidl:
+    """Method numbers of IDisplayConfig V11, from the vendor's own library (giuliac-ut,
+    docs/stage3-display-performance.md, item 3). AIDL only ever adds methods at the end."""
+    HAL = "vendor.qti.hardware.display.config.IDisplayConfig"
+    COUNT, ACTIVE, SET, ATTRIBUTES, REFRESH = 4, 5, 6, 7, 11
+    PRIMARY = 1
+
+    def __init__(self, gbinder, *protocols):
+        self.sm = gbinder.ServiceManager("/dev/binder", *protocols)
+        self.remote = self.sm.get_service_sync(self.HAL + "/default")[0]
+        if self.remote is None:
+            raise RuntimeError("not registered")
+        self.client = gbinder.Client(self.remote, self.HAL)
+
+    def call(self, code, *ints):
+        req = self.client.new_request()
+        for i in ints:
+            req.append_int32(i)
+        reply, status = self.client.transact_sync_reply(code, req)
+        if reply is None:
+            raise RuntimeError("call %d failed: %s" % (code, status))
+        r = reply.init_reader()
+        exception = val(r.read_int32())
+        if exception:
+            raise Refused("call %d: exception %d" % (code, exception))
+        return r
+
+    def modes(self):
+        found = {}
+        for i in range(val(self.call(self.COUNT, self.PRIMARY).read_int32())):
+            r = self.call(self.ATTRIBUTES, i, self.PRIMARY)
+            val(r.read_int32())                 # there is an object
+            val(r.read_int32())                 # its size
+            found[i] = [val(r.read_int32()) for _ in range(3)]
+        return found
+
+    def active(self):
+        return val(self.call(self.ACTIVE, self.PRIMARY).read_int32())
+
+    def switch(self, mode):
+        self.call(self.SET, self.PRIMARY, mode)
+
+    def refresh(self):
+        self.call(self.REFRESH)
+
+
+class Hidl:
+    """From stone-ut's display-mode.py. The 2.0 interface has two methods, registerClient and perform; the
+    operations and their packed structures are in display-commonsys, services/config/src."""
+    HAL = "vendor.display.config@2.0::IDisplayConfig"
+    REGISTER, PERFORM = 1, 2
+    COUNT, ACTIVE, SET, ATTRIBUTES, REFRESH = 3, 4, 5, 6, 10
+    PRIMARY = 1
+
+    def __init__(self, gbinder):
+        self.sm = gbinder.ServiceManager("/dev/hwbinder")
+        self.remote = self.sm.get_service_sync(self.HAL + "/default")[0]
+        if self.remote is None:
+            raise RuntimeError("not registered")
+        self.client = gbinder.Client(self.remote, self.HAL)
+        # The composer drops this client when the callback dies. It uses the callback unchecked if
+        # something fails, so there must be one
+        self.callback = self.sm.new_local_object(self.HAL + "Callback", lambda req, code, flags: (None, 0))
+        req = self.client.new_request()
+        req.append_hidl_string("ut-graphics-addon")
+        req.append_local_object(self.callback)
+        r = self.reply(self.REGISTER, req)
+        self.handle = val(r.read_uint64())
+
+    def reply(self, code, req):
+        reply, status = self.client.transact_sync_reply(code, req)
+        if reply is None:
+            raise RuntimeError("call %d failed: %s" % (code, status))
+        r = reply.init_reader()
+        error = val(r.read_int32()) or val(r.read_int32())      # HIDL's own, then the service's
+        if error:
+            raise Refused("call %d: error %d" % (code, error))
+        return r
+
+    def perform(self, op, data=b""):
+        req = self.client.new_request()
+        w = req.init_writer()
+        w.append_int64(self.handle)
+        w.append_int32(op)
+        w.append_hidl_vec(data, len(data), 1)
+        w.append_hidl_vec(None)
+        r = self.reply(self.PERFORM, req)
+        try:
+            out = r.read_hidl_vec()
+        except ValueError:                      # python-gbinder, for an empty one
+            out = None
+        return b"" if out is None else bytes(out)
+
+    def modes(self):
+        count = struct.unpack_from("<I", self.perform(self.COUNT, struct.pack("<i", self.PRIMARY)))[0]
+        return {i: list(struct.unpack_from("<III", self.perform(self.ATTRIBUTES, struct.pack("<Ii", i, self.PRIMARY))))
+                for i in range(count)}
+
+    def active(self):
+        return struct.unpack_from("<I", self.perform(self.ACTIVE, struct.pack("<i", self.PRIMARY)))[0]
+
+    def switch(self, mode):
+        self.perform(self.SET, struct.pack("<iI", self.PRIMARY, mode))
+
+    def refresh(self):
+        self.perform(self.REFRESH)
+
+
+# What is spoken on /dev/binder changed with Android's versions, and Ubuntu Touch leaves libgbinder at Android
+# 9's: with that, nothing is found on Android 11 and later. These are libgbinder's own pairs for each version
+# (service manager, calls), then what this system is set to
+WAYS = {"android-11-13-14": ("aidl3", "aidl3"), "hidl": None, "android-12": ("aidl3", "aidl4"),
+        "android-15": ("aidl5", "aidl3"), "android-16": ("aidl6", "aidl3"), "as-set": ()}
+
+
+def connect(way):
+    import gbinder
+    return Hidl(gbinder) if WAYS[way] is None else Aidl(gbinder, *WAYS[way])
+
+
+def probe(way):
+    c = connect(way)
+    modes, active = c.modes(), c.active()
+    if active not in modes or not all(p > 0 and w > 0 and h > 0 for p, w, h in modes.values()):
+        raise RuntimeError("no sensible answer: %s, active %s" % (modes, active))
+    print(json.dumps([[i] + m for i, m in sorted(modes.items())]))
+
+
+def find():
+    """The way that answers, or None. Each is tried in a program of its own: a wrong one may hang."""
+    for wait in WAITS + [None]:
+        for way in WAYS:
+            try:
+                p = subprocess.run([sys.executable, "-I", __file__, "probe", way], timeout=10,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if p.returncode == 0:
+                    log("%s answers: %s" % (way, p.stdout.decode().strip()))
+                    return way
+            except subprocess.TimeoutExpired:
+                log("%s hangs" % way)
+        if wait is not None:
+            time.sleep(wait)
+    return None
+
+
+class Panel:
+    def __init__(self, way):
+        self.c = connect(way)
+        self.modes = self.c.modes()
+
+    def hz(self, mode):
+        return round(1e9 / self.modes[mode][0]) if mode in self.modes else 0
+
+    def rates(self):
+        """Rate -> mode, at the resolution in use: a slider for the rate must not change that."""
+        now = self.c.active()
+        size = self.modes[now][1:] if now in self.modes else None
+        found = {self.hz(now): now} if self.hz(now) >= MIN_HZ else {}
+        for mode in sorted(self.modes):
+            if self.modes[mode][1:] == size and self.hz(mode) >= MIN_HZ:
+                found.setdefault(self.hz(mode), mode)
+        return found
+
+    def now(self):
+        return self.hz(self.c.active())
+
+    def set(self, hz):
+        """Whether it changed."""
+        rates = self.rates()
+        if hz not in rates:
+            raise ValueError("%d Hz is not one of the panel's rates %s" % (hz, sorted(rates)))
+        before = self.now()
+        if before != hz:
+            self.c.switch(rates[hz])
+            try:
+                self.c.refresh()
+            except Refused:
+                pass                            # then it changes with the next frame there is
+            if self.now() != hz:
+                raise ValueError("asked for %d Hz, the panel stays at %d Hz" % (hz, self.now()))
+        return before != hz
+
+
+def saved():
+    try:
+        with open(STATE) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w") as f:
+        f.write(text + "\n")
+    os.replace(path + ".new", path)
+
+
+def serve():
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+
+    way = find()
+    if way is None:
+        write(STATUS, "this phone's display program has no service to change it")
+        log("no display config service: no refresh rate slider on this phone")
+        return 0
+    panel = Panel(way)
+    loop = GLib.MainLoop()
+    failed = []
+
+    def lost(why):
+        # The composer has ended, or does not answer. systemd starts this again, and then everything,
+        # the saved rate too, is as after a boot
+        if not failed:
+            log("lost the display config service (%s)" % why)
+            failed.append(why)
+            GLib.idle_add(loop.quit)
+
+    panel.c.remote.add_death_handler(lambda *a: lost("it has ended"))
+    want = saved()
+    if want is not None:
+        try:
+            log("saved rate %d Hz: %s" % (want, "set" if panel.set(want) else "is the rate already"))
+        except ValueError as e:
+            log("saved rate not set: %s" % e)
+
+    class Display(dbus.service.Object):
+        def guarded(self, fn):
+            try:
+                return fn()
+            except RuntimeError as e:
+                lost(e)
+                raise dbus.exceptions.DBusException(str(e), name=NAME + ".Error.Failed")
+
+        @dbus.service.method(NAME, in_signature="u", out_signature="")
+        def SetRefreshRate(self, hz):
+            hz = int(hz)
+            try:
+                changed = self.guarded(lambda: panel.set(hz))
+            except ValueError as e:
+                raise dbus.exceptions.DBusException(str(e), name=NAME + ".Error.Refused")
+            write(STATE, str(hz))
+            if changed:
+                log("%d Hz" % hz)
+                self.PropertiesChanged(NAME, {"RefreshRate": dbus.UInt32(hz)}, [])
+
+        @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
+        def GetAll(self, interface):
+            if interface != NAME:
+                return {}
+            return self.guarded(lambda: {
+                "RefreshRates": dbus.Array(sorted(panel.rates()), signature="u"),
+                "RefreshRate": dbus.UInt32(panel.now())})
+
+        @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+        def Get(self, interface, name):
+            try:
+                return self.GetAll(interface)[name]
+            except KeyError:
+                raise dbus.exceptions.DBusException("no property %s.%s" % (interface, name),
+                                                    name="org.freedesktop.DBus.Error.UnknownProperty")
+
+        @dbus.service.signal(dbus.PROPERTIES_IFACE, signature="sa{sv}as")
+        def PropertiesChanged(self, interface, changed, invalidated):
+            pass
+
+        @dbus.service.method(dbus.INTROSPECTABLE_IFACE, in_signature="", out_signature="s",
+                             path_keyword="path", connection_keyword="connection")
+        def Introspect(self, path, connection):
+            # dbus-python knows no properties
+            return super().Introspect(path, connection).replace(
+                '<interface name="%s">' % NAME, '<interface name="%s">\n'
+                '    <property name="RefreshRates" type="au" access="read"/>\n'
+                '    <property name="RefreshRate" type="u" access="read"/>' % NAME)
+
+    bus = dbus.SystemBus()
+    display = Display(bus, PATH)                                    # noqa: F841
+    name = dbus.service.BusName(NAME, bus, do_not_queue=True)       # noqa: F841
+    write(STATUS, "%s Hz, through the vendor's %s service" % (
+        ", ".join(map(str, sorted(panel.rates()))), "HIDL" if way == "hidl" else "AIDL"))
+    log("ready, %d Hz now" % panel.now())
+    loop.run()
+    return 1
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["serve"]:
+        sys.exit(serve())
+    elif len(sys.argv) == 3 and sys.argv[1] == "probe" and sys.argv[2] in WAYS:
+        probe(sys.argv[2])
+    else:
+        sys.exit(__doc__)

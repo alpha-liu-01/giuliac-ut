@@ -8,7 +8,7 @@ bin=$(getent passwd $PHONE_USER | cut -d: -f6)/.local/bin
 for c in gpu-run gpu-check; do
 	[ "$(readlink "$bin/$c" || true)" != $A/bin/$c ] || runuser -u $PHONE_USER -- rm "$bin/$c"
 done
-for f in ut-graphics-addon-watch.service ut-graphics-addon.service; do
+for f in ut-graphics-addon-rate.service ut-graphics-addon-watch.service ut-graphics-addon.service; do
 	[ -e /etc/systemd/system/$f ] || continue
 	systemctl -q disable --now $f || true
 	rm /etc/systemd/system/$f

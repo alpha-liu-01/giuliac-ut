@@ -1,0 +1,211 @@
+From 73ac1f06f49884282f72b4917da5b052923b3b95 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:58:21 -0500
+Subject: [PATCH] xwayland: hybris: opaque buffers for depth-24 windows
+
+Lomiri blends every android_wlegl buffer by the alpha the vendor's driver
+samples: libhybris reports BGRA_8888 as having alpha, and any other format
+as EGL_TEXTURE_EXTERNAL_WL, which Mir also takes for alpha. With every
+buffer in BGRA_8888, a depth-24 window showed what is behind it wherever
+its undefined alpha byte was below 1 (vkcube, which clears with alpha 0.2).
+
+Read on the Adreno 750 (giuliac-ut's gralloc-import-probe.py, opaque):
+- RGBX_8888 is sampled with alpha 1 and keeps the colours; GPU drawing
+  leaves its bytes in the order R G B.
+- glTexSubImage2D with GL_BGRA_EXT into RGBX_8888 gives
+  GL_INVALID_OPERATION (glamor's uploads); glReadPixels works.
+- QTI's private BGRX_8888 (0x112) is refused by gralloc.
+
+So only the window buffers of depth-24 windows (create_pixmap_for_window)
+are RGBX_8888: glamor fills them by GPU copies from the window's pixmap
+alone, and the copy drops the alpha. Every pixmap programs draw into stays
+BGRA_8888. A depth-24 DRI3 buffer keeps the client's byte order
+(BGRA_8888), so check_flip refuses it and Present copies it like any other
+frame. BuffersFromPixmap refuses an RGBX_8888 buffer, whose bytes a client
+would read with red and blue swapped. Depth 32 is unchanged.
+---
+ hw/xwayland/xwayland-glamor-hybris.c | 76 ++++++++++++++++++++++------
+ 1 file changed, 61 insertions(+), 15 deletions(-)
+
+diff --git a/hw/xwayland/xwayland-glamor-hybris.c b/hw/xwayland/xwayland-glamor-hybris.c
+index 0628131..ada70de 100644
+--- a/hw/xwayland/xwayland-glamor-hybris.c
++++ b/hw/xwayland/xwayland-glamor-hybris.c
+@@ -48,6 +48,17 @@
+  * is accepted only with gralloc's pitch for that width and at least
+  * gralloc's size; anything else is refused, as the GPU would otherwise read
+  * and write outside it.
++ *
++ * Depth 24: the compositor blends every buffer by the alpha the driver
++ * samples (libhybris calls BGRA_8888 alpha, and any other format "external",
++ * which Mir takes for alpha too), and an X11 depth-24 drawable's alpha byte is
++ * undefined. The buffers the compositor gets for depth-24 windows are
++ * therefore RGBX_8888, which the driver samples as opaque. Only those: glamor
++ * fills them by GPU copies alone (Xwayland's window buffers), as the driver
++ * refuses glamor's GL_BGRA_EXT uploads into RGBX_8888, and their bytes are in
++ * the order R G B, not the B G R a DRI3 client expects. A depth-24 DRI3 buffer
++ * keeps the client's BGRA_8888, so it is never flipped: it is copied like any
++ * other frame.
+  */
+ 
+ #include <xwayland-config.h>
+@@ -81,6 +92,7 @@
+ #define EGL_NATIVE_BUFFER_HYBRIS            0x3140
+ #define HYBRIS_USAGE_HW_TEXTURE             0x00000100
+ #define HYBRIS_USAGE_HW_RENDER              0x00000200
++#define HYBRIS_PIXEL_FORMAT_RGBX_8888       2
+ #define HYBRIS_PIXEL_FORMAT_BGRA_8888       5
+ #define XWL_HYBRIS_USAGE (HYBRIS_USAGE_HW_TEXTURE | HYBRIS_USAGE_HW_RENDER)
+ 
+@@ -120,6 +132,7 @@ struct xwl_pixmap {
+     EGLImageKHR image;
+     unsigned int texture;
+     int stride;                 /* in pixels */
++    int format;                 /* HYBRIS_PIXEL_FORMAT_* */
+ };
+ 
+ /* A native handle in libhybris' serialized form. */
+@@ -170,7 +183,7 @@ static PixmapPtr
+ xwl_glamor_hybris_create_pixmap_for_buffer(ScreenPtr screen,
+                                            EGLClientBuffer buf,
+                                            int width, int height,
+-                                           int depth, int stride)
++                                           int depth, int stride, int format)
+ {
+     struct xwl_screen *xwl_screen = xwl_screen_get(screen);
+     struct xwl_pixmap *xwl_pixmap;
+@@ -190,6 +203,7 @@ xwl_glamor_hybris_create_pixmap_for_buffer(ScreenPtr screen,
+     xwl_glamor_egl_make_current(xwl_screen);
+     xwl_pixmap->buf = buf;
+     xwl_pixmap->stride = stride;
++    xwl_pixmap->format = format;
+     xwl_pixmap->image = eglCreateImageKHR(xwl_screen->egl_display,
+                                           EGL_NO_CONTEXT,
+                                           EGL_NATIVE_BUFFER_HYBRIS,
+@@ -232,9 +246,9 @@ error:
+ }
+ 
+ static PixmapPtr
+-xwl_glamor_hybris_create_pixmap(ScreenPtr screen,
+-                                int width, int height, int depth,
+-                                unsigned int hint)
++xwl_glamor_hybris_create_gralloc_pixmap(ScreenPtr screen,
++                                        int width, int height, int depth,
++                                        unsigned int hint, int format)
+ {
+     struct xwl_screen *xwl_screen = xwl_screen_get(screen);
+     struct xwl_hybris_private *xwl_hybris = xwl_hybris_get(xwl_screen);
+@@ -252,11 +266,11 @@ xwl_glamor_hybris_create_pixmap(ScreenPtr screen,
+         EGLint stride = 0;
+ 
+         if (xwl_hybris->create_native_buffer(width, height, XWL_HYBRIS_USAGE,
+-                                             HYBRIS_PIXEL_FORMAT_BGRA_8888,
+-                                             &stride, &buf) && buf) {
++                                             format, &stride, &buf) && buf) {
+             pixmap = xwl_glamor_hybris_create_pixmap_for_buffer(screen, buf,
+                                                                 width, height,
+-                                                                depth, stride);
++                                                                depth, stride,
++                                                                format);
+             if (!pixmap)
+                 xwl_hybris->release_native_buffer(buf);
+             else if (xwl_screen->rootless &&
+@@ -271,16 +285,32 @@ xwl_glamor_hybris_create_pixmap(ScreenPtr screen,
+     return pixmap;
+ }
+ 
++static PixmapPtr
++xwl_glamor_hybris_create_pixmap(ScreenPtr screen,
++                                int width, int height, int depth,
++                                unsigned int hint)
++{
++    return xwl_glamor_hybris_create_gralloc_pixmap(screen, width, height,
++                                                   depth, hint,
++                                                   HYBRIS_PIXEL_FORMAT_BGRA_8888);
++}
++
++/* A window buffer: what the compositor gets for a window, filled only by
++ * copies from the window's pixmap (xwayland-window-buffers.c). Opaque for
++ * depth 24 (see the top of this file). */
+ static PixmapPtr
+ xwl_glamor_hybris_create_pixmap_for_window(struct xwl_window *xwl_window)
+ {
+     WindowPtr window = xwl_window->window;
+ 
+-    return xwl_glamor_hybris_create_pixmap(xwl_window->xwl_screen->screen,
+-                                           window->drawable.width,
+-                                           window->drawable.height,
+-                                           window->drawable.depth,
+-                                           CREATE_PIXMAP_USAGE_BACKING_PIXMAP);
++    return xwl_glamor_hybris_create_gralloc_pixmap(xwl_window->xwl_screen->screen,
++                                                   window->drawable.width,
++                                                   window->drawable.height,
++                                                   window->drawable.depth,
++                                                   CREATE_PIXMAP_USAGE_BACKING_PIXMAP,
++                                                   window->drawable.depth == 24 ?
++                                                   HYBRIS_PIXEL_FORMAT_RGBX_8888 :
++                                                   HYBRIS_PIXEL_FORMAT_BGRA_8888);
+ }
+ 
+ static Bool
+@@ -354,7 +384,7 @@ xwl_glamor_hybris_get_wl_buffer_for_pixmap(PixmapPtr pixmap)
+                                     pixmap->drawable.width,
+                                     pixmap->drawable.height,
+                                     xwl_pixmap->stride,
+-                                    HYBRIS_PIXEL_FORMAT_BGRA_8888,
++                                    xwl_pixmap->format,
+                                     HYBRIS_USAGE_HW_TEXTURE, wlegl_handle);
+     android_wlegl_handle_destroy(wlegl_handle);
+ 
+@@ -378,6 +408,18 @@ xwl_glamor_hybris_post_damage(struct xwl_window *xwl_window,
+     return TRUE;
+ }
+ 
++/* A flip hands the pixmap's own buffer to the compositor. A depth-24 one in
++ * BGRA_8888 (a DRI3 client's) would be blended by its alpha: it is copied
++ * into an opaque window buffer instead. */
++static Bool
++xwl_glamor_hybris_check_flip(PixmapPtr pixmap)
++{
++    struct xwl_pixmap *xwl_pixmap = xwl_pixmap_get(pixmap);
++
++    return !(pixmap->drawable.depth == 24 && xwl_pixmap &&
++             xwl_pixmap->format == HYBRIS_PIXEL_FORMAT_BGRA_8888);
++}
++
+ /* DRI3 */
+ 
+ static int
+@@ -458,7 +500,8 @@ xwl_glamor_hybris_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds,
+         goto out;
+ 
+     pixmap = xwl_glamor_hybris_create_pixmap_for_buffer(screen, buf, width,
+-                                                        height, depth, stride);
++                                                        height, depth, stride,
++                                                        HYBRIS_PIXEL_FORMAT_BGRA_8888);
+     if (!pixmap)
+         xwl_hybris->release_native_buffer(buf);
+ 
+@@ -477,7 +520,10 @@ xwl_glamor_hybris_fds_from_pixmap(ScreenPtr screen, PixmapPtr pixmap,
+     struct xwl_pixmap *xwl_pixmap = xwl_pixmap_get(pixmap);
+     struct xwl_hybris_handle handle;
+ 
++    /* Not an RGBX_8888 window buffer: its bytes are R G B, and a client
++     * reads a linear 32-bit buffer as B G R. */
+     if (!xwl_pixmap || !xwl_pixmap->buf ||
++        xwl_pixmap->format != HYBRIS_PIXEL_FORMAT_BGRA_8888 ||
+         pixmap->drawable.bitsPerPixel != 32 ||
+         !xwl_hybris_serialize(xwl_hybris, xwl_pixmap->buf, &handle))
+         return 0;
+@@ -745,7 +791,7 @@ xwl_glamor_init_hybris(struct xwl_screen *xwl_screen)
+     xwl_screen->hybris_backend.init_screen = xwl_glamor_hybris_init_screen;
+     xwl_screen->hybris_backend.get_wl_buffer_for_pixmap = xwl_glamor_hybris_get_wl_buffer_for_pixmap;
+     xwl_screen->hybris_backend.post_damage = xwl_glamor_hybris_post_damage;
+-    xwl_screen->hybris_backend.check_flip = NULL;
++    xwl_screen->hybris_backend.check_flip = xwl_glamor_hybris_check_flip;
+     xwl_screen->hybris_backend.get_main_device = NULL;
+     xwl_screen->hybris_backend.create_pixmap_for_window = xwl_glamor_hybris_create_pixmap_for_window;
+     xwl_screen->hybris_backend.backend_flags = XWL_EGL_BACKEND_NEEDS_BUFFER_FLUSH |
+-- 
+2.53.0
+

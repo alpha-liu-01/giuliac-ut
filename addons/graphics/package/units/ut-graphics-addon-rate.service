@@ -1,0 +1,20 @@
+[Unit]
+Description=Graphics addon: the screen's refresh rate, for System Settings
+After=ut-graphics-addon.service dbus.service lxc-android-config.service
+Requires=dbus.service
+RequiresMountsFor=/userdata/ut-graphics-addon
+ConditionPathExists=/run/ut-graphics-addon/active
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# Only with the page that shows it
+ExecCondition=/usr/bin/grep -qx lomiri-system-settings /run/ut-graphics-addon/active
+ExecStartPre=/userdata/ut-graphics-addon/bin/compositor bus-on
+ExecStart=/userdata/ut-graphics-addon/bin/refresh-rate serve
+ExecStopPost=/userdata/ut-graphics-addon/bin/compositor bus-off
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

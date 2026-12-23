@@ -1,0 +1,189 @@
+From ebec43b13fb9551fd3b4eb036af541c9341b30ca Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:00:00 -0500
+Subject: [PATCH] mirserver: pass Lomiri's shell orientation on to Mir, and
+ place fullscreen windows by it
+
+Lomiri turns its shell inside its own scene and leaves Mir's outputs as
+the panel is, portrait on a phone. X11 programs take their screen from
+Xwayland's outputs, so a game held sideways met a portrait X screen in a
+landscape window (giuliac-ut; Aperture Desk Job).
+
+The Mir object gets a shellOrientationAngle property (0, 90, 180 or 270
+degrees from the panel's own), written by Lomiri's Shell.qml with
+giuliac-ut's Lomiri patch. Each change is passed to Mir's
+mir_xwayland_set_shell_orientation() (giuliac-ut's mir1-0003), which then
+tells Xwayland, and Xwayland alone, that the outputs are turned. The
+function is looked up at run time: with another Mir the property changes
+nothing, with a warning once. The value lives in the .cpp, so the class's
+layout stays as UBports' package has it; the library only gains the two
+accessors.
+
+The window management policy also uses it: miral places a fullscreen
+window on its output's area, portrait here, and a window that is
+fullscreen from the start kept that size, since Lomiri resizes a window
+only when the size it wants changes (an X11 game's borderless
+screen-sized window, which giuliac-ut's Mir makes fullscreen, got
+1264x2780 in a landscape shell on the Ace 5). While Lomiri is landscape,
+confirm_placement_on_display() and place_new_window() (MirAL places a
+window created fullscreen without asking the former) turn a portrait
+area for a fullscreen window. A window made fullscreen later was already
+resized by Lomiri.
+---
+ src/platforms/mirserver/mirsingleton.cpp      | 44 +++++++++++++++++++
+ src/platforms/mirserver/mirsingleton.h        |  9 ++++
+ .../wrappedwindowmanagementpolicy.cpp         | 32 +++++++++++++-
+ 3 files changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/src/platforms/mirserver/mirsingleton.cpp b/src/platforms/mirserver/mirsingleton.cpp
+index 3fee1e71..287918e0 100644
+--- a/src/platforms/mirserver/mirsingleton.cpp
++++ b/src/platforms/mirserver/mirsingleton.cpp
+@@ -16,6 +16,27 @@
+ 
+ #include "mirsingleton.h"
+ 
++#include <QDebug>
++
++#include <atomic>
++
++#include <dlfcn.h>
++
++namespace {
++// Kept here rather than in the class, so the class's layout stays as UBports' package has it. Read by
++// the window management policy on Mir's threads.
++std::atomic<int> shellOrientationAngle{0};
++
++// giuliac-ut's Mir (mir1-0003) has this; another Mir does not, and the angle then changes nothing.
++using SetShellOrientation = void (*)(int angle);
++SetShellOrientation mirSetShellOrientation()
++{
++    static auto const function = reinterpret_cast<SetShellOrientation>(
++        dlsym(RTLD_DEFAULT, "mir_xwayland_set_shell_orientation"));
++    return function;
++}
++} // namespace
++
+ qtmir::Mir *qtmir::Mir::m_instance = nullptr;
+ 
+ qtmir::Mir::Mir()
+@@ -36,6 +57,29 @@ qtmir::Mir *qtmir::Mir::instance()
+     return m_instance;
+ }
+ 
++int qtmir::Mir::shellOrientationAngle() const
++{
++    return ::shellOrientationAngle;
++}
++
++void qtmir::Mir::setShellOrientationAngle(int angle)
++{
++    if (angle == ::shellOrientationAngle)
++        return;
++    ::shellOrientationAngle = angle;
++
++    if (auto const function = mirSetShellOrientation()) {
++        function(angle);
++    } else {
++        static bool reported = false;
++        if (!reported) {
++            reported = true;
++            qWarning() << "Mir::setShellOrientationAngle: this Mir cannot turn Xwayland's outputs"
++                       << "(no mir_xwayland_set_shell_orientation); X11 programs keep the panel's orientation";
++        }
++    }
++}
++
+ void qtmir::Mir::setCursorName(const QString &cursorName)
+ {
+     if (m_cursorName != cursorName) {
+diff --git a/src/platforms/mirserver/mirsingleton.h b/src/platforms/mirserver/mirsingleton.h
+index ba85633b..fe696059 100644
+--- a/src/platforms/mirserver/mirsingleton.h
++++ b/src/platforms/mirserver/mirsingleton.h
+@@ -25,7 +25,16 @@ namespace qtmir {
+ class Mir : public ::Mir
+ {
+     Q_OBJECT
++
++    // Lomiri's shell orientation (0, 90, 180 or 270 degrees from the panel's own), written by Lomiri's
++    // Shell.qml (giuliac-ut). Mir tells X11 programs their screen is landscape while it is 90 or 270:
++    // Lomiri turns only inside its own scene, so Mir's outputs stay portrait otherwise.
++    Q_PROPERTY(int shellOrientationAngle READ shellOrientationAngle WRITE setShellOrientationAngle)
++
+ public:
++    int shellOrientationAngle() const;
++    void setShellOrientationAngle(int angle);
++
+     virtual ~Mir();
+ 
+     static Mir *instance();
+diff --git a/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp b/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
+index fe5664f2..da8e1c96 100644
+--- a/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
++++ b/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
+@@ -25,6 +25,7 @@
+ #include "miral/window_specification.h"
+ 
+ #include "mirqtconversion.h"
++#include "mirsingleton.h"
+ #include "qmirserver.h"
+ #include "tracepoints.h"
+ 
+@@ -33,6 +34,22 @@
+ #include <QTimer>
+ 
+ namespace {
++// A fullscreen window's area on a portrait output turned while Lomiri shows landscape (giuliac-ut).
++// Lomiri turns its shell inside its own scene and leaves the output portrait, and it resizes a window
++// only when the size it wants changes, which it does not for a window that is fullscreen from the
++// start (an X11 game's borderless screen-sized window, which giuliac-ut's Mir makes fullscreen,
++// kept 1264x2780 in a landscape shell on the Ace 5). A window made fullscreen later was already
++// resized by Lomiri.
++mir::geometry::Rectangle turnedForShell(const mir::geometry::Rectangle &area)
++{
++    const int angle = qtmir::Mir::instance()->shellOrientationAngle();
++    if ((angle == 90 || angle == 270) && area.size.height.as_int() > area.size.width.as_int()) {
++        return mir::geometry::Rectangle{area.top_left,
++            mir::geometry::Size{area.size.height.as_int(), area.size.width.as_int()}};
++    }
++    return area;
++}
++
+ // Whether activating a minimized window may restore it to this state: never to a state that hides
+ // it again, nor to one never known.
+ bool canRestoreTo(Mir::State state)
+@@ -191,6 +208,15 @@ namespace qtmir
+             }
+         }
+ 
++        // A window created fullscreen gets its output's area from MirAL's place_new_surface(), which
++        // does not ask confirm_placement_on_display(): see turnedForShell().
++        if (!hasInitialSize && parameters.state().is_set()
++                && parameters.state().value() == mir_window_state_fullscreen
++                && parameters.top_left().is_set() && parameters.size().is_set()) {
++            const auto area = turnedForShell(Rectangle{parameters.top_left().value(), parameters.size().value()});
++            parameters.size() = area.size;
++        }
++
+         parameters.userdata() = std::make_shared<ExtraWindowInfo>();
+ 
+         return parameters;
+@@ -241,9 +267,13 @@ namespace qtmir
+     }
+ 
+     Rectangle WindowManagementPolicy::confirm_placement_on_display(const miral::WindowInfo &/*window_info*/,
+-                                                                   MirWindowState /*new_state*/,
++                                                                   MirWindowState new_state,
+                                                                    const Rectangle &new_placement)
+     {
++        // MirAL gives a fullscreen window its output's area (see turnedForShell()).
++        if (new_state == mir_window_state_fullscreen) {
++            return turnedForShell(new_placement);
++        }
+         return new_placement;
+     }
+ 
+-- 
+2.53.0
+

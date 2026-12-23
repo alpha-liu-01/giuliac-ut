@@ -1,0 +1,475 @@
+From 6e10ee68445a16629b82769c2cef2dd1635268d5 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 19:07:15 -0500
+Subject: [PATCH] xwayland: scale a picture smaller than its fullscreen window
+
+Some games change resolution without RandR: they keep a window of the
+screen's size and only make the picture they present smaller, expecting
+the compositor to scale it (gamescope on the Steam Deck does). Present
+cannot flip such a picture, so it is copied 1:1 into the window's top left
+corner, and the rest of the screen stays black.
+
+Without wp_viewporter, Xwayland with glamor now scales such a picture with
+the scaling it already does for a window in an emulated mode:
+- A client's toplevel window that covers its output (fullscreen, or at the
+  output's position with its size) and whose last two copied Presents were
+  pixmaps smaller than the window, at offset 0,0, is scaled: each frame the
+  compositor gets is a buffer of the window's size, filled once with opaque
+  black, the presented rectangle at the top left of the window's pixmap
+  drawn into it with RENDER's Composite (bilinear, edges padded). The rest
+  of the window's pixmap is not shown.
+- The picture keeps its shape: fitted and centred with black bars, filling
+  the window when within 1 % of its shape.
+- Once scaling, a Present of another smaller size is taken at once. Any
+  other Present ends it (one of the window's size, another offset, a window
+  no longer covering its output), and the next Present of the window's size
+  flips again. A Present of part of the picture neither starts nor ends it.
+- Input positions are not mapped: the window really is the output's size,
+  and the game maps them to its picture itself, as under gamescope.
+- A window in an emulated mode keeps that scaling first.
+
+Xwayland logs "XWAYLAND: scaling window ... presented WxH to ..." when it
+starts or changes, and "XWAYLAND: no longer scaling window ..." when it
+ends.
+---
+ hw/xwayland/xwayland-input.c          |   6 +-
+ hw/xwayland/xwayland-present.c        |  14 +-
+ hw/xwayland/xwayland-window-buffers.c |  14 +-
+ hw/xwayland/xwayland-window.c         | 228 +++++++++++++++++++++-----
+ hw/xwayland/xwayland-window.h         |  13 ++
+ 5 files changed, 229 insertions(+), 46 deletions(-)
+
+diff --git a/hw/xwayland/xwayland-input.c b/hw/xwayland/xwayland-input.c
+index 2afdf2e..d283126 100644
+--- a/hw/xwayland/xwayland-input.c
++++ b/hw/xwayland/xwayland-input.c
+@@ -640,7 +640,8 @@ dispatch_absolute_motion(struct xwl_seat *xwl_seat)
+     if (xwl_window_has_viewport_enabled(xwl_seat->focus_window)) {
+         event_x *= xwl_seat->focus_window->scale_x;
+         event_y *= xwl_seat->focus_window->scale_y;
+-    } else if (xwl_seat->focus_window->scaled) {
++    } else if (xwl_seat->focus_window->scaled &&
++               !xwl_seat->focus_window->scaled_content) {
+         double window_x, window_y;
+ 
+         xwl_window_surface_to_window(xwl_seat->focus_window,
+@@ -1376,7 +1377,8 @@ xwl_touch_send_event(struct xwl_touch *xwl_touch,
+     if (xwl_window_has_viewport_enabled(xwl_touch->window)) {
+         tx *= xwl_touch->window->scale_x;
+         ty *= xwl_touch->window->scale_y;
+-    } else if (xwl_touch->window->scaled) {
++    } else if (xwl_touch->window->scaled &&
++               !xwl_touch->window->scaled_content) {
+         xwl_window_surface_to_window(xwl_touch->window, tx, ty, &tx, &ty);
+     }
+ 
+diff --git a/hw/xwayland/xwayland-present.c b/hw/xwayland/xwayland-present.c
+index 63d56f1..86719b1 100644
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -658,7 +658,9 @@ xwl_present_check_flip(RRCrtcPtr crtc,
+         return FALSE;
+ 
+     /* A window Xwayland scales gets its frames drawn from its pixmap into
+-     * buffers of the output's size: the client's buffer is copied there. */
++     * buffers of the output's size: the client's buffer is copied there.
++     * Scaling a smaller picture ends at a copied Present of the window's
++     * size, so the next one flips. */
+     if (xwl_window->scaled)
+         return FALSE;
+ 
+@@ -915,6 +917,16 @@ xwl_present_execute(present_vblank_ptr vblank, uint64_t ust, uint64_t crtc_msc)
+         else if (xwl_present_window->flip_active)
+             xwl_present_flips_stop(window);
+ 
++        /* A picture smaller than its window may be scaled to the window */
++        {
++            struct xwl_window *xwl_window = xwl_window_from_window(window);
++
++            if (xwl_window)
++                xwl_window_present_copied(xwl_window, window, vblank->pixmap,
++                                          vblank->update,
++                                          vblank->x_off, vblank->y_off);
++        }
++
+         present_execute_copy(vblank, crtc_msc);
+         assert(!vblank->queued);
+ 
+diff --git a/hw/xwayland/xwayland-window-buffers.c b/hw/xwayland/xwayland-window-buffers.c
+index 10c97d4..e2ddaf2 100644
+--- a/hw/xwayland/xwayland-window-buffers.c
++++ b/hw/xwayland/xwayland-window-buffers.c
+@@ -312,9 +312,11 @@ fill_pixmap_black(PixmapPtr pixmap)
+     return TRUE;
+ }
+ 
+-/* The window's picture, from its pixmap, scaled into its rectangle of a
+- * buffer of the output's size: RENDER's Composite with a scale transform and
+- * a bilinear filter, drawn by the GPU with glamor. */
++/* The window's picture, from its pixmap (the source rectangle at its top
++ * left corner: the whole window, or the picture its client presented),
++ * scaled into its rectangle of a buffer of the output's size: RENDER's
++ * Composite with a scale transform and a bilinear filter, drawn by the GPU
++ * with glamor. */
+ static Bool
+ scale_window_pixmap(struct xwl_window *xwl_window,
+                     PixmapPtr src_pixmap, PixmapPtr dst_pixmap)
+@@ -340,11 +342,11 @@ scale_window_pixmap(struct xwl_window *xwl_window,
+ 
+     memset(&transform, 0, sizeof(transform));
+     transform.matrix[0][0] =
+-        pixman_double_to_fixed((double) window->drawable.width /
++        pixman_double_to_fixed((double) xwl_window->scaled_src_width /
+                                xwl_window->scaled_dst_width);
+     transform.matrix[0][2] = pixman_int_to_fixed(bw);
+     transform.matrix[1][1] =
+-        pixman_double_to_fixed((double) window->drawable.height /
++        pixman_double_to_fixed((double) xwl_window->scaled_src_height /
+                                xwl_window->scaled_dst_height);
+     transform.matrix[1][2] = pixman_int_to_fixed(bw);
+     transform.matrix[2][2] = pixman_fixed_1;
+@@ -375,7 +377,7 @@ out:
+ }
+ 
+ /* A window Xwayland scales (no wp_viewporter): each frame a buffer of the
+- * output's size, the whole window's picture scaled into it. The buffers are
++ * output's size, the window's picture scaled into it. The buffers are
+  * reused only once the compositor has released them, as the window's own. */
+ static PixmapPtr
+ xwl_window_buffers_get_scaled_pixmap(struct xwl_window *xwl_window,
+diff --git a/hw/xwayland/xwayland-window.c b/hw/xwayland/xwayland-window.c
+index 688cb4e..ed3312b 100644
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -342,59 +342,56 @@ xwl_window_scaling_changed(struct xwl_window *xwl_window)
+         DamageDamageRegion(&window->drawable, &window->winSize);
+ }
+ 
+-/* The same as a viewport from the emulated mode to the output, without
+- * wp_viewporter: the window keeps the emulated mode's size, and each frame
+- * the compositor gets is a buffer of the output's size with the window's
+- * picture scaled into it (xwl_window_buffers_get_pixmap()), so the surface
+- * still covers the output. Unlike a viewport, the picture keeps its shape:
+- * a mode of another shape than the output's is fitted and centred, with
+- * black bars; one within 1 % of it fills the output.
++/* Scales the source, src_width x src_height at 0,0 of the window's pixmap,
++ * into each buffer of out_width x out_height the compositor gets for the
++ * window (xwl_window_buffers_get_pixmap()). The picture keeps its shape: a
++ * source of another shape than the output's is fitted and centred, with
++ * black bars; one within 1 % of it fills the output. For a source smaller
++ * than its window (content), the window really is the output's size, so
++ * input positions are not mapped.
+  */
+ static void
+-xwl_window_enable_scaling(struct xwl_window *xwl_window,
+-                          struct xwl_output *xwl_output,
+-                          struct xwl_emulated_mode *emulated_mode)
++xwl_window_set_scaling(struct xwl_window *xwl_window,
++                       int src_width, int src_height,
++                       int out_width, int out_height, Bool content)
+ {
+-    int out_width, out_height, dst_width, dst_height, dst_x, dst_y;
+-
+-    /* The output's size as the compositor shows it: with xdg-output (or no
+-     * rotation) the stored size is already turned. */
+-    if (xwl_output->xdg_output ||
+-        (xwl_output->rotation & (RR_Rotate_0 | RR_Rotate_180))) {
+-        out_width = xwl_output->width;
+-        out_height = xwl_output->height;
+-    } else {
+-        out_width = xwl_output->height;
+-        out_height = xwl_output->width;
+-    }
++    int dst_width, dst_height, dst_x, dst_y;
+ 
+     if (out_width <= 0 || out_height <= 0 ||
+-        emulated_mode->width <= 0 || emulated_mode->height <= 0)
++        src_width <= 0 || src_height <= 0)
+         return;
+ 
+-    if ((int64_t) emulated_mode->width * out_height <=
+-        (int64_t) emulated_mode->height * out_width) {
++    if ((int64_t) src_width * out_height <=
++        (int64_t) src_height * out_width) {
+         /* As tall as the output, narrower */
+         dst_height = out_height;
+-        dst_width = ((int64_t) emulated_mode->width * out_height +
+-                     emulated_mode->height / 2) / emulated_mode->height;
++        dst_width = ((int64_t) src_width * out_height +
++                     src_height / 2) / src_height;
+         if ((int64_t) (out_width - dst_width) * 100 <= out_width)
+             dst_width = out_width;
+     } else {
+         /* As wide as the output, lower */
+         dst_width = out_width;
+-        dst_height = ((int64_t) emulated_mode->height * out_width +
+-                      emulated_mode->width / 2) / emulated_mode->width;
++        dst_height = ((int64_t) src_height * out_width +
++                      src_width / 2) / src_width;
+         if ((int64_t) (out_height - dst_height) * 100 <= out_height)
+             dst_height = out_height;
+     }
+     dst_x = (out_width - dst_width) / 2;
+     dst_y = (out_height - dst_height) / 2;
+ 
+-    xwl_window->scale_x = (float) emulated_mode->width / dst_width;
+-    xwl_window->scale_y = (float) emulated_mode->height / dst_height;
++    if (content) {
++        xwl_window->scale_x = 1.0f;
++        xwl_window->scale_y = 1.0f;
++    } else {
++        xwl_window->scale_x = (float) src_width / dst_width;
++        xwl_window->scale_y = (float) src_height / dst_height;
++    }
+ 
+     if (xwl_window->scaled &&
++        xwl_window->scaled_content == content &&
++        xwl_window->scaled_src_width == src_width &&
++        xwl_window->scaled_src_height == src_height &&
+         xwl_window->scaled_width == out_width &&
+         xwl_window->scaled_height == out_height &&
+         xwl_window->scaled_x == dst_x &&
+@@ -403,14 +400,18 @@ xwl_window_enable_scaling(struct xwl_window *xwl_window,
+         xwl_window->scaled_dst_height == dst_height)
+         return;
+ 
+-    ErrorF("XWAYLAND: scaling window 0x%x from %dx%d to %dx%d at "
+-               "%d,%d of %dx%d\n",
+-               (unsigned int) xwl_window->window->drawable.id,
+-               emulated_mode->width, emulated_mode->height,
+-               dst_width, dst_height, dst_x, dst_y,
+-               out_width, out_height);
++    ErrorF("XWAYLAND: scaling window 0x%x %s %dx%d to %dx%d at "
++           "%d,%d of %dx%d\n",
++           (unsigned int) xwl_window->window->drawable.id,
++           content ? "presented" : "from",
++           src_width, src_height,
++           dst_width, dst_height, dst_x, dst_y,
++           out_width, out_height);
+ 
+     xwl_window->scaled = TRUE;
++    xwl_window->scaled_content = content;
++    xwl_window->scaled_src_width = src_width;
++    xwl_window->scaled_src_height = src_height;
+     xwl_window->scaled_width = out_width;
+     xwl_window->scaled_height = out_height;
+     xwl_window->scaled_x = dst_x;
+@@ -420,6 +421,57 @@ xwl_window_enable_scaling(struct xwl_window *xwl_window,
+     xwl_window_scaling_changed(xwl_window);
+ }
+ 
++/* The same as a viewport from the emulated mode to the output, without
++ * wp_viewporter: the window keeps the emulated mode's size, and each frame
++ * the compositor gets is a buffer of the output's size with the window's
++ * picture scaled into it, so the surface still covers the output.
++ */
++static void
++xwl_window_enable_scaling(struct xwl_window *xwl_window,
++                          struct xwl_output *xwl_output,
++                          struct xwl_emulated_mode *emulated_mode)
++{
++    int out_width, out_height;
++
++    /* The output's size as the compositor shows it: with xdg-output (or no
++     * rotation) the stored size is already turned. */
++    if (xwl_output->xdg_output ||
++        (xwl_output->rotation & (RR_Rotate_0 | RR_Rotate_180))) {
++        out_width = xwl_output->width;
++        out_height = xwl_output->height;
++    } else {
++        out_width = xwl_output->height;
++        out_height = xwl_output->width;
++    }
++
++    xwl_window_set_scaling(xwl_window,
++                           emulated_mode->width, emulated_mode->height,
++                           out_width, out_height, FALSE);
++}
++
++/* A window covering its output whose client presents pictures of
++ * width x height, smaller than the window, at its top left corner (a game
++ * that renders smaller and expects the compositor to scale, as on the Steam
++ * Deck): the picture scaled into buffers of the window's size. FALSE if the
++ * picture is not smaller than the window.
++ */
++static Bool
++xwl_window_enable_content_scaling(struct xwl_window *xwl_window,
++                                  int width, int height)
++{
++    DrawablePtr drawable = &xwl_window->window->drawable;
++
++    if (width <= 0 || height <= 0 ||
++        width > drawable->width || height > drawable->height ||
++        (width == drawable->width && height == drawable->height))
++        return FALSE;
++
++    xwl_window_set_scaling(xwl_window, width, height,
++                           drawable->width, drawable->height, TRUE);
++
++    return xwl_window->scaled && xwl_window->scaled_content;
++}
++
+ static void
+ xwl_window_disable_scaling(struct xwl_window *xwl_window)
+ {
+@@ -427,6 +479,8 @@ xwl_window_disable_scaling(struct xwl_window *xwl_window)
+            (unsigned int) xwl_window->window->drawable.id);
+ 
+     xwl_window->scaled = FALSE;
++    xwl_window->scaled_content = FALSE;
++    xwl_window->presented_count = 0;
+     xwl_window->scale_x = 1.0f;
+     xwl_window->scale_y = 1.0f;
+     xwl_window_scaling_changed(xwl_window);
+@@ -566,6 +620,28 @@ xwl_window_should_enable_viewport(struct xwl_window *xwl_window,
+     return FALSE;
+ }
+ 
++/* A client's toplevel window at an output's position with its size */
++static Bool
++xwl_window_covers_output(struct xwl_window *xwl_window)
++{
++    struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
++    DrawablePtr drawable = &xwl_window->window->drawable;
++    struct xwl_output *xwl_output;
++
++    if (!window_get_client_toplevel(xwl_window->window))
++        return FALSE;
++
++    xorg_list_for_each_entry(xwl_output, &xwl_screen->output_list, link) {
++        if (drawable->x == xwl_output->x &&
++            drawable->y == xwl_output->y &&
++            drawable->width == xwl_output->width &&
++            drawable->height == xwl_output->height)
++            return TRUE;
++    }
++
++    return FALSE;
++}
++
+ void
+ xwl_window_check_resolution_change_emulation(struct xwl_window *xwl_window)
+ {
+@@ -580,10 +656,88 @@ xwl_window_check_resolution_change_emulation(struct xwl_window *xwl_window)
+     }
+     else if (xwl_window_has_viewport_enabled(xwl_window))
+         xwl_window_disable_viewport(xwl_window);
++    else if (xwl_window->scaled_content) {
++        /* Kept while the window covers its output, fitted to its size */
++        if (!xwl_window_covers_output(xwl_window) ||
++            !xwl_window_enable_content_scaling(xwl_window,
++                                               xwl_window->scaled_src_width,
++                                               xwl_window->scaled_src_height))
++            xwl_window_disable_scaling(xwl_window);
++    }
+     else if (xwl_window->scaled)
+         xwl_window_disable_scaling(xwl_window);
+ }
+ 
++/* A Present that was copied into the window (not flipped), with the
++ * presented pixmap and its update region and offset. A client's toplevel
++ * window covering its output (fullscreen, or at its position with its size)
++ * whose last two Presents were pictures smaller than the window, at its top
++ * left corner, gets them scaled to the window's whole size; any other Present
++ * of the window ends it (one of the window's size then flips again). A
++ * Present of part of the picture neither starts nor ends it. A window in an
++ * emulated mode is scaled by its mode instead.
++ */
++void
++xwl_window_present_copied(struct xwl_window *xwl_window,
++                          WindowPtr present_window, PixmapPtr pixmap,
++                          RegionPtr update, int x_off, int y_off)
++{
++    struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
++    ScreenPtr screen = xwl_screen->screen;
++    WindowPtr window = xwl_window->window;
++    int width = pixmap->drawable.width;
++    int height = pixmap->drawable.height;
++    Bool smaller;
++
++    if (!xwl_screen->rootless || !xwl_screen_has_window_scaling(xwl_screen))
++        return;
++
++    if (xwl_window->scaled && !xwl_window->scaled_content)
++        return;
++
++    if (update) {
++        BoxPtr extents = RegionExtents(update);
++
++        if (extents->x1 > 0 || extents->y1 > 0 ||
++            extents->x2 < width || extents->y2 < height)
++            return;
++    }
++
++    smaller = x_off == 0 && y_off == 0 &&
++        width <= window->drawable.width &&
++        height <= window->drawable.height &&
++        (width < window->drawable.width || height < window->drawable.height) &&
++        RegionEqual(&present_window->winSize, &window->winSize) &&
++        (*screen->GetWindowPixmap) (present_window) ==
++        (*screen->GetWindowPixmap) (window) &&
++        xwl_window_covers_output(xwl_window);
++
++    if (!smaller) {
++        xwl_window->presented_count = 0;
++        if (xwl_window->scaled_content)
++            xwl_window_disable_scaling(xwl_window);
++        return;
++    }
++
++    if (xwl_window->presented_count > 0 &&
++        xwl_window->presented_width == width &&
++        xwl_window->presented_height == height) {
++        if (xwl_window->presented_count < 2)
++            xwl_window->presented_count++;
++    } else {
++        xwl_window->presented_width = width;
++        xwl_window->presented_height = height;
++        xwl_window->presented_count = 1;
++    }
++
++    /* Started by two in a row; once scaling, a new size is taken at once */
++    if (xwl_window->scaled_content || xwl_window->presented_count >= 2) {
++        if (!xwl_window_enable_content_scaling(xwl_window, width, height) &&
++            xwl_window->scaled_content)
++            xwl_window_disable_scaling(xwl_window);
++    }
++}
++
+ /* This checks if the passed in Window is a toplevel client window, note this
+  * returns false for window-manager decoration windows and returns true for
+  * the actual client top-level window even if it has been reparented to
+diff --git a/hw/xwayland/xwayland-window.h b/hw/xwayland/xwayland-window.h
+index bc0414e..7052191 100644
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -107,6 +107,16 @@ struct xwl_window {
+     Bool scaled;
+     int scaled_width, scaled_height;
+     int scaled_x, scaled_y, scaled_dst_width, scaled_dst_height;
++    /* The source: scaled_src_width x scaled_src_height at 0,0 of the
++     * window's pixmap. In an emulated mode, the whole window. When the
++     * window covers its output and its client presents pictures smaller than
++     * it (scaled_content), the presented size: the window keeps the output's
++     * size, so input positions are not mapped. The last presented size and
++     * how many Presents in a row had it (presented_*) start that scaling.
++     */
++    int scaled_src_width, scaled_src_height;
++    Bool scaled_content;
++    int presented_width, presented_height, presented_count;
+     struct xdg_surface *xdg_surface;
+     struct xdg_toplevel *xdg_toplevel;
+     WindowPtr window;
+@@ -148,6 +158,9 @@ void xwl_window_get_buffer_size(struct xwl_window *xwl_window,
+ void xwl_window_surface_to_window(struct xwl_window *xwl_window,
+                                   double sx, double sy,
+                                   double *x, double *y);
++void xwl_window_present_copied(struct xwl_window *xwl_window,
++                               WindowPtr present_window, PixmapPtr pixmap,
++                               RegionPtr update, int x_off, int y_off);
+ Bool xwl_window_is_toplevel(WindowPtr window);
+ void xwl_window_check_resolution_change_emulation(struct xwl_window *xwl_window);
+ void xwl_window_rootful_update_title(struct xwl_window *xwl_window);
+-- 
+2.53.0
+

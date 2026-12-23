@@ -1,0 +1,22 @@
+From: giuliac <giuliac@localhost>
+Subject: [PATCH] frontend_wayland: don't log a warning on every subsurface buffer
+
+WlSurface::attach() calls role->visiblity() on every buffer a client attaches. The subsurface
+role's version did nothing but log "TODO: wl_subsurface.visiblity not implemented", so a client
+that draws into a subsurface (Wine's Wayland driver draws games into one) got one warning per
+frame in Lomiri's journal: 3600 lines a minute at 60 fps. Upstream Mir removed the function in 2.0
+(ee9c4bb, "Remove misspelled and now unused WlSurfaceRole::visiblity()"); here only the
+subsurface's warning goes, since WindowWlSurfaceRole::visiblity() still shows and hides windows.
+---
+--- a/src/server/frontend_wayland/wl_subcompositor.cpp
++++ b/src/server/frontend_wayland/wl_subcompositor.cpp
+@@ -182,6 +182,8 @@
+ 
+ void mf::WlSubsurface::visiblity(bool visible)
+ {
++    // Called on every buffer attached to the subsurface, so once per frame for a client that draws
++    // into one (Wine draws games that way). It did nothing but log a warning; Mir 2.0 removed the
++    // call (upstream ee9c4bb).
+     (void)visible;
+-    log_warning("TODO: wl_subsurface.visiblity not implemented");
+ }

@@ -5,14 +5,18 @@
 #   watch    after it: waits until someone has unlocked the phone, so the screen must work
 #   status   what is in use, and why not
 #   on, off  use it or not, from the next boot. off also clears a stop after failed boots
-# A copy is used only over exactly the file it was made from; all of a set, or none. If two boots in a row
-# end without the phone having been unlocked or shut down in order, it is not used any more.
+#   bus-on, bus-off   for ut-graphics-addon-rate.service: the D-Bus rules for the refresh rate
+# A copy is used only over exactly the file it was made from; all of a set, or none. x11 is a set of its own
+# (install.sh --x11), with other copies of mir1's and qtmir's files: those two are used if it is not.
+# If two boots in a row end without the phone having been unlocked or shut down in order, none is used any more.
 A=${UT_GRAPHICS_ADDON:-/userdata/ut-graphics-addon}
 C=$A/compositor
 TRIES=$A/state/tries  # boots with it that nobody has unlocked yet
 OFF=$A/state/off      # why it is off
 RUN=/run/ut-graphics-addon
 MAX=2
+SETS="mir-android2-platform x11 mir1 qtmir qtubuntu lomiri-system-settings"
+RULES=io.github.alphaliu01.utgraphics.Display1.conf
 PHONE_USER=phablet
 
 sum() { sha256sum <"$1" 2>/dev/null | cut -c1-64; }
@@ -26,13 +30,20 @@ wrong() {
 		[ -e "$path" ] || { echo "$path is not on this system"; return; }
 		mounted "$path" && { echo "something is mounted over $path already"; return; }
 		[ "$(sum "$path")" = "$stock" ] || { echo "$path is another version than it was made for"; return; }
-		[ "$(sum "$C/files/$stock")" = "$new" ] || { echo "its copy of $path is damaged"; return; }
+		[ "$(sum "$C/files/$new")" = "$new" ] || { echo "its copy of $path is damaged"; return; }
 	done <"$1"
+}
+skip() { # x11 when it was not installed, and what x11 has already
+	case $1 in
+	x11) set -- "$C"/sets/x11.*; [ ! -e "$1" ] ;;
+	mir1 | qtmir) grep -qsx x11 $RUN/active ;;
+	*) false ;;
+	esac
 }
 use() { # a whole set, or nothing of it
 	done=
 	while read -r stock new path; do
-		if mount --bind "$C/files/$stock" "$path"; then done="$path $done"; else
+		if mount --bind "$C/files/$new" "$path"; then done="$path $done"; else
 			for p in $done; do umount "$p"; done
 			return 1
 		fi
@@ -48,18 +59,23 @@ start() {
 	n=$(tries)
 	if [ "$n" -ge $MAX ]; then
 		keep "$OFF" "the last $n boots with it ended without the phone being unlocked"
+		# It may as well have been a rate the screen does not show
+		rm -f "$A/state/refresh-rate"
 		echo "off: $(cat "$OFF")"
 		return 0
 	fi
 	# If the count cannot be kept, there is no way back from a black screen
 	keep "$TRIES" $((n + 1)) || { echo "$A/state cannot be written; not used"; return 0; }
-	for name in mir-android2-platform mir1 qtmir qtubuntu; do
+	for name in $SETS; do
+		skip "$name" && continue
 		why="made for no version this system has"
 		for set in "$C/sets/$name".*; do
 			[ -e "$set" ] || continue
 			why=$(wrong "$set")
 			[ -n "$why" ] || break
 		done
+		# The page with the refresh rate: without this one, Mir would not notice a new rate
+		[ $name != lomiri-system-settings ] || grep -qsx mir-android2-platform $RUN/active || why="it needs mir-android2-platform"
 		if [ -z "$why" ] && use "$set"; then
 			echo "$name: in use"
 			echo "$name" >>$RUN/active
@@ -102,12 +118,27 @@ watch() {
 	echo "the phone was unlocked: the display works"
 }
 
+# The system bus takes a name only if a file in its folders allows it, and those cannot be written to. So
+# a copy of one, with ours added, is shown in its place
+bus_on() {
+	D=/etc/dbus-1/system.d
+	[ ! -e $D/$RULES ] || return 0
+	mkdir -p $RUN/dbus && cp -a $D/. $RUN/dbus/ && install -m 644 "$A/dbus/$RULES" $RUN/dbus/ &&
+		mount --bind $RUN/dbus $D && mount -o remount,bind,ro $D && reload_bus
+}
+bus_off() {
+	awk -v t=/etc/dbus-1/system.d '$5 == t && $4 ~ "/ut-graphics-addon/dbus$" { found = 1 } END { exit !found }' /proc/self/mountinfo || return 0
+	umount -l /etc/dbus-1/system.d && rm -r /run/ut-graphics-addon/dbus && reload_bus
+}
+reload_bus() { dbus-send --system --type=method_call --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig >/dev/null; }
+
 status() {
 	[ -d "$C/sets" ] || { echo "compositor: not installed (install.sh --compositor)"; return; }
 	if [ -e "$OFF" ]; then echo "compositor: off: $(cat "$OFF")"
 	elif [ ! -e $RUN/started ]; then echo "compositor: on from the next boot"
 	else echo "compositor: on"; fi
-	for name in mir-android2-platform mir1 qtmir qtubuntu; do
+	for name in $SETS; do
+		skip $name && continue
 		if grep -qsx "$name" $RUN/active; then echo "  $name: in use"; else
 			why="made for no version this system has"
 			for set in "$C/sets/$name".*; do
@@ -118,12 +149,15 @@ status() {
 			echo "  $name: the system's own now ($why)"
 		fi
 	done
+	[ ! -e $RUN/rate ] || echo "refresh rate: $(cat $RUN/rate)"
 }
 
 [ "$(id -u)" = 0 ] || { echo "run it as root: sudo $0 ${1:-status}" >&2; exit 1; }
 case "${1:-}" in
 start | watch | status) "$1" ;;
+bus-on) bus_on ;;
+bus-off) bus_off ;;
 on) rm -f "$OFF"; keep "$TRIES" 0; echo "on from the next boot" ;;
 off) keep "$OFF" "switched off by hand"; keep "$TRIES" 0; echo "off from the next boot" ;;
-*) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
+*) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

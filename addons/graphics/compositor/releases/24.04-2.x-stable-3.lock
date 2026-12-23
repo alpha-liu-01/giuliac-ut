@@ -6,6 +6,15 @@ file mir1 86fec11056878dfac0e04d69fc0b256d5e5148392cfa82f564fe53b056ffe863 /usr/
 source qtmir 59ab05 0.7.2+0~20261126142233.7+ubports24.04.2~1.gbp59ab05
 file qtmir c313b9fe569da607f227c4d24877388cd1e5a12e8d987a0157ea80e85957817b /usr/lib/aarch64-linux-gnu/qt5/qml/QtMir.0.1/Application/libqtmirapplicationplugin.so
 file qtmir b13606737b2f355680f80f7c6ddb9d9b96e44c0b878a7cca1602dc1935dff808 /usr/lib/aarch64-linux-gnu/libqt5mir1server.so.1
+source lomiri-system-settings af0dc4 1.3.2+0~20261120161139.4+ubports24.04.2~1.gbpaf0dc4
+file lomiri-system-settings c7bd6ca81f0743aea02538ff33ba9b2ec6b25db5cc96d5b565b3485312404c42 /usr/share/lomiri-system-settings/qml-plugins/brightness/PageComponent.qml
 source qtubuntu b4f0209 0.66~20260611093408.21~b4f0209+ubports24.04.2
 file qtubuntu af0545bad0f3b815f0ce4a419f8e06ea8799a0f910d588b8a8962ca7ac12a372 /usr/lib/aarch64-linux-gnu/qt5/plugins/platforms/libqpa-ubuntumirclient.so
 file qtubuntu 433aff7edaffb80fba89bd67e9c0362d39c765a0c8cea3337b349e79423d17cf /usr/lib/aarch64-linux-gnu/qt6/plugins/platforms/libqpa-ubuntumirclient.so
+source xwayland 23.2.6-1ubuntu0.8 2:23.2.6-1ubuntu0.8
+file xwayland 1fd212e3350847b6672ecf12da035df434566a78c4b50096fb233b19324152ab /usr/bin/Xwayland
+source lomiri 0bd07c 0.5.0+0~20260910085057.5+ubports24.04.2~1.gbp0bd07c
+file lomiri 12509e4732b3403881ad4a0d0a4f725e8b942aa4fc20b057b2bce0c8323ed9cd /usr/share/lomiri/Shell.qml
+file lomiri 131f5f32f0942f1e818e0e2b010c2f392bd5cbd7fc9fd4813a86a5f056295df5 /usr/libexec/Xwayland.lomiri
+source lxc-android-config 4f6036 1.1+0~20261028124925.9+ubports24.04.2~1.gbp4f6036
+file lxc-android-config 7b7bb75e745c02d9628a501d01563b6ad4189cabcf889aa0a08e5352e5053e2f /etc/profile.d/qtwebengine-gpu.sh

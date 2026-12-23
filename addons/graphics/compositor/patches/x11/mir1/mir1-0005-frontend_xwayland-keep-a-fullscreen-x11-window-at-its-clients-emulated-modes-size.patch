@@ -1,0 +1,292 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:35:47 -0500
+Subject: [PATCH] frontend_xwayland: keep a fullscreen X11 window at its
+ client's emulated mode's size
+
+An X11 game changes resolution by setting a smaller RandR mode, which
+Xwayland emulates for that client alone, and by sizing its fullscreen
+window to it. Xwayland then puts _XWAYLAND_RANDR_EMU_MONITOR_RECTS (x, y,
+width and height of the emulated mode on each output) on the client's
+top-level windows, and desktop window managers give a fullscreen window
+that size. Xwayland shows a window of that size scaled to the output
+(giuliac-ut's xwayland-0005 does it without wp_viewporter).
+
+Mir 1.8.3 ignored the property: a fullscreen window was always given the
+output's size, and mir1-0003's rule restored a window made fullscreen
+for covering the screen as soon as it asked for less. The window could
+never take the mode's size.
+
+Now Mir reads the property, when it changes and at mapping:
+- A fullscreen window's X window is given the emulated mode's rectangle
+  when its client has one at the window's position: at every resize and
+  state change of the scene surface, at the client's configure requests
+  and when the property changes. The scene surface keeps the output's
+  size.
+- A window asking for the whole emulated mode counts as covering the
+  screen, at mapping and in configure requests, so it is made or kept
+  fullscreen.
+- When the property is deleted (the client back at the output's own
+  mode), a fullscreen window gets the scene surface's size again.
+---
+ .../frontend_xwayland/xcb_connection.cpp      |   1 +
+ src/server/frontend_xwayland/xcb_connection.h |   3 +
+ .../frontend_xwayland/xwayland_surface.cpp    | 129 +++++++++++++++++-
+ .../frontend_xwayland/xwayland_surface.h      |  15 ++
+ 4 files changed, 146 insertions(+), 2 deletions(-)
+
+diff --git a/src/server/frontend_xwayland/xcb_connection.cpp b/src/server/frontend_xwayland/xcb_connection.cpp
+index 4f83cc1..6e71681 100644
+--- a/src/server/frontend_xwayland/xcb_connection.cpp
++++ b/src/server/frontend_xwayland/xcb_connection.cpp
+@@ -102,6 +102,7 @@ mf::XCBConnection::XCBConnection(int fd)
+       net_wm_state_maximized_horz{"_NET_WM_STATE_MAXIMIZED_HORZ", this},
+       net_wm_state_hidden{"_NET_WM_STATE_HIDDEN", this},
+       net_wm_state_fullscreen{"_NET_WM_STATE_FULLSCREEN", this},
++      xwayland_randr_emu_monitor_rects{"_XWAYLAND_RANDR_EMU_MONITOR_RECTS", this},
+       net_wm_user_time{"_NET_WM_USER_TIME", this},
+       net_wm_icon_name{"_NET_WM_ICON_NAME", this},
+       net_wm_desktop{"_NET_WM_DESKTOP", this},
+diff --git a/src/server/frontend_xwayland/xcb_connection.h b/src/server/frontend_xwayland/xcb_connection.h
+index e59d810..c910364 100644
+--- a/src/server/frontend_xwayland/xcb_connection.h
++++ b/src/server/frontend_xwayland/xcb_connection.h
+@@ -234,6 +234,9 @@ public:
+     Atom const net_wm_state_maximized_horz;
+     Atom const net_wm_state_hidden;
+     Atom const net_wm_state_fullscreen;
++    /// Set by Xwayland on a client's top-level windows while the client uses an emulated (RandR or
++    /// XF86VidMode) mode: x, y, width, height of each output's emulated mode (giuliac-ut)
++    Atom const xwayland_randr_emu_monitor_rects;
+     Atom const net_wm_user_time;
+     Atom const net_wm_icon_name;
+     Atom const net_wm_desktop;
+diff --git a/src/server/frontend_xwayland/xwayland_surface.cpp b/src/server/frontend_xwayland/xwayland_surface.cpp
+index 0a6c689..9be5dbb 100644
+--- a/src/server/frontend_xwayland/xwayland_surface.cpp
++++ b/src/server/frontend_xwayland/xwayland_surface.cpp
+@@ -215,6 +215,25 @@ mf::XWaylandSurface::XWaylandSurface(
+               {
+                   std::lock_guard<std::mutex> lock{mutex};
+                   this->cached.supported_wm_protocols.clear();
++              }),
++          property_handler<std::vector<uint32_t>>(
++              connection,
++              window,
++              connection->xwayland_randr_emu_monitor_rects,
++              [this](std::vector<uint32_t> value)
++              {
++                  std::vector<geom::Rectangle> monitors;
++                  for (size_t i = 0; i + 3 < value.size(); i += 4)
++                  {
++                      monitors.push_back(geom::Rectangle{
++                          geom::Point{static_cast<int32_t>(value[i]), static_cast<int32_t>(value[i + 1])},
++                          geom::Size{value[i + 2], value[i + 3]}});
++                  }
++                  set_emulated_monitors(std::move(monitors));
++              },
++              [this]()
++              {
++                  set_emulated_monitors({});
+               })}
+ {
+     cached.override_redirect = event->override_redirect;
+@@ -398,20 +417,28 @@ void mf::XWaylandSurface::configure_request(xcb_configure_request_event_t* event
+         shell::SurfaceSpecification mods;
+ 
+         bool was_covering;
++        bool covers_emulated;
+         {
+             std::lock_guard<std::mutex> lock{mutex};
+             was_covering = covering_fullscreen;
++            covers_emulated = covers_emulated_monitor(lock, new_position, new_size);
+         }
+ 
+-        if (covers_x_screen(new_position, new_size))
++        if (covers_x_screen(new_position, new_size) || covers_emulated)
+         {
+-            // Asks for the whole screen: fullscreen, at the size the shell gives it.
++            // Asks for the whole screen, or the whole of its emulated mode (a game that has changed
++            // the resolution; Xwayland scales a window of that size to the output): fullscreen, at
++            // the size the shell gives it, or the emulated mode's.
+             if (scene_surface->state() != mir_window_state_fullscreen)
+             {
+                 mods.state = mir_window_state_fullscreen;
+                 std::lock_guard<std::mutex> lock{mutex};
+                 covering_fullscreen = true;
+             }
++            else if (covers_emulated)
++            {
++                configure_fullscreen_window(scene_surface);
++            }
+         }
+         else
+         {
+@@ -690,6 +717,14 @@ void mf::XWaylandSurface::attach_wl_surface(WlSurface* wl_surface)
+         return;
+     }
+ 
++    // A window of the size of its client's emulated mode covers the screen too; the mode was read
++    // with the properties just above (giuliac-ut).
++    {
++        std::lock_guard<std::mutex> lock{mutex};
++        if (!make_fullscreen && !cached.override_redirect)
++            make_fullscreen = covers_emulated_monitor(lock, cached.top_left, cached.size);
++    }
++
+     if (!session)
+     {
+         fatal_error("Property handlers did not set a valid session");
+@@ -854,6 +889,19 @@ void mf::XWaylandSurface::scene_surface_state_set(MirWindowState new_state)
+         state = cached.state.updated_from(new_state);
+     }
+     inform_client_of_window_state(state);
++    if (new_state == mir_window_state_fullscreen)
++    {
++        // The emulated mode's size, if the shell resized the window before it set the state
++        std::shared_ptr<scene::Surface> scene_surface;
++        bool has_emulated;
++        {
++            std::lock_guard<std::mutex> lock{mutex};
++            scene_surface = weak_scene_surface.lock();
++            has_emulated = !cached.emulated_monitors.empty();
++        }
++        if (scene_surface && has_emulated)
++            configure_fullscreen_window(scene_surface);
++    }
+     if (new_state == mir_window_state_minimized || new_state == mir_window_state_minimized)
+     {
+         connection->configure_window(
+@@ -867,6 +915,20 @@ void mf::XWaylandSurface::scene_surface_state_set(MirWindowState new_state)
+ 
+ void mf::XWaylandSurface::scene_surface_resized(geometry::Size const& new_size)
+ {
++    // A fullscreen window whose client uses an emulated mode keeps the mode's size: Xwayland draws
++    // it scaled to the whole surface (giuliac-ut).
++    std::shared_ptr<scene::Surface> scene_surface;
++    {
++        std::lock_guard<std::mutex> lock{mutex};
++        if (!cached.emulated_monitors.empty())
++            scene_surface = weak_scene_surface.lock();
++    }
++    if (scene_surface && scene_surface->state() == mir_window_state_fullscreen)
++    {
++        configure_fullscreen_window(scene_surface);
++        return;
++    }
++
+     connection->configure_window(
+         window,
+         std::experimental::nullopt,
+@@ -876,6 +938,69 @@ void mf::XWaylandSurface::scene_surface_resized(geometry::Size const& new_size)
+     connection->flush();
+ }
+ 
++auto mf::XWaylandSurface::emulated_monitor_at(std::lock_guard<std::mutex> const&, geom::Point top_left)
++    -> std::experimental::optional<geom::Rectangle>
++{
++    for (auto const& monitor : cached.emulated_monitors)
++    {
++        if (monitor.top_left == top_left)
++            return monitor;
++    }
++    return std::experimental::nullopt;
++}
++
++auto mf::XWaylandSurface::covers_emulated_monitor(
++    std::lock_guard<std::mutex> const& lock,
++    geom::Point top_left,
++    geom::Size size) -> bool
++{
++    auto const monitor = emulated_monitor_at(lock, top_left);
++    return monitor &&
++        size.width >= monitor.value().size.width &&
++        size.height >= monitor.value().size.height;
++}
++
++/// Xwayland sets _XWAYLAND_RANDR_EMU_MONITOR_RECTS on a client's top-level windows while the client
++/// uses an emulated mode (a game that changed the resolution through RandR or XF86VidMode), and
++/// deletes it when the client goes back to the output's own mode. Desktop window managers then size
++/// a fullscreen window to the emulated mode, which Xwayland shows scaled to the output (giuliac-ut:
++/// Xwayland scales it itself, without wp_viewporter, with xwayland-0005).
++void mf::XWaylandSurface::set_emulated_monitors(std::vector<geom::Rectangle> monitors)
++{
++    std::shared_ptr<scene::Surface> scene_surface;
++    {
++        std::lock_guard<std::mutex> lock{mutex};
++        if (cached.emulated_monitors == monitors)
++            return;
++        cached.emulated_monitors = std::move(monitors);
++        scene_surface = weak_scene_surface.lock();
++    }
++
++    if (scene_surface && scene_surface->state() == mir_window_state_fullscreen)
++        configure_fullscreen_window(scene_surface);
++}
++
++void mf::XWaylandSurface::configure_fullscreen_window(std::shared_ptr<scene::Surface> const& scene_surface)
++{
++    geom::Rectangle target{
++        scene_surface->top_left() + scene_surface->content_offset(),
++        scene_surface->content_size()};
++
++    {
++        std::lock_guard<std::mutex> lock{mutex};
++        if (auto const monitor = emulated_monitor_at(lock, target.top_left))
++            target = monitor.value();
++    }
++
++    connection->configure_window(
++        window,
++        target.top_left,
++        target.size,
++        std::experimental::nullopt,
++        std::experimental::nullopt);
++    connection->flush();
++}
++
+ void mf::XWaylandSurface::scene_surface_moved_to(geometry::Point const& new_top_left)
+ {
+     std::shared_ptr<scene::Surface> scene_surface;
+diff --git a/src/server/frontend_xwayland/xwayland_surface.h b/src/server/frontend_xwayland/xwayland_surface.h
+index 5dc6dfe..8bd95db 100644
+--- a/src/server/frontend_xwayland/xwayland_surface.h
++++ b/src/server/frontend_xwayland/xwayland_surface.h
+@@ -30,6 +30,8 @@
+ #include <mutex>
+ #include <chrono>
+ #include <set>
++#include <vector>
++#include "mir/geometry/rectangle.h"
+ 
+ namespace mir
+ {
+@@ -125,6 +127,16 @@ private:
+ 
+     auto latest_input_timestamp(std::lock_guard<std::mutex> const&) -> std::chrono::nanoseconds;
+ 
++    /// The client's emulated mode on the output at \p top_left, if it has one there (giuliac-ut)
++    auto emulated_monitor_at(std::lock_guard<std::mutex> const&, geometry::Point top_left)
++        -> std::experimental::optional<geometry::Rectangle>;
++    /// Whether a window at \p top_left of \p size covers the client's emulated mode there
++    auto covers_emulated_monitor(std::lock_guard<std::mutex> const&, geometry::Point top_left, geometry::Size size)
++        -> bool;
++    void set_emulated_monitors(std::vector<geometry::Rectangle> monitors);
++    /// Gives a fullscreen window's X window the emulated mode's size, or the scene surface's without one
++    void configure_fullscreen_window(std::shared_ptr<scene::Surface> const& scene_surface);
++
+     XWaylandWM* const xwm;
+     std::shared_ptr<XCBConnection> const connection;
+     WlSeat& seat;
+@@ -149,6 +161,9 @@ private:
+ 
+         /// The contents of the _NET_SUPPORTED property set by the client
+         std::set<xcb_atom_t> supported_wm_protocols;
++
++        /// The client's emulated modes, one per output (_XWAYLAND_RANDR_EMU_MONITOR_RECTS; giuliac-ut)
++        std::vector<geometry::Rectangle> emulated_monitors;
+     } cached;
+ 
+     /// Set in set_wl_surface and cleared when a scene surface is created from it
+-- 
+2.53.0
+

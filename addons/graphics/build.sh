@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the graphics addon for Ubuntu Touch 24.04-2.x phones with an Adreno GPU:
 #   out/ut-graphics-addon/ut-graphics-addon-<version>.tar.xz, and its SHA-256
-# from package/ (the installer, gpu-run, gpu-check, the boot part), mesa/ (Turnip and Zink), compositor/
+# from package/ (the installer, gpu-run, gpu-check, the boot part, the refresh rate), mesa/ (Turnip and Zink), compositor/
 # (Ubuntu Touch's display libraries with fixes) and Ubuntu's Vulkan loader.
 #
 # Usage: [MESA=FOLDER] [COMPOSITOR=FOLDER] bash addons/graphics/build.sh VERSION
@@ -33,22 +33,30 @@ echo "$LOADER_SHA256  $deb" | sha256sum -c --quiet
 dpkg-deb -x "$deb" "$CACHE/loader"
 
 [ ! -e "$D" ] || rm -r "$OUT/ut-graphics-addon-$VERSION"
-mkdir -p "$D"/{bin,units,compositor/{files,sets},lib/{loader,vulkan,gl},licenses/mesa}
+mkdir -p "$D"/{bin,units,settings,dbus,compositor/{files,sets},lib/{loader,vulkan,gl},licenses/mesa}
 install -m 755 "$HERE/package/install.sh" "$D/"
-install -m 755 "$HERE"/package/{gpu-run,gpu-check,compositor,uninstall} "$D/bin/"
+install -m 755 "$HERE"/package/{gpu-run,gpu-check,compositor,refresh-rate,uninstall} "$D/bin/"
 install -m 644 "$HERE"/package/units/* "$D/units/"
-# Each file and set the releases name, and that the copies are the ones the sets say
+install -m 644 "$HERE"/package/settings/* "$D/settings/"
+install -m 644 "$HERE"/package/dbus/* "$D/dbus/"
+# The sets of each release: a component alone where there is one, and x11. Every file of the release has to
+# be in one of them, for exactly that file, and each copy has to be the one its set says
 for lock in "$HERE"/compositor/releases/*.lock; do
-	while read -r _ c commit _; do install -m 644 "$COMPOSITOR/sets/$c.$commit" "$D/compositor/sets/"; done < <(grep '^source ' "$lock")
-	while read -r _ _ stock path; do
-		grep -qx "$stock $(sha256sum <"$COMPOSITOR/files/$stock" | cut -c1-64) $path" "$D"/compositor/sets/* -h
-		install -m 644 "$COMPOSITOR/files/$stock" "$D/compositor/files/"
-	done < <(grep '^file ' "$lock")
+	sets=("$COMPOSITOR/sets/x11.$(basename "$lock" .lock)")
+	while read -r _ c commit _; do [ ! -e "$COMPOSITOR/sets/$c.$commit" ] || sets+=("$COMPOSITOR/sets/$c.$commit"); done < <(grep '^source ' "$lock")
+	install -m 644 "${sets[@]}" "$D/compositor/sets/"
+	while read -r _ _ stock path; do grep -qh "^$stock [0-9a-f]* $path\$" "${sets[@]}"; done < <(grep '^file ' "$lock")
+	while read -r _ new path; do
+		[ "$(sha256sum <"$COMPOSITOR/files/$new" | cut -c1-64)" = "$new" ]
+		mode=644; case $path in /usr/bin/* | /usr/libexec/*) mode=755 ;; esac
+		install -m $mode "$COMPOSITOR/files/$new" "$D/compositor/files/"
+	done < <(cat "${sets[@]}")
 done
 install -m 644 "$HERE/package/README.md" "$D/"
 install -m 644 "$HERE/package/LICENSES.md" "$D/licenses/README.md"
 install -m 644 "$ROOT/LICENSE" "$D/licenses/MIT"
 install -m 644 /usr/share/common-licenses/{GPL-2,GPL-3,LGPL-3} "$D/licenses/"
+install -m 644 "$COMPOSITOR/licenses/xwayland.copyright" "$D/licenses/"
 cp -R "$CACHE"/mesa/licenses/. "$D/licenses/mesa/"
 install -m 644 "$CACHE/mesa/docs/license.rst" "$D/licenses/mesa/"
 install -m 644 "$CACHE/loader/usr/share/doc/libvulkan1/copyright" "$D/licenses/libvulkan1.copyright"

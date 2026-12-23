@@ -1,0 +1,24 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:00:00 -0500
+Subject: [PATCH] Brightness: refresh rate slider
+
+Load the graphics addon's refresh rate section (a slider over the panel's rates) after the
+brightness controls. It hides itself when the addon's service does not answer. From giuliac-ut.
+---
+--- a/usr/share/lomiri-system-settings/qml-plugins/brightness/PageComponent.qml
++++ b/usr/share/lomiri-system-settings/qml-plugins/brightness/PageComponent.qml
+@@ -144,6 +144,14 @@
+ 
+             ListItem.Divider {}
+ 
++            /* ut-graphics-addon: the refresh rate slider, which switches the panel live
++               through ut-graphics-addon-rate.service */
++            Loader {
++                anchors.left: parent.left
++                anchors.right: parent.right
++                source: "file:///userdata/ut-graphics-addon/settings/RefreshRate.qml"
++            }
++
+             SettingsItemTitle {
+                 text: i18n.tr("Display:")
+                 visible: brightnessPanel.widiSupported

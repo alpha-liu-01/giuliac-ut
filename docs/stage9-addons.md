@@ -265,7 +265,8 @@ Each step gets a dated section here. Steps that write to a phone wait for the ma
   the addon's own folder, a run command, the report tool.
   *Done when:* `vkcube` and an OpenGL 4.6 program run on both phones, and Lomiri's own graphics are
   unchanged. A tester with a 4.19 phone (the Fairphone 4 first) settles the kernel question.
-- **G2. Refresh rate and governor.** One service with HIDL and AIDL back ends and a neutral D-Bus
+- **G2. Refresh rate and governor. Built 2026-12-22** (below); its service works on the Ace 5, the slider waits for
+  another phone. One service with HIDL and AIDL back ends and a neutral D-Bus
   name in place of `io.giuliac.Display1`.
   *Done when:* the rate can be read and set on both phones, and a phone without the service shows no
   slider.
@@ -274,9 +275,12 @@ Each step gets a dated section here. Steps that write to a phone wait for the ma
   takes a new release, rebuilds every patched library and writes the new hashes.
   *Done when:* measured frame rates and the crash tests of stage 3 pass on both phones, and an
   unknown build falls back to stock.
-- **G4. X11 on the GPU**, with this port's Xwayland (DRI3), as one gated group with its Mir and
+- **G4. X11 on the GPU. Built 2026-12-22** (below); its files work on the Ace 5 from memory. With
+  this port's Xwayland (DRI3), as one gated group with its Mir and
   qtmir parts.
-- **G5. Release.** Porting guide, `AGENTS.md`, licences, lock file. giuliac-ut switches to it.
+- **G5. Release.** Porting guide and `AGENTS.md` (`addons/graphics/docs/porting.md`, `addons/graphics/AGENTS.md`)
+  and licences: done 2026-12-22. Open: a first installation on an untouched 24.04-2.x (the maintainer is
+  putting the Phone (1) back to Ubuntu Touch for it), its own repository, giuliac-ut switches to it.
 
 **W. Android addon**
 
@@ -929,9 +933,9 @@ on a phone.
 
 **The GPU governor setting** (`mod_percent`) is not in this layer; it came with the compositor part, below.
 
-**For the maintainer to decide:** seven of the patches (`0003`, `0004`, `0006`, `0010`, `0014` to `0016`) are so far
-only in UTDeck, whose licence is not decided. The other UTDeck and dolphin-ut patches are already public
-under Mesa's MIT licence in droidian-graphics-addon. The addon should not be published before that is settled.
+**Licence, decided 2026-12-22:** seven of the patches (`0003`, `0004`, `0006`, `0010`, `0014` to `0016`) were so far
+only in UTDeck. The maintainer releases them under MIT, as Mesa is, and as the other UTDeck and dolphin-ut patches
+already are in droidian-graphics-addon. This is about these patches, not about UTDeck as a whole.
 
 ## A2 and G3, 2026-12-22: display libraries with fixes, and the way back
 
@@ -998,7 +1002,137 @@ phone's files, as the real one refuses here. One restart of the display.
 **Still not shown:** a real boot with the unit, and an untouched 24.04-2.x with the real gate. That needs
 another phone: this port's own image has its own copies of these files.
 
-**Not in it yet:** the refresh rate slider in System Settings and its service (G2), and X11 on the GPU (G4).
+The refresh rate slider (G2) and X11 on the GPU (G4) followed the same evening, below.
+
+## G2, 2026-12-22: the refresh rate slider
+
+System Settings > Brightness gets this port's slider on other phones too. It is in
+`ut-graphics-addon-0.2.0.tar.xz` (7.2 MB), as part of `install.sh --compositor`, because Lomiri and the apps
+follow a new rate only with the display fixes. **Checked on the build computer, then its service on the Ace 5.**
+
+**One service for both kinds of phone** (`package/refresh-rate`). Qualcomm's display program (the composer)
+takes the rate through one of two interfaces: HIDL on older phones (stone, the Phone (1)), AIDL on newer ones
+(the Ace 5). The service tries each until one gives a sensible answer, up to about two minutes after the
+start. Each try is a program of its own, as a wrong one could hang.
+
+- **Found on the way:** Ubuntu Touch leaves libgbinder, the library for these calls, set for Android 9. stone-ut had
+  measured that nothing is found that way on Android 14. This port's image sets it to Android 16; other phones' images
+  do not. So the service itself goes through libgbinder's settings for Android 11 to 16.
+- **Only rates at the resolution in use** are offered, so that the slider never changes the resolution, and none below
+  48 Hz. Some panels list 1 or 10 Hz for still pictures; chosen by hand, the phone could hardly be used.
+- **If the composer ends**, the service ends too and systemd starts it again, which also sets the kept rate again.
+- **D-Bus name:** `io.github.alphaliu01.utgraphics.Display1`, with the same calls as `io.giuliac.Display1`. This
+  port's own service stays, and so does its `DisplayTiming1` for UTDeck, which is not in the addon.
+- **The bus rules.** The system bus reads who may take a name from two folders that cannot be written to on a phone.
+  While the service runs, a copy of `/etc/dbus-1/system.d` with one more file is shown in its place, read-only as well.
+- **The page** is one more gated file: UBports' `PageComponent.qml` (`af0dc4`) with 8 more lines. On another
+  version of the page, or if Mir's platform library is not the addon's, there is no slider and no service.
+- **The way back:** if two boots fail, the kept rate is dropped with the rest, as it may have been the reason.
+
+**Checked** with `tests/test_rate.sh`, 38 checks, passed in UBports' stable and daily root filesystems. The D-Bus
+daemon, Python, Qt and the page are that system's own; only the composer is played
+(`tests/fake_gbinder.py`). The page is drawn on a screen in memory, and a mouse drags the slider. Among the cases:
+both interfaces, a composer that hangs, ends or does not follow, two resolutions, a phone without the
+service (no slider), and failed boots. The 53 older checks pass too.
+
+**On the Ace 5** (21:56 to 21:58, with the maintainer's OK): the service only, from `/tmp`, as a temporary systemd unit
+beside this port's own service. Lomiri was not restarted.
+
+| Asked for | The panel, measured on its vsync timestamps |
+| --- | --- |
+| before | 120.17 Hz |
+| 60 | 60.08 Hz |
+| 90 | 90.12 Hz |
+| 120 | 120.18 Hz |
+| 75 | refused, still 120.17 Hz |
+
+- **The interface was found by itself**, with libgbinder's settings for Android 15; those for 16 work too, those for 11 to
+  14 do not. With Ubuntu Touch's own `gbinder.conf` (shown to the test program alone), the system's setting finds
+  nothing, and the one for Android 16 still works. So the finding above holds, and the service gets around it.
+- A normal user could read and set the rate, and each change was announced on the bus. This port's own service
+  read the same rate every time.
+- A change on a still screen took effect too.
+- After a restart of the service the kept 60 Hz came back by itself.
+- The bus took the added rules while Lomiri was running, and after the service stopped its folder was as before. The
+  service used 20 MB of memory and no measurable processor time.
+- At the end: 120 Hz, this port's saved rate unchanged, Lomiri the same process, all files removed.
+
+**Still not shown:** the older interface (HIDL) through this service on a phone; the slider and the boot unit on a phone.
+This port's Brightness page is its own, so the addon leaves it alone on the Ace 5. That needs a phone with an
+untouched 24.04-2.x. The step is done when the rate can be read and set on both phones: the Ace 5's half is.
+
+## G4, 2026-12-22: X11 programs on the GPU
+
+`ut-graphics-addon-0.3.0.tar.xz` (8.2 MB, 49 MB unpacked) has this port's X11 work as an option of its own, `install.sh
+--x11`, which includes `--compositor`. **Checked on the build computer, then on the Ace 5 from memory.**
+
+**One group of seven files, all or none** (`sets/x11.<release>`):
+
+| File | What | Made from |
+| --- | --- | --- |
+| `Xwayland` | draws through libhybris, DRI3, lower resolutions | Ubuntu's 23.2.6-1ubuntu0.8, `xwayland-0001` to `0006`. Without UTDeck's own two (`0007`, `0008`) |
+| `Xwayland.lomiri` | the start script | new: UBports' adds `-shm` (drawing by the processor) on every Halium phone, unless its device file says otherwise. Ours does not; `XwaylandShm: true` still counts |
+| `libmir1server` | landscape screen, opaque windows, fullscreen | this port's six patches |
+| qtmir, two libraries | the orientation passed on, fullscreen | this port's five patches |
+| `Shell.qml` | Lomiri says how it is turned | this port's patch |
+| `qtwebengine-gpu.sh` | keeps browsers off the X server; with DRI3 there, Morph closed at its first page | this port's patch |
+
+- **Mir and qtmir are there twice,** with and without the X11 changes. At boot the group is tried first. If one of its
+  files does not fit the system, the ordinary builds of those two are used, as without `--x11`. The copies are named
+  by their own sum now, as two of them stand in for the same file.
+- **The builds are the known ones.** Mir's library and qtmir's server library are byte for byte this port's own,
+  in use on the Ace 5. Xwayland built without our patches equals Ubuntu's (data and tables byte for byte, 49
+  bytes of code different, as on 2026-12-02). qtmir's plugin is new, from UBports' newer commit. The five sets
+  from before came out unchanged.
+- **`compositor/build.sh`** checks the text files against the release's sums and takes them straight from UBports' commits.
+
+**Checked** in UBports' stable and daily root filesystems: 18 new checks (`tests/test_compositor.sh`, `PART=4`), and all 91
+older ones. They cover the group in and out of use, one file of it being newer, updates, `--no-x11` and
+removal, every symbol, and the start script's options. Xwayland itself was started by that script with that
+system's libraries on a Wayland screen in memory, and an X11 program drew into it. There is no Android
+driver there, so it fell back to drawing by the processor, as it should.
+
+**On the Ace 5** (22:43 to 23:19, with the maintainer's OK): the seven files and the two other groups from `/tmp`, put in
+place by the addon's own program with a gate made for this phone's files. One restart of the display; Lomiri was up
+and stable 21 s after it. Different from this port's own files are Xwayland, its start script and qtmir's plugin.
+Mir's library, qtmir's server library, `Shell.qml` and the browser setting are the same to the byte.
+
+| Test | Upright | Sideways |
+| --- | --- | --- |
+| The X screen, and sizes to choose from | 1264x2780, 22 | 2780x1264, 36 |
+| `glxgears` (Zink on Turnip) | 118 to 120 fps | 117 fps |
+| `vkcube` (Turnip) | right picture | not run |
+| Frames of the window's size (`x11-present-scale-test.py`) | 60 of 60 shown without a copy | 60 of 60 |
+| A lower mode of the screen's shape (720x1576, 1576x720) | fills the screen | fills the screen |
+| 1920x1080 | not run | centred at 2247x1264, black bars left and right |
+| A smaller picture in a fullscreen window | fills the screen | fills the screen |
+| A borderless window asking for fullscreen as games do | not run | fullscreen, 4 of 4 |
+
+- `gpu-check --x11`: all OK. DRI3 took a program's picture and drew into it (4000 of 4000 sampled pixels each way),
+  and refused the three with a wrong pitch, size or layout.
+- An opaque window whose pixels have a low alpha was solid.
+- The screenshots showed the right colours and edges. No GPU fault, no crash, and Lomiri kept its process.
+- In the first sideways run Lomiri itself went back to upright for 3 s, just as the window before it closed, and the new
+  window followed it there and back. It did not happen again in three repeats.
+- Morph loaded pages and closed in order (the maintainer: "works fine"), with `--display=none` in the session.
+- The addon noticed the unlock, 25 minutes after the start, and set its count of unproven boots to 0.
+
+**Not shown, and to be careful with:**
+
+- **No phone but the Ace 5 has run it.** Two things were measured on the Adreno 750 only: the distance between a picture's
+  rows (the "pitch") that gralloc and Turnip agree on, and how the driver treats pictures without
+  transparency (`xwayland-0002`, `0003`). If the pitch differs on another GPU, Xwayland refuses the picture and logs why.
+- **Older kernels** (dma-buf heaps came with Linux 5.6) may lack `/dev/dma_heap/system`, where Turnip here takes the
+  memory for shared pictures.
+- The real gate, the installer and the boot unit, as for the other parts: they need an untouched 24.04-2.x.
+- The start script's change by itself: this phone's device file asks for the GPU anyway.
+
+**With this, the graphics addon has everything planned for it** but the release itself (G5).
+
+**The porting guide** (`addons/graphics/docs/porting.md`, the same night) says which phones fit, how to try the parts one
+by one, what each message means, how to build for another Ubuntu Touch version, and what to report. Its build steps
+were followed on UBports' daily release 546: its files are those of stable version 3, but for the names in the
+first line, so the package fits both.
 
 ## Risks
 

@@ -332,7 +332,9 @@ uses the first part itself: one Android image for every phone, whose hardware `w
 build computer only; its test on a second phone is parked. The graphics addon (`addons/graphics/`) has its
 first layer, Vulkan and OpenGL drivers, which ran on the Ace 5. Its second, display libraries with
 fixes for UBports' stable release, ran on the Ace 5 from memory; its installer and boot unit wait for a
-phone with an untouched 24.04-2.x.
+phone with an untouched 24.04-2.x. The refresh rate slider for other phones is in it since 0.2.0; its
+service has switched the Ace 5's panel, the slider itself has only run on the build computer. X11 on the
+GPU is an option since 0.3.0 (`--x11`); its files passed their tests on the Ace 5 from memory.
 
 ### Later: the Nothing Phone (3)
 

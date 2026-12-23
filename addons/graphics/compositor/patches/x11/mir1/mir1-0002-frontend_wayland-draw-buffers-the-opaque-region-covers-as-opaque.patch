@@ -1,0 +1,264 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026
+Subject: [PATCH] frontend_wayland: draw buffers the opaque region covers as opaque
+
+WlSurface::set_opaque_region() ignored the region ("This isn't essential, but could enable
+optimizations"). Lomiri (qtmir) blends a surface whenever its buffer's format has alpha, and the
+android platform reports every hardware buffer in BGRA_8888 or RGBA_8888 as ARGB. So a client
+whose pixels are opaque but whose alpha byte is undefined, as an X11 window without transparency
+(depth 24) drawn into a BGRA_8888 buffer by Xwayland, showed what is behind it wherever that byte
+was below 1. giuliac-ut's Xwayland worked around it by copying such windows into separate
+RGBX_8888 buffers, a second GPU copy per frame and no flips of the client's own buffers
+(xwayland-0003).
+
+Now the surface keeps its opaque region (double-buffered, as the input region), and a hardware
+buffer the region covers entirely is wrapped at commit: it reports the format without alpha
+(XRGB_8888 or XBGR_8888), so qtmir has Qt draw it without blending, and its texture samples alpha
+as 1 (GL_TEXTURE_SWIZZLE_A, OpenGL ES 3.0; set once per buffer, on its first bind), so the
+undefined alpha does not reach Lomiri's framebuffer either: screenshots, offscreen layers and
+fades see an opaque window. The wrapper forwards everything else to the buffer: its id, size,
+texture, shader, layout, bind (with the frame callbacks it sends) and release. Mir logs once
+whether the context could swizzle ("Opaque Wayland buffers: ..."). Shared memory buffers are not
+wrapped (their formats are exact), nor buffers whose region does not cover them all.
+
+Xwayland's side (xwayland-0004) marks depth-24 windows opaque, keeps them in BGRA_8888 and flips
+their clients' buffers again.
+---
+diff --git a/src/server/frontend_wayland/wl_surface.h b/src/server/frontend_wayland/wl_surface.h
+index cd912b5..8e5108e 100644
+--- a/src/server/frontend_wayland/wl_surface.h
++++ b/src/server/frontend_wayland/wl_surface.h
+@@ -82,6 +82,8 @@ struct WlSurfaceState
+ 
+     std::experimental::optional<geometry::Displacement> offset;
+     std::experimental::optional<std::experimental::optional<std::vector<geometry::Rectangle>>> input_shape;
++    // A new opaque region; empty when the client unset it.
++    std::experimental::optional<std::vector<geometry::Rectangle>> opaque_region;
+     std::vector<std::shared_ptr<Callback>> frame_callbacks;
+ 
+ private:
+@@ -162,6 +164,7 @@ private:
+     std::experimental::optional<geometry::Size> buffer_size_;
+     std::vector<std::shared_ptr<WlSurfaceState::Callback>> frame_callbacks;
+     std::experimental::optional<std::vector<mir::geometry::Rectangle>> input_shape;
++    std::vector<mir::geometry::Rectangle> opaque_region;
+     std::map<void const*, std::function<void()>> destroy_listeners;
+     std::shared_ptr<bool> const destroyed;
+ 
+diff --git a/src/server/frontend_wayland/wl_surface.cpp b/src/server/frontend_wayland/wl_surface.cpp
+index a97ab6c..29765a8 100644
+--- a/src/server/frontend_wayland/wl_surface.cpp
++++ b/src/server/frontend_wayland/wl_surface.cpp
+@@ -30,6 +30,8 @@
+ #include "wayland_frontend.tp.h"
+ 
+ #include "mir/graphics/buffer_properties.h"
++#include "mir/graphics/buffer.h"
++#include "mir/graphics/texture.h"
+ #include "mir/scene/session.h"
+ #include "mir/frontend/wayland.h"
+ #include "mir/compositor/buffer_stream.h"
+@@ -39,13 +41,152 @@
+ #include "mir/log.h"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <boost/throw_exception.hpp>
+ 
++#include MIR_SERVER_GL_H
++
++#ifndef GL_TEXTURE_SWIZZLE_A
++#define GL_TEXTURE_SWIZZLE_A 0x8E45 // OpenGL ES 3.0
++#endif
++
+ namespace mf = mir::frontend;
++namespace mg = mir::graphics;
+ namespace geom = mir::geometry;
+ namespace mw = mir::wayland;
+ namespace msh = mir::shell;
+ 
++namespace
++{
++// The format without alpha of a format with alpha, or mir_pixel_format_invalid.
++MirPixelFormat without_alpha(MirPixelFormat format)
++{
++    switch (format)
++    {
++    case mir_pixel_format_argb_8888:
++        return mir_pixel_format_xrgb_8888;
++    case mir_pixel_format_abgr_8888:
++        return mir_pixel_format_xbgr_8888;
++    default:
++        return mir_pixel_format_invalid;
++    }
++}
++
++bool covers(std::vector<geom::Rectangle> const& region, geom::Size const& size)
++{
++    geom::Rectangle const whole{{0, 0}, size};
++    return std::any_of(begin(region), end(region), [&](auto const& r) { return r.contains(whole); });
++}
++
++// Whether the current context can swizzle a texture's alpha to 1 (OpenGL ES 3.0 and later).
++// Asked once, in the first context that draws an opaque buffer: Lomiri draws all of them in one.
++bool can_swizzle_alpha()
++{
++    static bool const can = []
++        {
++            auto const version = reinterpret_cast<char const*>(glGetString(GL_VERSION));
++            int major = 0;
++            bool const yes = version && std::sscanf(version, "OpenGL ES %d", &major) == 1 && major >= 3;
++            mir::log_info("Opaque Wayland buffers: %s (%s)",
++                          yes ? "alpha sampled as 1" : "alpha as the buffer has it, the context is older than OpenGL ES 3.0",
++                          version ? version : "no GL_VERSION");
++            return yes;
++        }();
++    return can;
++}
++
++// A hardware buffer whose opaque region covers it entirely: the client promises every pixel is
++// opaque, whatever its alpha holds. Xwayland marks its depth-24 windows that way (the port's
++// patch), whose buffers are BGRA_8888 with an undefined alpha byte. Wrapped, the buffer reports
++// a format without alpha, so qtmir (miral::GLBuffer::has_alpha_channel()) has Qt draw it without
++// blending, and its texture samples alpha as 1, so the undefined alpha neither reaches Lomiri's
++// framebuffer (screenshots, offscreen layers) nor matters when Lomiri fades the window. Mir's own
++// renderer, unused by Lomiri, sees an unshaped surface. Everything else is the wrapped buffer's.
++class OpaqueBuffer : public mg::Buffer, public mg::NativeBufferBase, public mg::gl::Texture
++{
++public:
++    OpaqueBuffer(std::shared_ptr<mg::Buffer> buffer, mg::gl::Texture& texture, MirPixelFormat format)
++        : buffer{std::move(buffer)},
++          texture{texture},
++          format{format}
++    {
++    }
++
++    std::shared_ptr<mg::NativeBuffer> native_buffer_handle() const override
++    {
++        return buffer->native_buffer_handle();
++    }
++
++    mg::BufferID id() const override
++    {
++        return buffer->id();
++    }
++
++    geom::Size size() const override
++    {
++        return buffer->size();
++    }
++
++    MirPixelFormat pixel_format() const override
++    {
++        return format;
++    }
++
++    mg::NativeBufferBase* native_buffer_base() override
++    {
++        return this;
++    }
++
++    mg::gl::Program const& shader(mg::gl::ProgramFactory& factory) const override
++    {
++        return texture.shader(factory);
++    }
++
++    Layout layout() const override
++    {
++        return texture.layout();
++    }
++
++    void bind() override
++    {
++        texture.bind();
++        // A texture belongs to one buffer (the android platform makes one per committed buffer,
++        // bound as GL_TEXTURE_2D), so its alpha is set once, on the first bind.
++        if (!alpha_set)
++        {
++            alpha_set = true;
++            if (can_swizzle_alpha())
++                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
++        }
++    }
++
++    void add_syncpoint() override
++    {
++        texture.add_syncpoint();
++    }
++
++private:
++    std::shared_ptr<mg::Buffer> const buffer;
++    mg::gl::Texture& texture;
++    MirPixelFormat const format;
++    bool alpha_set{false};
++};
++
++// The buffer, wrapped as above when the opaque region covers it and it has alpha and a texture.
++std::shared_ptr<mg::Buffer> opaque_if_covered(
++    std::shared_ptr<mg::Buffer> buffer,
++    std::vector<geom::Rectangle> const& opaque_region)
++{
++    auto const format = without_alpha(buffer->pixel_format());
++    if (format == mir_pixel_format_invalid || !covers(opaque_region, buffer->size()))
++        return buffer;
++    auto const texture = dynamic_cast<mg::gl::Texture*>(buffer->native_buffer_base());
++    if (!texture)
++        return buffer;
++    return std::make_shared<OpaqueBuffer>(buffer, *texture, format);
++}
++}
++
+ mf::WlSurfaceState::Callback::Callback(wl_resource* new_resource)
+     : mw::Callback{new_resource, Version<1>()},
+       destroyed{deleted_flag_for_resource(resource)}
+@@ -63,6 +204,9 @@ void mf::WlSurfaceState::update_from(WlSurfaceState const& source)
+     if (source.input_shape)
+         input_shape = source.input_shape;
+ 
++    if (source.opaque_region)
++        opaque_region = source.opaque_region;
++
+     frame_callbacks.insert(end(frame_callbacks),
+                            begin(source.frame_callbacks),
+                            end(source.frame_callbacks));
+@@ -281,8 +425,11 @@ void mf::WlSurface::frame(wl_resource* new_callback)
+ 
+ void mf::WlSurface::set_opaque_region(std::experimental::optional<wl_resource*> const& region)
+ {
+-    (void)region;
+-    // This isn't essential, but could enable optimizations
++    // Used only to draw a hardware buffer the region covers as opaque (OpaqueBuffer above).
++    if (region)
++        pending.opaque_region = WlRegion::from(region.value())->rectangle_vector();
++    else
++        pending.opaque_region = std::vector<geom::Rectangle>{};
+ }
+ 
+ void mf::WlSurface::set_input_region(std::experimental::optional<wl_resource*> const& region)
+@@ -313,6 +460,9 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+     if (state.input_shape)
+         input_shape = state.input_shape.value();
+ 
++    if (state.opaque_region)
++        opaque_region = state.opaque_region.value();
++
+     if (state.buffer)
+     {
+         wl_resource * buffer = *state.buffer;
+@@ -360,10 +510,12 @@ void mf::WlSurface::commit(WlSurfaceState const& state)
+                             [buffer](){ wl_resource_post_event(buffer, wayland::Buffer::Opcode::release); }));
+                     };
+ 
+-                mir_buffer = allocator->buffer_from_resource(
+-                    buffer,
+-                    std::move(executor_send_frame_callbacks),
+-                    std::move(release_buffer));
++                mir_buffer = opaque_if_covered(
++                    allocator->buffer_from_resource(
++                        buffer,
++                        std::move(executor_send_frame_callbacks),
++                        std::move(release_buffer)),
++                    opaque_region);
+                 tracepoint(
+                     mir_server_wayland,
+                     hw_buffer_committed,

@@ -1,0 +1,164 @@
+From f97883d36c62248e46f47e17f5918a224d220e7f Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:30:00 -0500
+Subject: [PATCH] mirserver: don't let the shell's first state undo a client's
+ own fullscreen
+
+When a new window is first drawn, Lomiri applies the state it saved for
+the app (Stage.qml, onWindowReadyChanged), unless the window already
+reads fullscreen there. A client that asks for fullscreen right after
+mapping races that: Mir applies the client's state at once, but it
+reaches Lomiri's window through a queued signal. When the window is
+ready first, Lomiri requested the saved "restored" state over the
+fullscreen Mir had just applied, and the window ended under Lomiri's top
+bar at the wrong size (giuliac-ut, UTDeck's P14: Aperture Desk Job, an
+X11 game asking for fullscreen 2 ms after its map, came up fullscreen in
+one start out of five; its game kept drawing at the screen's size, past
+its images' end).
+
+qtmir's policy sees both in order: advise_state_change() records whether
+the window's client set fullscreen itself (a change the shell did not
+request), and requestState() whether the shell has asked for a state
+yet. The shell's first state request for a window no longer undoes a
+fullscreen the client set itself: the window stays fullscreen and
+Lomiri's window is told so. Lomiri, still taking the window for restored
+until it learns that, also sized it to its restored stage size for 36-50
+ms, and a game making its swapchain then drew its full screen into
+images of that size, writing past their end: for a second after that
+first request, the shell's resizes of the window to another size are not
+applied either. Minimizing and hiding are still done, and every later
+request of the shell is applied as before. The records live
+in the .cpp, beside ExtraWindowInfo, whose layout Lomiri's own binaries
+share, and go with the window.
+---
+ .../wrappedwindowmanagementpolicy.cpp         | 79 +++++++++++++++++++
+ 1 file changed, 79 insertions(+)
+
+diff --git a/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp b/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
+index da8e1c96..7e5a8e2e 100644
+--- a/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
++++ b/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
+@@ -33,6 +33,10 @@
+ #include <QFileInfo>
+ #include <QTimer>
+ 
++#include <chrono>
++#include <mutex>
++#include <unordered_map>
++
+ namespace {
+ // A fullscreen window's area on a portrait output turned while Lomiri shows landscape (giuliac-ut).
+ // Lomiri turns its shell inside its own scene and leaves the output portrait, and it resizes a window
+@@ -50,6 +54,35 @@ mir::geometry::Rectangle turnedForShell(const mir::geometry::Rectangle &area)
+     return area;
+ }
+ 
++// A new window's start (giuliac-ut). When a window is first drawn, Lomiri applies the state it saved
++// for the app (Stage.qml, onWindowReadyChanged) unless the window already reads fullscreen there. A
++// client that asks for fullscreen right after mapping (an X11 game, 2 ms after its map) races that:
++// its state reaches Lomiri's window through a queued signal, and when the window is ready first,
++// Lomiri requested the saved "restored" over the fullscreen Mir had applied (four starts in five,
++// UTDeck's P14). Here both are known in order: whether the window's client set fullscreen itself
++// (advise_state_change()), and whether the shell has asked for a state yet (requestState()). Kept
++// beside ExtraWindowInfo, whose layout Lomiri's own binaries share. By the window's ExtraWindowInfo,
++// which lives as long as the window.
++struct StartState {
++    bool clientFullscreen{false};
++    bool shellAsked{false};
++    // Until when the shell's resizes are not applied, after its first state was not (below): Lomiri,
++    // still taking the window for restored, also sized it to its restored stage size until it learned
++    // the state, 36-50 ms later. A game making its swapchain in that time drew its full screen into
++    // images of the smaller size, writing past their end (Aperture Desk Job: 2780x1192 images for a
++    // 2780x1264 window, five GPU write faults a second, 2026-12-02).
++    std::chrono::steady_clock::time_point keepSizeUntil{};
++};
++std::mutex startStatesMutex;
++std::unordered_map<const qtmir::ExtraWindowInfo *, StartState> startStates;
++
++// The record of a window, made if it has none (insert(), not operator[], which would export
++// std::piecewise_construct from the library). Under startStatesMutex.
++StartState &startStateOf(const qtmir::ExtraWindowInfo *window)
++{
++    return startStates.insert({window, StartState{}}).first->second;
++}
++
+ // Whether activating a minimized window may restore it to this state: never to a state that hides
+ // it again, nor to one never known.
+ bool canRestoreTo(Mir::State state)
+@@ -357,6 +390,10 @@ namespace qtmir
+             if (newState != extraWinInfo->state && canRestoreTo(extraWinInfo->state)) {
+                 extraWinInfo->previousState = extraWinInfo->state;
+             }
++            if (newState != extraWinInfo->state) {
++                std::lock_guard<std::mutex> lock{startStatesMutex};
++                startStateOf(extraWinInfo.get()).clientFullscreen = newState == Mir::FullscreenState;
++            }
+             extraWinInfo->state = newState;
+         }
+ 
+@@ -575,6 +612,10 @@ void WrappedWindowManagementPolicy::advise_new_window(const miral::WindowInfo &w
+ 
+ void WrappedWindowManagementPolicy::advise_delete_window(const miral::WindowInfo &windowInfo)
+ {
++    {
++        std::lock_guard<std::mutex> lock{startStatesMutex};
++        startStates.erase(qtmir::getExtraInfo(windowInfo).get());
++    }
+     m_wrapper->advise_delete_window(windowInfo);
+ }
+ 
+@@ -728,6 +769,25 @@ void WrappedWindowManagementPolicy::activate(const miral::Window &window)
+ 
+ void WrappedWindowManagementPolicy::resize(const miral::Window &window, const Size size)
+ {
++    // Right after the shell's first state was not applied over a client's own fullscreen (see
++    // StartState), its resizes to another size are not applied either, for a second at most.
++    try {
++        auto &windowInfo = tools.info_for(window);
++        auto extraWinInfo = qtmir::getExtraInfo(windowInfo);
++        std::lock_guard<std::mutex> lock{startStatesMutex};
++        auto const start = startStates.find(extraWinInfo.get());
++        if (start != startStates.end() && extraWinInfo->state == Mir::FullscreenState
++                && std::chrono::steady_clock::now() < start->second.keepSizeUntil
++                && size != windowInfo.window().size()) {
++            qInfo() << "WrappedWindowManagementPolicy::resize: keeping the fullscreen size of"
++                    << windowInfo.name().c_str() << "over the shell's" << size.width.as_int() << "x"
++                    << size.height.as_int();
++            return;
++        }
++    } catch (const std::out_of_range&) {
++        // the window already closed: the modification below is ignored the same way
++    }
++
+     miral::WindowSpecification modifications;
+     modifications.size() = size;
+     tools.invoke_under_lock([&window, &modifications, this]() {
+@@ -769,6 +829,25 @@ void WrappedWindowManagementPolicy::requestState(const miral::Window &window, co
+         auto &windowInfo = tools.info_for(window);
+         auto extraWinInfo = qtmir::getExtraInfo(windowInfo);
+ 
++        // The shell's first state for a window (Lomiri's saved state, when the window is first drawn)
++        // does not undo a fullscreen the window's client set itself: see StartState. Lomiri's window
++        // is told the state it keeps. Minimizing or hiding is still done.
++        {
++            std::lock_guard<std::mutex> lock{startStatesMutex};
++            auto &start = startStateOf(extraWinInfo.get());
++            const bool first = !start.shellAsked;
++            start.shellAsked = true;
++            if (first && start.clientFullscreen && extraWinInfo->state == Mir::FullscreenState
++                    && state != Mir::FullscreenState && state != Mir::MinimizedState
++                    && state != Mir::HiddenState) {
++                qInfo() << "WrappedWindowManagementPolicy::requestState: keeping the fullscreen the client of"
++                        << windowInfo.name().c_str() << "asked for over the shell's first state" << state;
++                start.keepSizeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(1);
++                Q_EMIT d->m_windowModel.windowStateChanged(windowInfo, Mir::FullscreenState);
++                return;
++            }
++        }
++
+         if (extraWinInfo->state == state)
+             return;
+ 
+-- 
+2.53.0
+

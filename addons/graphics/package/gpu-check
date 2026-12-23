@@ -187,7 +187,7 @@ def main():
         if answer == "yes":
             say("OK", "X11 programs hand their pictures over on the GPU (DRI3)")
         else:
-            say("WARN", "X11: %s" % ("no DRI3; X11 programs need gpu-run --x11-copy" if answer else why))
+            say("WARN", "X11: %s" % ("no DRI3; X11 programs need gpu-run --x11-copy, or the addon's own X server (install.sh --x11)" if answer else why))
     sys.exit(1 if bad else 0)
 
 

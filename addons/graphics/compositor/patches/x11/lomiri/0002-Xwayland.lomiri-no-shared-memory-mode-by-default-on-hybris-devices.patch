@@ -1,0 +1,25 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:30:00 -0500
+Subject: [PATCH] Xwayland.lomiri: no shared memory mode by default on hybris devices
+
+Ubuntu's Xwayland cannot draw on the GPU through libhybris, so this script starts it with -shm
+there, unless the device's file for device-info has XwaylandShm: false. The graphics addon's
+Xwayland can, and one package serves many devices, so its copy of the script leaves the option
+out. A device that asks for shared memory (XwaylandShm: true) still gets it.
+---
+--- a/usr/libexec/Xwayland.lomiri
++++ b/usr/libexec/Xwayland.lomiri
+@@ -29,10 +29,9 @@
+ XWAYLAND_SHM=$(device-info get XwaylandShm)
+ HAS_XWAYLAND_SHM=$?
+ 
+-# Default to shm mode on for hybris
+-if [ "$HAS_XWAYLAND_SHM" = "1" ]; then
+-    [ -f /system/build.prop ] && ARGS="$ARGS -shm"
+-elif [ "$HAS_XWAYLAND_SHM" = "0" ]; then
++# ut-graphics-addon: no default to shm mode for hybris, as its Xwayland draws on the GPU through
++# libhybris. A device's own XwaylandShm: true still turns that off
++if [ "$HAS_XWAYLAND_SHM" = "0" ]; then
+     if [ "$XWAYLAND_SHM" = "true" ]; then
+         ARGS="$ARGS -shm"
+     fi

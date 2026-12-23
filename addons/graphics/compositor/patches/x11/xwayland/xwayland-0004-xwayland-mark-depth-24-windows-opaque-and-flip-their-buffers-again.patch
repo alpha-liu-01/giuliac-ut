@@ -1,0 +1,178 @@
+From 919aed99b684afe5b1cf8e5eb63d4ef57c45fcb1 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:00:00 -0500
+Subject: [PATCH] xwayland: mark depth-24 windows opaque and flip their buffers
+ again
+
+A depth-24 window's alpha byte is undefined, so a compositor that blends
+by the buffer's alpha shows what is behind it. xwayland-0003 avoided that
+by giving depth-24 windows RGBX_8888 window buffers and refusing to flip a
+depth-24 DRI3 buffer (BGRA_8888), so each frame of a client on Present
+cost two GPU copies: into the window, then into its window buffer.
+
+Now Xwayland tells the compositor: each rootless depth-24 window gets an
+opaque region of its whole size, set before the buffer it comes with is
+attached (the window buffers' path and Present's flips), and sent again
+only when the window's size changes. giuliac-ut's Mir (mir1-0002) draws a
+buffer its opaque region covers without blending, with its alpha sampled
+as 1. The hybris backend's check_flip is gone, so Present flips depth-24
+client buffers again (no copies), as it always did depth-32 ones.
+
+The window buffers of depth-24 windows stay RGBX_8888: they cost the same
+and stay opaque with a compositor that ignores the region.
+---
+ hw/xwayland/xwayland-glamor-hybris.c | 32 +++++++++----------------
+ hw/xwayland/xwayland-present.c       |  1 +
+ hw/xwayland/xwayland-window.c        | 36 ++++++++++++++++++++++++++++
+ hw/xwayland/xwayland-window.h        |  3 +++
+ 4 files changed, 51 insertions(+), 21 deletions(-)
+
+diff --git a/hw/xwayland/xwayland-glamor-hybris.c b/hw/xwayland/xwayland-glamor-hybris.c
+index ada70de..b91e961 100644
+--- a/hw/xwayland/xwayland-glamor-hybris.c
++++ b/hw/xwayland/xwayland-glamor-hybris.c
+@@ -49,16 +49,18 @@
+  * gralloc's size; anything else is refused, as the GPU would otherwise read
+  * and write outside it.
+  *
+- * Depth 24: the compositor blends every buffer by the alpha the driver
+- * samples (libhybris calls BGRA_8888 alpha, and any other format "external",
+- * which Mir takes for alpha too), and an X11 depth-24 drawable's alpha byte is
+- * undefined. The buffers the compositor gets for depth-24 windows are
+- * therefore RGBX_8888, which the driver samples as opaque. Only those: glamor
++ * Depth 24: an X11 depth-24 drawable's alpha byte is undefined, and the
++ * compositor blends a buffer by the alpha the driver samples (libhybris calls
++ * BGRA_8888 alpha, and any other format "external", which Mir takes for alpha
++ * too) unless the surface's opaque region covers it. Xwayland marks depth-24
++ * windows opaque (xwl_window_update_opaque_region()), and the port's Mir then
++ * draws such a buffer without blending, its alpha sampled as 1. So a
++ * depth-24 DRI3 buffer (BGRA_8888, the client's byte order) is flipped like
++ * any other. The window buffers of depth-24 windows stay RGBX_8888, which the
++ * driver samples as opaque even where the opaque region is ignored: glamor
+  * fills them by GPU copies alone (Xwayland's window buffers), as the driver
+  * refuses glamor's GL_BGRA_EXT uploads into RGBX_8888, and their bytes are in
+- * the order R G B, not the B G R a DRI3 client expects. A depth-24 DRI3 buffer
+- * keeps the client's BGRA_8888, so it is never flipped: it is copied like any
+- * other frame.
++ * the order R G B, not the B G R a DRI3 client expects.
+  */
+ 
+ #include <xwayland-config.h>
+@@ -408,18 +410,6 @@ xwl_glamor_hybris_post_damage(struct xwl_window *xwl_window,
+     return TRUE;
+ }
+ 
+-/* A flip hands the pixmap's own buffer to the compositor. A depth-24 one in
+- * BGRA_8888 (a DRI3 client's) would be blended by its alpha: it is copied
+- * into an opaque window buffer instead. */
+-static Bool
+-xwl_glamor_hybris_check_flip(PixmapPtr pixmap)
+-{
+-    struct xwl_pixmap *xwl_pixmap = xwl_pixmap_get(pixmap);
+-
+-    return !(pixmap->drawable.depth == 24 && xwl_pixmap &&
+-             xwl_pixmap->format == HYBRIS_PIXEL_FORMAT_BGRA_8888);
+-}
+-
+ /* DRI3 */
+ 
+ static int
+@@ -791,7 +781,7 @@ xwl_glamor_init_hybris(struct xwl_screen *xwl_screen)
+     xwl_screen->hybris_backend.init_screen = xwl_glamor_hybris_init_screen;
+     xwl_screen->hybris_backend.get_wl_buffer_for_pixmap = xwl_glamor_hybris_get_wl_buffer_for_pixmap;
+     xwl_screen->hybris_backend.post_damage = xwl_glamor_hybris_post_damage;
+-    xwl_screen->hybris_backend.check_flip = xwl_glamor_hybris_check_flip;
++    xwl_screen->hybris_backend.check_flip = NULL;
+     xwl_screen->hybris_backend.get_main_device = NULL;
+     xwl_screen->hybris_backend.create_pixmap_for_window = xwl_glamor_hybris_create_pixmap_for_window;
+     xwl_screen->hybris_backend.backend_flags = XWL_EGL_BACKEND_NEEDS_BUFFER_FLUSH |
+diff --git a/hw/xwayland/xwayland-present.c b/hw/xwayland/xwayland-present.c
+index 941be06..6fa221d 100644
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -781,6 +781,7 @@ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
+     xwl_pixmap_set_buffer_release_cb(pixmap, xwl_present_buffer_release, event);
+ 
+     /* We can flip directly to the main surface (full screen window without clips) */
++    xwl_window_update_opaque_region(xwl_window);
+     wl_surface_attach(xwl_window->surface, buffer, 0, 0);
+ 
+     if (xorg_list_is_empty(&xwl_present_window->frame_callback_list)) {
+diff --git a/hw/xwayland/xwayland-window.c b/hw/xwayland/xwayland-window.c
+index 4978f37..e31e46d 100644
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1376,6 +1376,41 @@ xwl_destroy_window(WindowPtr window)
+     return ret;
+ }
+ 
++/* A depth-24 window has no alpha: its pixels' fourth byte is undefined.
++ * Marking the whole window opaque lets the compositor draw it without
++ * blending, whatever that byte holds, and so lets Present flip a depth-24
++ * client buffer (giuliac-ut: Lomiri's Mir honours the region, with
++ * mir1-0002). Set before each attach, as the region is double-buffered
++ * surface state that has to match the buffer it comes with; only sent when
++ * the window's size changed. Rootful mode marks its root surface opaque
++ * already (xwl_create_root_surface()). */
++void
++xwl_window_update_opaque_region(struct xwl_window *xwl_window)
++{
++    struct xwl_screen *xwl_screen = xwl_window->xwl_screen;
++    WindowPtr window = xwl_window->window;
++    struct wl_region *region;
++
++    if (!xwl_screen->rootless || window->drawable.depth != 24)
++        return;
++
++    if (xwl_window->opaque_width == window->drawable.width &&
++        xwl_window->opaque_height == window->drawable.height)
++        return;
++
++    region = wl_compositor_create_region(xwl_screen->compositor);
++    if (region == NULL)
++        return;
++
++    wl_region_add(region, 0, 0,
++                  window->drawable.width, window->drawable.height);
++    wl_surface_set_opaque_region(xwl_window->surface, region);
++    wl_region_destroy(region);
++
++    xwl_window->opaque_width = window->drawable.width;
++    xwl_window->opaque_height = window->drawable.height;
++}
++
+ static Bool
+ xwl_window_attach_buffer(struct xwl_window *xwl_window)
+ {
+@@ -1410,6 +1445,7 @@ xwl_window_attach_buffer(struct xwl_window *xwl_window)
+     }
+ #endif
+ 
++    xwl_window_update_opaque_region(xwl_window);
+     wl_surface_attach(xwl_window->surface, buffer, 0, 0);
+ 
+     /* Arbitrary limit to try to avoid flooding the Wayland
+diff --git a/hw/xwayland/xwayland-window.h b/hw/xwayland/xwayland-window.h
+index 7fbb2a6..a73a3b1 100644
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -122,6 +122,8 @@ struct xwl_window {
+     /* If TRUE, the window buffer format supports scanout with implicit modifier */
+     Bool has_implicit_scanout_support;
+     struct wp_tearing_control_v1 *tearing_control;
++    /* The opaque region last set (rootless depth-24 windows), 0x0 if none */
++    int opaque_width, opaque_height;
+ };
+ 
+ struct xwl_window *xwl_window_get(WindowPtr window);
+@@ -152,6 +154,7 @@ void xwl_move_window(WindowPtr window,
+                      VTKind kind);
+ Bool xwl_destroy_window(WindowPtr window);
+ void xwl_window_post_damage(struct xwl_window *xwl_window);
++void xwl_window_update_opaque_region(struct xwl_window *xwl_window);
+ void xwl_window_create_frame_callback(struct xwl_window *xwl_window);
+ void xwl_window_surface_do_destroy(struct xwl_wl_surface *xwl_wl_surface);
+ 
+-- 
+2.53.0
+
