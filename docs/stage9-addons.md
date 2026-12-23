@@ -1017,6 +1017,20 @@ any strength feels, and a first start without the assistant.
 With this, everything on the list of what a new user would meet has been answered. **What is left before others can use the addon** is a public address for
 the image, and the release itself.
 
+### The images' release, prepared 2026-12-23
+
+`out/waydroid-release/` (not in the repository) has everything for a GitHub release `waydroid-20261222`: the four archives of `make-ota.sh`, the
+index files for `waydroid/ota/`, the text, the steps for the maintainer (`PUBLISH.md`) and a check from outside (`check.sh`). Nothing was sent.
+
+- Both architectures share one address, which is also the one in `INSTALL.md` and Waydroid Helper. The arm64 archives are byte for byte those
+  tested here with `waydroid init`.
+- `sources-waydroid-20261222.xml` names all 1183 source projects. For the 48 with patches it has the public version below them.
+- Looked for in the unpacked system partitions, and not found: the build computer's paths and name, Google's apps, Widevine, ARM translators.
+- **Open: the signing keys.** The images are signed with AOSP's public test keys (`framework-res.apk`: `27:19:6E:38...`), so an app that somebody
+  signs with them gets the rights of a system app. LineageOS's build takes own keys from `vendor/lineage-priv/keys`. A later change is likely to cost
+  users their Android data, as Android refuses system apps whose signature differs from the one in its data. To be decided before the first release.
+- `NOTICE.md` now names `patches/waydroid/0006`.
+
 ## G1, 2026-12-22: the graphics addon's drivers
 
 The maintainer parked the test of the Android addon on the Nothing Phone (1), which runs Droidian now, and
