@@ -1,0 +1,129 @@
+#!/bin/sh
+# The graphics addon's compositor part: Ubuntu Touch's own display libraries with fixes, shown in place
+# of the system's. As root: /userdata/ut-graphics-addon/bin/compositor COMMAND
+#   start    at boot, before the display starts (ut-graphics-addon.service)
+#   watch    after it: waits until someone has unlocked the phone, so the screen must work
+#   status   what is in use, and why not
+#   on, off  use it or not, from the next boot. off also clears a stop after failed boots
+# A copy is used only over exactly the file it was made from; all of a set, or none. If two boots in a row
+# end without the phone having been unlocked or shut down in order, it is not used any more.
+A=${UT_GRAPHICS_ADDON:-/userdata/ut-graphics-addon}
+C=$A/compositor
+TRIES=$A/state/tries  # boots with it that nobody has unlocked yet
+OFF=$A/state/off      # why it is off
+RUN=/run/ut-graphics-addon
+MAX=2
+PHONE_USER=phablet
+
+sum() { sha256sum <"$1" 2>/dev/null | cut -c1-64; }
+mounted() { awk -v t="$1" '$5 == t { found = 1 } END { exit !found }' /proc/self/mountinfo; }
+tries() { t=$(cat "$TRIES" 2>/dev/null); case $t in '' | *[!0-9]*) echo 0 ;; *) echo "$t" ;; esac; }
+keep() { mkdir -p "$A/state"; echo "$2" >"$1.new" && mv "$1.new" "$1" && sync "$1" "$A/state"; }
+
+# Why a set cannot be used here, or nothing
+wrong() {
+	while read -r stock new path; do
+		[ -e "$path" ] || { echo "$path is not on this system"; return; }
+		mounted "$path" && { echo "something is mounted over $path already"; return; }
+		[ "$(sum "$path")" = "$stock" ] || { echo "$path is another version than it was made for"; return; }
+		[ "$(sum "$C/files/$stock")" = "$new" ] || { echo "its copy of $path is damaged"; return; }
+	done <"$1"
+}
+use() { # a whole set, or nothing of it
+	done=
+	while read -r stock new path; do
+		if mount --bind "$C/files/$stock" "$path"; then done="$path $done"; else
+			for p in $done; do umount "$p"; done
+			return 1
+		fi
+	done <"$1"
+}
+
+start() {
+	[ -d "$C/sets" ] || { echo "this addon was installed without the compositor part"; return 0; }
+	mkdir -p $RUN
+	[ ! -e $RUN/started ] || { echo "already started in this boot"; return 0; }
+	: >$RUN/started
+	[ ! -e "$OFF" ] || { echo "off: $(cat "$OFF")"; return 0; }
+	n=$(tries)
+	if [ "$n" -ge $MAX ]; then
+		keep "$OFF" "the last $n boots with it ended without the phone being unlocked"
+		echo "off: $(cat "$OFF")"
+		return 0
+	fi
+	# If the count cannot be kept, there is no way back from a black screen
+	keep "$TRIES" $((n + 1)) || { echo "$A/state cannot be written; not used"; return 0; }
+	for name in mir-android2-platform mir1 qtmir qtubuntu; do
+		why="made for no version this system has"
+		for set in "$C/sets/$name".*; do
+			[ -e "$set" ] || continue
+			why=$(wrong "$set")
+			[ -n "$why" ] || break
+		done
+		if [ -z "$why" ] && use "$set"; then
+			echo "$name: in use"
+			echo "$name" >>$RUN/active
+		else echo "$name: the system's own (${why:-mounting failed})"; fi
+	done
+	[ -e $RUN/active ] || keep "$TRIES" "$n"
+	governor
+}
+
+# The Adreno 6xx' clock stays low while Lomiri scrolls, too low for more than 60 frames a second: its
+# governor sees it 60 % busy, as the processor and it work in turn. This counts busy time double. Measured
+# on an Adreno 619 (57 to 96-100 fps); a 750 ramps up by itself
+governor() {
+	K=/sys/class/kgsl/kgsl-3d0
+	case $(tr -d '\0' <$K/gpu_model 2>/dev/null | sed 's/^[^0-9]*//') in 6[0-9][0-9]*) ;; *) return 0 ;; esac
+	i=0
+	while [ ! -w $K/devfreq/mod_percent ] && [ $i -lt 25 ]; do i=$((i + 1)); sleep 0.2; done
+	if [ "$(cat $K/devfreq/mod_percent 2>/dev/null)" = 100 ] && echo 200 >$K/devfreq/mod_percent; then echo "GPU governor: mod_percent 200"
+	else echo "GPU governor: left as it is"; fi
+}
+
+watch() {
+	[ -e $RUN/active ] || return 0
+	# Shut down in order before that: this boot says nothing, so it does not count
+	trap 'n=$(tries); [ "$n" -gt 0 ] && keep "$TRIES" $((n - 1)); exit 0' TERM INT
+	uid=$(id -u $PHONE_USER) seen=0 asked=0
+	# Several times in a row: at first the lock screen may not be up yet. A phone may stay locked for days,
+	# and each question costs some 50 ms of the processor: after two minutes, only one a minute
+	while [ $seen -lt 4 ]; do
+		active=$(runuser -u $PHONE_USER -- env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+			gdbus call --session --timeout 5 --dest com.lomiri.LomiriGreeter --object-path /com/lomiri/LomiriGreeter \
+			--method org.freedesktop.DBus.Properties.Get com.lomiri.LomiriGreeter IsActive 2>/dev/null)
+		if [ "$active" = "(<false>,)" ]; then seen=$((seen + 1)); else seen=0; fi
+		asked=$((asked + 1)) pause=${UT_GRAPHICS_WAIT:-5}
+		[ $asked -lt 24 ] || [ $seen -gt 0 ] || pause=${UT_GRAPHICS_LONG_WAIT:-60}
+		sleep "$pause" & wait $!
+	done
+	keep "$TRIES" 0
+	: >$RUN/unlocked
+	echo "the phone was unlocked: the display works"
+}
+
+status() {
+	[ -d "$C/sets" ] || { echo "compositor: not installed (install.sh --compositor)"; return; }
+	if [ -e "$OFF" ]; then echo "compositor: off: $(cat "$OFF")"
+	elif [ ! -e $RUN/started ]; then echo "compositor: on from the next boot"
+	else echo "compositor: on"; fi
+	for name in mir-android2-platform mir1 qtmir qtubuntu; do
+		if grep -qsx "$name" $RUN/active; then echo "  $name: in use"; else
+			why="made for no version this system has"
+			for set in "$C/sets/$name".*; do
+				[ -e "$set" ] || continue
+				why=$(wrong "$set")
+				[ -n "$why" ] || { why="fits this system"; break; }
+			done
+			echo "  $name: the system's own now ($why)"
+		fi
+	done
+}
+
+[ "$(id -u)" = 0 ] || { echo "run it as root: sudo $0 ${1:-status}" >&2; exit 1; }
+case "${1:-}" in
+start | watch | status) "$1" ;;
+on) rm -f "$OFF"; keep "$TRIES" 0; echo "on from the next boot" ;;
+off) keep "$OFF" "switched off by hand"; keep "$TRIES" 0; echo "off from the next boot" ;;
+*) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

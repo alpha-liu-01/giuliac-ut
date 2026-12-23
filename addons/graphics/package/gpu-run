@@ -1,0 +1,31 @@
+#!/bin/sh
+# gpu-run: run a program on the graphics addon's drivers: Vulkan on Turnip, OpenGL (up to 4.6) and
+# OpenGL ES on Zink, which draws through Turnip. Only the program started this way uses them; Lomiri and
+# its apps stay on the phone's own driver.
+#
+#   gpu-run [--x11-copy] PROGRAM [ARGUMENTS]
+#
+#   --x11-copy   for X11 programs on phones whose Xwayland cannot take pictures from the GPU (gpu-check
+#                --x11 says so): each picture goes through the processor. Slower. Not for Wayland programs
+H=$(dirname "$(dirname "$(readlink -f "$0")")")
+if [ "${1:-}" = --x11-copy ]; then
+	# Vulkan by copies; and OpenGL without DRI3, which it would refuse, through that Vulkan
+	export MESA_VK_WSI_DEBUG=sw LIBGL_KOPPER_DRI2=true
+	shift
+fi
+case "${1:-}" in '' | -h | --help) sed -n '2,/^H=/s/^# \{0,1\}//p' "$0"; exit 2 ;; esac
+[ -e /dev/kgsl-3d0 ] || { echo "gpu-run: this phone has no Adreno GPU on Qualcomm's driver" >&2; exit 1; }
+
+# Ubuntu Touch's own libvulkan.so.1 knows only the vendor's driver: the Khronos loader goes first
+export LD_LIBRARY_PATH="$H/lib/loader:$H/lib/gl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export VK_DRIVER_FILES="$H/lib/vulkan/icd.json" VK_ICD_FILENAMES="$H/lib/vulkan/icd.json"
+export __EGL_VENDOR_LIBRARY_FILENAMES="$H/lib/gl/egl_vendor.json" __GLX_VENDOR_LIBRARY_NAME=mesa
+export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+# Set for libhybris in some sessions; Mesa would take an X11 display for a Wayland one
+unset EGL_PLATFORM
+
+# From adb or ssh, the session's displays are not set
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+[ -n "${WAYLAND_DISPLAY:-}" ] || [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] || export WAYLAND_DISPLAY=wayland-0
+[ -n "${DISPLAY:-}" ] || [ ! -S /tmp/.X11-unix/X0 ] || export DISPLAY=:0
+exec "$@"

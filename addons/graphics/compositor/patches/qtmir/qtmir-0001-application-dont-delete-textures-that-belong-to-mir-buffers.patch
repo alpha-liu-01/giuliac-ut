@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <44378856-alpha-liu-01@users.noreply.gitlab.com>
+Date: Mon, 30 Nov 2026 20:07:49 -0500
+Subject: [PATCH 1/2] Application: don't delete textures that belong to Mir's
+ buffers
+
+MirGlBufferTexture reads its texture id back from GL after
+gl::Texture::bind(), so the id is the Mir buffer's own texture: the
+android platform makes one per buffer on the first bind and binds it
+again on every later one. ~MirGlBuffer deleted it nevertheless, while
+the buffer lives on in the client's queue. The buffer's next bind() then
+binds a deleted name: an empty texture (the window draws nothing), or,
+once glGenTextures() has handed the name out again, another object of
+the shell's - a framebuffer's attachment or an icon - which the next
+such destruction deletes in turn ("QOpenGLFramebufferObject: Framebuffer
+incomplete, missing attachment", corrupted icons, and on Adreno GPU page
+faults on textures "already freed" by the shell, then a GPU hang).
+
+Wine's Wayland windows trigger it: a toplevel with an shm buffer and a
+subsurface with android buffers, created and destroyed as the game
+starts. After about 20 minutes of a game the whole screen flashes to the
+wallpaper, the shell's icons break and Lomiri dies.
+
+- MirGlBufferTexture no longer deletes its texture.
+- MirGlBufferTexturesource, whose texture is its own, frees it through a
+  QOpenGLSharedResourceGuard: in its share group, at once when a context
+  of the group is current, else at the next makeCurrent. Its destructor
+  also runs on the GUI thread (~MirSurface), where the texture used to be
+  leaked with "MirGlBuffer::~MirGlBuffer: no context".
+- MirBufferSGTexture picks the wrapper by the buffer's type and keeps one
+  per type. An android buffer is also a gl::TextureSource, so the
+  TextureSource wrapper accepted it and retargeted its texture to the
+  buffer's EGLImage on every frame drawn.
+- The wrapper pointers are guarded by a mutex: the frame dropper calls
+  setBuffer() on the GUI thread while the render thread draws.
+---
+ .../QtMir/Application/mirbuffersgtexture.cpp  | 124 +++++++++++++-----
+ .../QtMir/Application/mirbuffersgtexture.h    |   8 ++
+ 2 files changed, 102 insertions(+), 30 deletions(-)
+
+diff --git a/src/modules/QtMir/Application/mirbuffersgtexture.cpp b/src/modules/QtMir/Application/mirbuffersgtexture.cpp
+index 8010c528..86350351 100644
+--- a/src/modules/QtMir/Application/mirbuffersgtexture.cpp
++++ b/src/modules/QtMir/Application/mirbuffersgtexture.cpp
+@@ -19,14 +19,39 @@
+ 
+ // Mir
+ #include <mir/geometry/size.h>
++#include <mir/graphics/buffer.h>
++#include <mir/graphics/texture.h>
+ 
+ // Qt
+ #include <QDebug>
+ #include <QtGui/QOpenGLFunctions>
++#include <QtGui/private/qopenglcontext_p.h>
+ #include <QMutexLocker>
+ 
++#include <atomic>
++
+ namespace mg = mir::geometry;
+ 
++namespace {
++
++void deleteTexture(QOpenGLFunctions *f, GLuint id)
++{
++    f->glDeleteTextures(1, &id);
++}
++
++// The wrapper a buffer needs; the same test as miral::GLBuffer::from_mir_buffer().
++// An android buffer is both a gl::Texture and a gl::TextureSource, so the
++// TextureSource wrapper would accept it too, and then rebind its EGLImage on
++// every frame drawn.
++int wrapperIndex(const std::shared_ptr<mir::graphics::Buffer>& buffer)
++{
++    return dynamic_cast<mir::graphics::gl::Texture*>(buffer->native_buffer_base())
++        ? miral::GLBuffer::Type::GLTexture
++        : miral::GLBuffer::Type::GLTextureSource;
++}
++
++} // namespace
++
+ class MirGlBuffer
+ {
+ public:
+@@ -51,6 +76,7 @@ protected:
+     virtual void bindTexture() = 0;
+ 
+     std::shared_ptr<miral::GLBuffer> m_mirBuffer;
++    // The texture the buffer is drawn from. Who owns it depends on the subclass.
+     GLuint m_textureId;
+ 
+ private:
+@@ -60,6 +86,12 @@ private:
+     int m_height;
+ };
+ 
++// The texture belongs to the Mir buffer: mir::graphics::gl::Texture::bind() binds the
++// buffer's own texture (the android platform makes one per buffer on the first bind
++// and keeps it for the buffer's life). m_textureId only mirrors it and must never be
++// deleted here: the buffer outlives this wrapper (it goes back to the client's queue),
++// and its next bind() would then bind a deleted name - an empty texture, or whatever
++// object glGenTextures() gave that name to in the meantime.
+ class MirGlBufferTexture : public MirGlBuffer
+ {
+ public:
+@@ -94,6 +126,7 @@ private:
+     miral::GLTextureBuffer *m_texBuf;
+ };
+ 
++// The texture is ours: made here, and the buffer's contents are uploaded into it.
+ class MirGlBufferTexturesource : public MirGlBuffer
+ {
+ public:
+@@ -103,6 +136,15 @@ public:
+         , m_texSourceBuf(static_cast<miral::GLTextureSourceBuffer *>(buffer.get()))
+         {}
+ 
++    ~MirGlBufferTexturesource()
++    {
++        // Deleted in its own share group: right away when a context of that group is
++        // current, else when one next becomes current (the scene graph's, next frame).
++        // This destructor runs on the GUI thread too (~MirSurface), with no context.
++        if (m_ownedTexture)
++            m_ownedTexture->free();
++    }
++
+     void updateTextureId() override
+     {
+         auto cc = QOpenGLContext::currentContext();
+@@ -115,6 +157,7 @@ public:
+ 
+         if (!m_textureId) {
+             f->glGenTextures(1, &m_textureId);
++            m_ownedTexture = new QOpenGLSharedResourceGuard(cc, m_textureId, deleteTexture);
+         }
+     }
+ 
+@@ -139,6 +182,7 @@ public:
+ 
+ private:
+     miral::GLTextureSourceBuffer * m_texSourceBuf;
++    QOpenGLSharedResourceGuard *m_ownedTexture{nullptr};
+ };
+ 
+ MirGlBuffer::MirGlBuffer(const std::shared_ptr<miral::GLBuffer>& buffer) :
+@@ -153,16 +197,8 @@ MirGlBuffer::MirGlBuffer(const std::shared_ptr<miral::GLBuffer>& buffer) :
+ 
+ MirGlBuffer::~MirGlBuffer()
+ {
+-    QMutexLocker locker(&m_mutex);
+-
+-    auto cc = QOpenGLContext::currentContext();
+-    if (!cc) {
+-        qWarning() << "WARNING: MirGlBuffer::~MirGlBuffer: no context. This should not happen!";
+-    }
+-    if (m_textureId && cc) {
+-        auto f = cc->functions();
+-        if (f) f->glDeleteTextures(1, &m_textureId);
+-    }
++    // No GL here: MirGlBufferTexture does not own its texture, and
++    // MirGlBufferTexturesource hands its own to Qt for deletion in the right context.
+ }
+ 
+ std::shared_ptr<MirGlBuffer> MirGlBuffer::from_mir_buffer(const std::shared_ptr<mir::graphics::Buffer>& buffer) {
+@@ -245,58 +281,86 @@ MirBufferSGTexture::MirBufferSGTexture()
+ 
+ MirBufferSGTexture::~MirBufferSGTexture()
+ {
+-    m_mirBuffer.reset();
+ }
+ 
+-void MirBufferSGTexture::freeBuffer()
++std::shared_ptr<MirGlBuffer> MirBufferSGTexture::current() const
+ {
+-    if (!m_mirBuffer)
+-        return;
++    QMutexLocker locker(&m_wrapperMutex);
++    return m_mirBuffer;
++}
+ 
+-    m_mirBuffer->freeBuffer();
++void MirBufferSGTexture::freeBuffer()
++{
++    if (auto const wrapper = current())
++        wrapper->freeBuffer();
+ }
+ 
++// Called on the render thread (updatePaintNode) and on the GUI thread (the frame
++// dropper) while the render thread may be drawing with this texture, hence the
++// mutex around the wrapper pointers. A wrapper is never replaced while the buffer
++// type stays the same, and a switch keeps the other wrapper for when the type
++// switches back.
+ void MirBufferSGTexture::setBuffer(const std::shared_ptr<mir::graphics::Buffer>& buffer)
+ {
+-    // For performance reasons, lets not recreate
+-    // the glbuffer class
+-    if (m_mirBuffer) {
++    auto const index = wrapperIndex(buffer);
++    std::shared_ptr<MirGlBuffer> previous;
++
++    QMutexLocker locker(&m_wrapperMutex);
++    auto &wrapper = m_wrappers[index];
++    if (m_mirBuffer && m_mirBuffer != wrapper) {
++        previous = m_mirBuffer;
++        static std::atomic<int> reported{0};
++        if (reported++ < 10) {
++            qWarning() << "MirBufferSGTexture: the stream's buffer type changed to"
++                       << (index == miral::GLBuffer::Type::GLTexture ? "gl:Texture" : "gl:TextureSource")
++                       << "- drawing it through a wrapper of that type";
++        }
++    }
++
++    if (wrapper) {
+         try {
+-            m_mirBuffer->setBuffer(buffer);
+-            return;
++            wrapper->setBuffer(buffer);
+         } catch (const std::runtime_error &) {
+-            // Likely incompatible buffer. Try re-creating the wrapper.
++            // Incompatible after all; a new wrapper takes it.
++            wrapper = MirGlBuffer::from_mir_buffer(buffer);
+         }
++    } else {
++        wrapper = MirGlBuffer::from_mir_buffer(buffer);
+     }
++    m_mirBuffer = wrapper;
+ 
+-    m_mirBuffer = MirGlBuffer::from_mir_buffer(buffer);
++    // The wrapper no longer in use must not keep a client buffer.
++    if (previous)
++        previous->freeBuffer();
+ }
+ 
+ bool MirBufferSGTexture::hasBuffer() const
+ {
+-    if (!m_mirBuffer)
+-        return false;
+-
+-    return m_mirBuffer->hasBuffer();
++    auto const wrapper = current();
++    return wrapper && wrapper->hasBuffer();
+ }
+ 
+ int MirBufferSGTexture::textureId() const
+ {
+-    return m_mirBuffer->textureId();
++    auto const wrapper = current();
++    return wrapper ? wrapper->textureId() : 0;
+ }
+ 
+ QSize MirBufferSGTexture::textureSize() const
+ {
+-    return m_mirBuffer->textureSize();
++    auto const wrapper = current();
++    return wrapper ? wrapper->textureSize() : QSize();
+ }
+ 
+ bool MirBufferSGTexture::hasAlphaChannel() const
+ {
+-    return m_mirBuffer->hasAlphaChannel();
++    auto const wrapper = current();
++    return wrapper && wrapper->hasAlphaChannel();
+ }
+ 
+ void MirBufferSGTexture::bind()
+ {
+-    m_mirBuffer->bind();
++    if (auto const wrapper = current())
++        wrapper->bind();
+     updateBindOptions(true/* force */);
+ }
+diff --git a/src/modules/QtMir/Application/mirbuffersgtexture.h b/src/modules/QtMir/Application/mirbuffersgtexture.h
+index e8f9b562..2a95772a 100644
+--- a/src/modules/QtMir/Application/mirbuffersgtexture.h
++++ b/src/modules/QtMir/Application/mirbuffersgtexture.h
+@@ -19,6 +19,7 @@
+ 
+ #include "miral/mirbuffer.h"
+ 
++#include <QMutex>
+ #include <QSGTexture>
+ 
+ #include <QtGui/qopengl.h>
+@@ -44,6 +45,13 @@ public:
+     void bind() override;
+ 
+ private:
++    std::shared_ptr<MirGlBuffer> current() const;
++
++    mutable QMutex m_wrapperMutex;
++    // One wrapper per miral::GLBuffer::Type, made on first use: a stream can switch
++    // between shm buffers (gl::TextureSource) and android buffers (gl::Texture).
++    std::shared_ptr<MirGlBuffer> m_wrappers[2];
++    // The one holding the current buffer.
+     std::shared_ptr<MirGlBuffer> m_mirBuffer;
+ };
+ 
+-- 
+2.53.0
+

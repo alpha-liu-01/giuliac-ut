@@ -329,7 +329,10 @@ Planned 2026-12-22 ([stage9-addons.md](stage9-addons.md)): the graphics paths, t
 addons that other Ubuntu Touch 24.04-2.x devices can install, as on Droidian. Since 2026-12-22 this port
 uses the first part itself: one Android image for every phone, whose hardware `waydroid-autoconfig`
 (`addons/android/`) finds each time Android starts. The Android addon has an installer, tried on the
-build computer only; the test on a second phone is next.
+build computer only; its test on a second phone is parked. The graphics addon (`addons/graphics/`) has its
+first layer, Vulkan and OpenGL drivers, which ran on the Ace 5. Its second, display libraries with
+fixes for UBports' stable release, ran on the Ace 5 from memory; its installer and boot unit wait for a
+phone with an untouched 24.04-2.x.
 
 ### Later: the Nothing Phone (3)
 

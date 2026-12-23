@@ -1,0 +1,14 @@
+[Unit]
+Description=Graphics addon: display libraries with fixes
+RequiresMountsFor=/userdata/ut-graphics-addon
+ConditionPathExists=/userdata/ut-graphics-addon/bin/compositor
+Before=lightdm.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/userdata/ut-graphics-addon/bin/compositor start
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

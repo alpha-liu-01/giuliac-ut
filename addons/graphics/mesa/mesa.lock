@@ -1,0 +1,9 @@
+# The sources of the graphics addon's driver, all checked by build.sh
+MESA_URL=https://gitlab.freedesktop.org/mesa/mesa.git
+MESA_TAG=mesa-26.3.1
+MESA_COMMIT=fec8830e9c94b1d67f3d8469467d5529fb2978cd
+# The Khronos Vulkan loader, Ubuntu 24.04's own package. Ubuntu Touch's libvulkan.so.1 is libhybris',
+# which leads to the vendor's Android driver only
+LOADER_VERSION=1.3.275.0-1build1
+LOADER_URL=http://ports.ubuntu.com/ubuntu-ports/pool/main/v/vulkan-loader/libvulkan1_1.3.275.0-1build1_arm64.deb
+LOADER_SHA256=9459488a53ead304d00587c874f9b31d56d59c9aeae5c46b6f78801a89d53e63

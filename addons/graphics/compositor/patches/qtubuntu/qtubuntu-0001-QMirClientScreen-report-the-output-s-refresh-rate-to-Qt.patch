@@ -1,0 +1,83 @@
+From 3f1621717f1107767762e51ae368d3a26c2c726d Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 18:41:57 -0500
+Subject: [PATCH] QMirClientScreen: report the output's refresh rate to Qt
+
+The screen stored the Mir output's refresh rate (mRefreshRate) but did
+not override QPlatformScreen::refreshRate(), so Qt used the base
+class's 60 Hz for every app. On a 120 Hz panel, Qt Quick's threaded
+render loop then steps animations by 16.67 ms per frame while frames
+come every 8.33 ms: every animation runs at twice its real speed. (The
+render loop does not notice: half its step is exactly its limit for
+"too fast".)
+
+updateMirOutput() also took the "old" values after writing the new
+ones, so it never passed a change of refresh rate, scale, form factor
+or geometry on to Qt. Take them first, and skip the change signals when
+called from the constructor, before Qt has a QScreen.
+
+Measured on the OnePlus Ace 5 (Ubuntu Touch 24.04-2.x, panel at
+120 Hz): a 360 degree rotation over 2000 ms advanced 360 degrees a
+second instead of 180, and Qt logged "Animation Driver: using vsync:
+16.67 ms".
+---
+ src/ubuntumirclient/qmirclientscreen.cpp | 15 ++++++++++-----
+ src/ubuntumirclient/qmirclientscreen.h   |  1 +
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/src/ubuntumirclient/qmirclientscreen.cpp b/src/ubuntumirclient/qmirclientscreen.cpp
+index f65a0c9..03758d8 100644
+--- a/src/ubuntumirclient/qmirclientscreen.cpp
++++ b/src/ubuntumirclient/qmirclientscreen.cpp
+@@ -91,6 +91,7 @@ QMirClientScreen::QMirClientScreen(const MirOutput *output, MirConnection *conne
+     : mDevicePixelRatio(1.0)
+     , mFormat(QImage::Format_RGB32)
+     , mDepth(32)
++    , mRefreshRate(60.0)
+     , mFormFactor{mir_form_factor_unknown}
+     , mScale{1.0}
+     , mOutputId(0)
+@@ -205,6 +206,12 @@ void QMirClientScreen::handleScreenOrientationChange()
+ 
+ void QMirClientScreen::updateMirOutput(const MirOutput *output)
+ {
++    // The values before this update, to pass only real changes on to Qt below
++    auto oldRefreshRate = mRefreshRate;
++    auto oldScale = mScale;
++    auto oldFormFactor = mFormFactor;
++    auto oldGeometry = mGeometry;
++
+     // Physical screen size (in mm)
+     mPhysicalSize.setWidth(mir_output_get_physical_width_mm(output));
+     mPhysicalSize.setHeight(mir_output_get_physical_height_mm(output));
+@@ -248,12 +255,10 @@ void QMirClientScreen::updateMirOutput(const MirOutput *output)
+     // If it's a landscape device (i.e. some tablets), start in landscape, otherwise portrait
+     mCurrentOrientation = (mNativeOrientation == Qt::LandscapeOrientation) ? Qt::LandscapeOrientation : Qt::PortraitOrientation;
+ 
+-    auto oldRefreshRate = mRefreshRate;
+-    auto oldScale = mScale;
+-    auto oldFormFactor = mFormFactor;
+-    auto oldGeometry = mGeometry;
++    // Emit change signals in particular order (not from the constructor: no QScreen yet)
++    if (!screen())
++        return;
+ 
+-    // Emit change signals in particular order
+     if (oldGeometry != mGeometry) {
+         QWindowSystemInterface::handleScreenGeometryChange(screen(),
+                                                            mGeometry /* newGeometry */,
+diff --git a/src/ubuntumirclient/qmirclientscreen.h b/src/ubuntumirclient/qmirclientscreen.h
+index a9a4db5..7d41408 100644
+--- a/src/ubuntumirclient/qmirclientscreen.h
++++ b/src/ubuntumirclient/qmirclientscreen.h
+@@ -64,6 +64,7 @@ public:
+     QRect geometry() const override { return mGeometry; }
+     QRect availableGeometry() const override { return mGeometry; }
+     QSizeF physicalSize() const override { return mPhysicalSize; }
++    qreal refreshRate() const override { return mRefreshRate; }
+     QDpi logicalDpi() const override;
+     Qt::ScreenOrientation nativeOrientation() const override { return mNativeOrientation; }
+     Qt::ScreenOrientation orientation() const override { return mNativeOrientation; }
+-- 
+2.53.0
+

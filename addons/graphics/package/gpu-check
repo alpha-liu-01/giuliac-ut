@@ -1,0 +1,195 @@
+#!/usr/bin/python3
+"""gpu-check: what the graphics addon can do on this phone. It draws one small picture that is not
+shown, and changes nothing.
+
+  gpu-check          the GPU, Vulkan, OpenGL, and what Lomiri accepts
+  gpu-check --x11    also X11. This starts Lomiri's X server, if it is not running yet
+
+Each line starts with OK, WARN, MISSING or INFO. It exits with 1 if Vulkan or OpenGL does not work."""
+import ctypes
+import os
+import socket
+import struct
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+KGSL = "/sys/class/kgsl/kgsl-3d0/"
+bad = False
+
+
+def say(kind, text):
+    global bad
+    bad = bad or kind == "MISSING"
+    print("%-8s %s" % (kind, text), flush=True)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip("\0\n ")
+    except OSError:
+        return ""
+
+
+def vulkan():
+    """In a child process: the first device's name and version."""
+    vk = ctypes.CDLL("libvulkan.so.1")
+    class Create(ctypes.Structure):  # VkInstanceCreateInfo
+        _fields_ = [("type", ctypes.c_int), ("next", ctypes.c_void_p), ("flags", ctypes.c_uint32), ("app", ctypes.c_void_p),
+                    ("layers", ctypes.c_uint32), ("layer", ctypes.c_void_p), ("extensions", ctypes.c_uint32), ("extension", ctypes.c_void_p)]
+    create, instance, count = Create(type=1), ctypes.c_void_p(), ctypes.c_uint32()
+    result = vk.vkCreateInstance(ctypes.byref(create), None, ctypes.byref(instance))
+    if result:
+        sys.exit("vkCreateInstance gave %d" % result)
+    vk.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), None)
+    if not count.value:
+        sys.exit("the driver does not know this GPU")
+    devices = (ctypes.c_void_p * count.value)()
+    vk.vkEnumeratePhysicalDevices(instance, ctypes.byref(count), devices)
+    properties = ctypes.create_string_buffer(4096)  # VkPhysicalDeviceProperties, about 800 bytes
+    vk.vkGetPhysicalDeviceProperties(ctypes.c_void_p(devices[0]), properties)
+    api = struct.unpack_from("=I", properties)[0]
+    print("%s, Vulkan %d.%d.%d" % (properties.raw[20:276].split(b"\0")[0].decode(), api >> 22 & 127, api >> 12 & 1023, api & 4095))
+
+
+VERTEX = b"""#version 460
+void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0); }"""
+FRAGMENT = b"""#version 460
+layout(location = 0) out vec4 color;
+void main() { color = vec4(gl_FragCoord.xy / 64.0, 1.0, 1.0); }"""
+
+
+def opengl():
+    """In a child process: draws a colour gradient with OpenGL 4.6 and reads it back."""
+    egl, P = ctypes.CDLL("libEGL.so.1"), ctypes.c_void_p
+    for name in ("eglGetPlatformDisplay", "eglCreateContext", "eglGetProcAddress"):
+        getattr(egl, name).restype = P
+    display = P(egl.eglGetPlatformDisplay(0x31DD, None, None))  # EGL_PLATFORM_SURFACELESS_MESA
+    if not egl.eglInitialize(display, None, None):
+        sys.exit("eglInitialize gave 0x%x" % egl.eglGetError())
+    egl.eglBindAPI(0x30A2)  # EGL_OPENGL_API
+    attributes = (ctypes.c_int * 7)(0x3098, 4, 0x30FB, 6, 0x30FD, 1, 0x3038)  # 4.6, core
+    context = P(egl.eglCreateContext(display, None, None, attributes))
+    if not context or not egl.eglMakeCurrent(display, None, None, context):
+        sys.exit("no OpenGL 4.6 context: 0x%x" % egl.eglGetError())
+
+    def gl(name, *args, result=None):
+        kinds = [P if a is None or isinstance(a, ctypes.Array) or not isinstance(a, int) else ctypes.c_int for a in args]
+        return ctypes.CFUNCTYPE(result, *kinds)(egl.eglGetProcAddress(name.encode()))(*args)
+
+    size, name, status = 64, ctypes.c_uint(), ctypes.c_int()
+    program = gl("glCreateProgram", result=ctypes.c_uint)
+    for kind, source in ((0x8B31, VERTEX), (0x8B30, FRAGMENT)):
+        shader = gl("glCreateShader", kind, result=ctypes.c_uint)
+        text = (ctypes.c_char_p * 1)(source)
+        gl("glShaderSource", shader, 1, text, None)
+        gl("glCompileShader", shader)
+        gl("glAttachShader", program, shader)
+    gl("glLinkProgram", program)
+    gl("glGetProgramiv", program, 0x8B82, ctypes.byref(status))
+    if not status.value:
+        sys.exit("the shaders do not link")
+    gl("glGenTextures", 1, ctypes.byref(name))
+    gl("glBindTexture", 0x0DE1, name.value)
+    gl("glTexStorage2D", 0x0DE1, 1, 0x8058, size, size)  # RGBA8
+    gl("glGenFramebuffers", 1, ctypes.byref(status))
+    gl("glBindFramebuffer", 0x8D40, status.value)
+    gl("glFramebufferTexture2D", 0x8D40, 0x8CE0, 0x0DE1, name.value, 0)
+    gl("glGenVertexArrays", 1, ctypes.byref(status))
+    gl("glBindVertexArray", status.value)
+    gl("glViewport", 0, 0, size, size)
+    gl("glUseProgram", program)
+    gl("glDrawArrays", 4, 0, 3)
+    pixels = ctypes.create_string_buffer(size * size * 4)
+    gl("glReadPixels", 0, 0, size, size, 0x1908, 0x1401, pixels)
+    for x, y in ((0, 0), (63, 0), (0, 63), (40, 20)):
+        got, want = pixels.raw[(y * size + x) * 4:][:4], [(x + .5) / size * 255, (y + .5) / size * 255, 255, 255]
+        if any(abs(g - w) > 2 for g, w in zip(got, want)):
+            sys.exit("drew the wrong picture: %s at %d,%d instead of %s" % (list(got), x, y, [round(w) for w in want]))
+    text = [gl("glGetString", n, result=ctypes.c_char_p).decode() for n in (0x1F01, 0x1F02)]
+    print("%s, OpenGL %s" % tuple(text))
+
+
+def wayland():
+    """The names of what the compositor offers, from the Wayland protocol itself."""
+    path = os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"])
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(5)
+    s.connect(path)
+    # wl_display.get_registry(2), wl_display.sync(3)
+    s.sendall(struct.pack("=IHHI", 1, 1, 12, 2) + struct.pack("=IHHI", 1, 0, 12, 3))
+    data, names = b"", []
+    while True:
+        more = s.recv(65536)
+        if not more:
+            return names
+        data += more
+        while len(data) >= 8:
+            sender, opcode, size = struct.unpack_from("=IHH", data)
+            if len(data) < size:
+                break
+            if sender == 3:
+                return names
+            if sender == 2 and opcode == 0:  # wl_registry.global(name, interface, version)
+                length = struct.unpack_from("=I", data, 12)[0]
+                names.append(data[16:16 + length - 1].decode())
+            data = data[size:]
+
+
+def dri3():
+    xcb = ctypes.CDLL("libxcb.so.1")
+    xcb.xcb_connect.restype = xcb.xcb_query_extension_reply.restype = ctypes.c_void_p
+    c = ctypes.c_void_p(xcb.xcb_connect(None, None))
+    if xcb.xcb_connection_has_error(c):
+        sys.exit("no X server at %s" % os.environ.get("DISPLAY"))
+    xcb.xcb_query_extension.restype = ctypes.c_uint
+    cookie = xcb.xcb_query_extension(c, ctypes.c_uint16(4), b"DRI3")
+    reply = xcb.xcb_query_extension_reply(c, ctypes.c_uint(cookie), None)
+    print("yes" if reply and ctypes.string_at(reply, 12)[8] else "no")
+
+
+def child(what):
+    """The answer of this script on the addon's drivers, in a process of its own: a driver may crash"""
+    try:
+        r = subprocess.run([HERE + "/gpu-run", sys.executable, "-B", os.path.realpath(__file__), "--child", what],
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None, "no answer in 60 s"
+    why = (r.stderr.strip().split("\n") or [""])[-1]
+    return (r.stdout.strip() if r.returncode == 0 else None), why or "ended with %d" % r.returncode
+
+
+def main():
+    if sys.argv[1:2] == ["--child"]:
+        return {"vulkan": vulkan, "opengl": opengl, "dri3": dri3, "wayland": lambda: print(" ".join(wayland()))}[sys.argv[2]]()
+    if sys.argv[1:] not in ([], ["--x11"]):
+        sys.exit(__doc__)
+    say("INFO", "addon %s, kernel %s" % (read(HERE + "/../version"), os.uname().release))
+    if not os.path.exists("/dev/kgsl-3d0"):
+        say("MISSING", "GPU: no Adreno on Qualcomm's driver (/dev/kgsl-3d0)")
+        return sys.exit(1)
+    say("OK", "GPU: %s" % (read(KGSL + "gpu_model") or "an Adreno, model not given by the kernel"))
+    if not os.access("/dev/kgsl-3d0", os.R_OK | os.W_OK):
+        say("MISSING", "this user may not open /dev/kgsl-3d0")
+    for what, name in (("vulkan", "Vulkan"), ("opengl", "OpenGL")):
+        answer, why = child(what)
+        say("OK" if answer else "MISSING", "%s: %s" % (name, answer or why))
+    answer, why = child("wayland")
+    if not answer:
+        say("INFO", "Lomiri: not asked (%s)" % why)
+    elif "android_wlegl" in answer.split():
+        say("OK", "Lomiri takes pictures straight from the GPU (android_wlegl)")
+    else:
+        say("WARN", "Lomiri offers no android_wlegl: windows will not show")
+    if sys.argv[1:] == ["--x11"]:
+        answer, why = child("dri3")
+        if answer == "yes":
+            say("OK", "X11 programs hand their pictures over on the GPU (DRI3)")
+        else:
+            say("WARN", "X11: %s" % ("no DRI3; X11 programs need gpu-run --x11-copy" if answer else why))
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

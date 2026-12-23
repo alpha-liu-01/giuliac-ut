@@ -1,0 +1,11 @@
+[Unit]
+Description=Graphics addon: waits until the phone is unlocked, as a sign that its display works
+After=ut-graphics-addon.service lightdm.service
+RequiresMountsFor=/userdata/ut-graphics-addon
+ConditionPathExists=/run/ut-graphics-addon/active
+
+[Service]
+ExecStart=/userdata/ut-graphics-addon/bin/compositor watch
+
+[Install]
+WantedBy=multi-user.target

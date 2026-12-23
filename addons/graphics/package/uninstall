@@ -1,0 +1,24 @@
+#!/bin/sh
+# Takes the graphics addon off again: sudo sh /userdata/ut-graphics-addon/bin/uninstall
+set -eu
+A=/userdata/ut-graphics-addon
+PHONE_USER=phablet
+[ "$(id -u)" = 0 ] || { echo "run it as root: sudo sh $0" >&2; exit 1; }
+bin=$(getent passwd $PHONE_USER | cut -d: -f6)/.local/bin
+for c in gpu-run gpu-check; do
+	[ "$(readlink "$bin/$c" || true)" != $A/bin/$c ] || runuser -u $PHONE_USER -- rm "$bin/$c"
+done
+for f in ut-graphics-addon-watch.service ut-graphics-addon.service; do
+	[ -e /etc/systemd/system/$f ] || continue
+	systemctl -q disable --now $f || true
+	rm /etc/systemd/system/$f
+done
+systemctl daemon-reload
+# The system's own files show again. Lomiri keeps what it has loaded until the next boot
+if [ -d $A/compositor/sets ]; then
+	cat $A/compositor/sets/* | while read -r _ new path; do
+		[ "$(sha256sum <"$path" 2>/dev/null | cut -c1-64)" != "$new" ] || umount -l "$path"
+	done
+fi
+[ ! -e $A ] || rm -r /userdata/ut-graphics-addon
+echo "The graphics addon is gone. If you had its display libraries, restart the phone when it suits you."

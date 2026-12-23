@@ -8,8 +8,9 @@ the external desktop of two phones ended up as three addons that other Droidian 
 same rule on Ubuntu Touch 24.04-2.x: first the graphics paths for any Adreno device, then an
 Andromeda-like integration of Android apps?
 
-This is a plan. Nothing in it is built yet. Tried so far: A1, the delivery by hand (it works), and
-W1, a window per Android app (it works, with gaps). Both have a section below.
+This began as a plan. The steps done since have dated sections below, up to a first package of each
+addon (2026-12-22). The graphics addon's drivers have run on the Ace 5; the Android addon's package has not
+been on a phone yet.
 
 ## The answer
 
@@ -872,6 +873,132 @@ Three faults it found, fixed:
 **What this cannot show:** systemd does not run there, so units were checked and enabled, not started.
 Halium's answers are made up, and Android itself does not start. The order at boot, the hook before
 Android's start, location, and everything that needs the hardware are for the test on the phone.
+
+## G1, 2026-12-22: the graphics addon's drivers
+
+The maintainer parked the test of the Android addon on the Nothing Phone (1), which runs Droidian now, and
+chose the graphics addon as the next step. Its first layer, the drivers, is built and packaged:
+`ut-graphics-addon-0.1.0.tar.xz` (5.9 MB, 36 MB unpacked). It was made
+on the build computer first, then tried on the Ace 5 the same evening (below).
+
+- **`addons/graphics/mesa/build.sh`**: Mesa 26.3.1 with Turnip and Zink, from a pinned commit, with UTDeck's
+  18 patches unchanged. Built twice, the files are the same to the byte (47 s once the container
+  exists). Against UTDeck's build of the same source, which runs on the Ace 5, all four libraries have the
+  same size; the differences found are the compiler's patch release, build paths and Mesa's version label.
+- **`gpu-run PROGRAM`** starts one program on these drivers, through the Khronos Vulkan loader in the
+  addon's folder. Everything else on the phone stays on the vendor's driver.
+- **`gpu-check`** says what works: the GPU, Vulkan, an OpenGL 4.6 picture drawn and read back, and
+  whether Lomiri takes pictures from the GPU. `--x11` also looks for DRI3 in the X server.
+- **`install.sh`** puts it into `/userdata/ut-graphics-addon`, with two links in `~/.local/bin`. It refuses a
+  phone without an Adreno 6xx or later, and warns on kernels before 5.4.
+
+**No boot unit and no sysext**, unlike the plan (A2). Nothing of this layer has to be in `/usr` or run
+before Lomiri, so there is nothing that could stop a phone from starting. The boot unit, the hash gate and
+the boot guard came with layer 2 (next section).
+
+**Checked on the build computer:** `addons/graphics/tests/test_package.sh`, 17 checks, passed inside UBports'
+stable (version 3) and daily (546) root filesystems for the Nothing Phone (1), emulated. The drivers load there
+with that system's own libraries. `gpu-check` itself was tried on this computer's graphics cards, where it
+drew the right picture.
+
+**On the Ace 5** (20:10 to 20:16, with the maintainer's OK), from the unpacked archive in `/tmp`, in memory
+only, so the installer itself has not run on a phone. Ubuntu's own test programs were used (`vulkan-tools`,
+`mesa-utils`), with a screenshot of each window.
+
+| Program | Path | Result |
+| --- | --- | --- |
+| `gpu-check --x11` | none (no window) | all OK in 1.1 s: Turnip on the Adreno 750, Vulkan 1.4.363, OpenGL 4.6 |
+| `vulkaninfo` without `gpu-run` | the phone's own | still Qualcomm's driver |
+| `vkcube-wayland`, `eglgears_wayland`, `es2gears_wayland` | Wayland, straight into Lomiri's buffers | right pictures; `es2gears` 83 fps |
+| `vkcube`, `glxgears` | X11 with this port's DRI3 | right pictures; `glxgears` 118 fps |
+| the same with `--x11-copy` | X11 by copies | right pictures; `glxgears` 109 fps |
+| `vkcube`, `glxgears`, `eglgears_x11` with `--x11-copy` | an X server without DRI3 | right pictures, after a fix |
+
+- **X11 without DRI3, as on other phones,** was imitated with a second `Xwayland -shm` in a window. Vulkan
+  worked with `--x11-copy`; OpenGL refused to start ("DRI3 not available"). `--x11-copy` now also sets
+  Mesa's `LIBGL_KOPPER_DRI2`, and OpenGL works. This is not yet the unchanged Xwayland of another phone. It has
+  no vsync: `glxgears` ran at 380 fps in a small window.
+- **OpenGL on Wayland with vsync stays at 83 fps** on the 120 Hz screen, where X11 gets 118. UTDeck found the
+  same (85 fps) and why (its stage 6.3, F12): Mesa waits for Lomiri's answer to each frame, and Lomiri
+  answers late. Its patch for two frames at a time ran past the screen's rate, so it was dropped, as the
+  maintainer wanted vsync kept. `vblank_mode=0 gpu-run PROGRAM` turns the wait off for one program.
+- Lomiri kept its process throughout, the kernel log has no GPU fault, and nothing was left on the phone.
+
+G1's *done when* is met on the first phone. Open: the second phone, a kernel before 5.4, and `install.sh`
+on a phone.
+
+**The GPU governor setting** (`mod_percent`) is not in this layer; it came with the compositor part, below.
+
+**For the maintainer to decide:** seven of the patches (`0003`, `0004`, `0006`, `0010`, `0014` to `0016`) are so far
+only in UTDeck, whose licence is not decided. The other UTDeck and dolphin-ut patches are already public
+under Mesa's MIT licence in droidian-graphics-addon. The addon should not be published before that is settled.
+
+## A2 and G3, 2026-12-22: display libraries with fixes, and the way back
+
+The compositor part of the graphics addon, for UBports' **24.04-2.x stable, version 3**. In the package it is an
+option, `install.sh --compositor`, as planned: layer 2 is the last to become a default. It was made
+on the build computer first, then its files were tried on the Ace 5 the same evening (below). The daily release of the same week (546) has the same files.
+
+**What had to be rebuilt: only qtmir.** Of the six files the fixes replace, five are the builds our patches
+were made for. qtmir had one new commit (pressed keys are told apart by scan code); all patches apply.
+
+| Component | Fixes | Built |
+| --- | --- | --- |
+| `mir-android2-platform` (`72f96d2`) | present-fence wait, live refresh rate (2), capture memory | the same file as stone-ut's |
+| `mir1` (`5e637d`) | log line per frame, X11 window state, capture memory | the same file as stone-ut's |
+| `qtmir` (`59ab05`), server library | minimize abort, first fullscreen state | the same file as stone-ut's |
+| `qtmir`, QML plugin | textures Mir owns (2) | **new**, from the new commit |
+| `qtubuntu` (`b4f0209`), Qt 5 and Qt 6 | the screen's real rate reaches apps | stone-ut's but for the compiler's version and the build ID |
+
+The set of patches is stone-ut's: this port's without the X11 parts, which are layer 3. So five of the six files
+have been in daily use on stone (Adreno 619, 120 Hz), on Ubuntu Touch 24.04-2.x.
+
+- **`compositor/release.sh NAME ROOTFS`** reads which packages a release has, and their commits, into
+  `compositor/releases/`. **`compositor/build.sh`** builds each component from that commit. A new release
+  is these two commands, unless a patch no longer applies. **`compositor/compare.sh`** checks the result
+  against the release: nothing exported or needed may be missing. Our plugin adds three symbols and
+  one library, as stone's does.
+- **`bin/compositor start`**, by a boot unit before the display starts, mounts the copies over the system's
+  files. Each is used only over the exact file it was made from, and a component's files together or not at
+  all.
+- **The way back.** A second unit waits until Lomiri says that the phone was unlocked: then somebody saw the
+  screen. Two boots in a row that end without that switch the part off, from the third boot on, until `compositor
+  on` or a new version. A shutdown in order does not count. A process that merely runs was not taken as a
+  sign, because a compositor can hang with a black screen.
+- **GPU governor:** `mod_percent` 200, on Adreno 6xx only. stone-ut measured it under Lomiri on the 619: 57 to
+  96-100 fps while scrolling. The 750 does not need it
+  ([stage3-display-performance.md](stage3-display-performance.md)). (The first text of G1 above said that it
+  had only been measured under phosh. That was wrong.)
+
+**Checked on the build computer,** with `tests/test_compositor.sh` in UBports' stable and daily root
+filesystems: 36 checks, all passed on both. Boots are played there. They cover the right files in the right
+place, every symbol of the six files found in that system's libraries, failed boots and the way back, a
+library that is newer, missing or damaged, updates and removal while in use.
+
+**On the Ace 5** (20:39 to 20:57, with the maintainer's OK): the six files, over this port's own until the next
+reboot, with everything in memory. The addon's own program put them there, with a gate made for this
+phone's files, as the real one refuses here. One restart of the display.
+
+- Lomiri and the system compositor loaded the addon's files; Lomiri was up and stable 21 s after the restart.
+  The one new message is from this port's `Shell.qml`: qtmir has no `shellOrientationAngle` without the X11
+  patches.
+- The maintainer unlocked the phone and tried scrolling, apps, the keyboard, rotation, the screen off and on, and
+  the refresh rate slider: all as before. The addon noticed the unlock.
+- **Captures:** 40 sessions, and the compositor's EGLImage memory was the same to the byte (56.9 MB).
+- **Textures:** `tools/phone-debug/subsurface-churn.py`, new, does what Wine's windows do: 2835 pictures of
+  changing size in 114 inner windows, while 16 GPU windows opened and closed. No crash, Lomiri's image
+  memory unchanged, no warning from Mir or qtmir, no GPU fault.
+- **A window that minimizes itself** (`tools/phone-debug/x11-iconify-test.py`): the maintainer brought it back from
+  the app switcher four times. Lomiri kept its process; with the packaged qtmir it aborts at the second
+  return.
+- **Frame rates** as with this port's own files: `es2gears` 84 to 88 fps on Wayland, `glxgears` 117 to 119 on X11.
+- **Found and fixed:** the program that waits for the unlock asked every 5 s and used 8.6 s of processor time in
+  about ten minutes. It now asks once a minute after the first two.
+
+**Still not shown:** a real boot with the unit, and an untouched 24.04-2.x with the real gate. That needs
+another phone: this port's own image has its own copies of these files.
+
+**Not in it yet:** the refresh rate slider in System Settings and its service (G2), and X11 on the GPU (G4).
 
 ## Risks
 

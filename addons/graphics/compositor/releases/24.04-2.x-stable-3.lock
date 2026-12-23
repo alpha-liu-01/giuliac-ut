@@ -1,0 +1,11 @@
+# 24.04-2.x-stable-3, written by release.sh: 'source COMPONENT COMMIT VERSION', 'file COMPONENT SHA-256 PATH'
+source mir-android2-platform 72f96d2 1.8.0~20260320103600.20~72f96d2+ubports24.04.2
+file mir-android2-platform 146cf674cde6fe8590f8150b0f7120a17083e7ef32724be38f7752b30dbdb18b /usr/lib/aarch64-linux-gnu/mir1/server-platform/graphics-android2.so.16
+source mir1 5e637d 1.8.3-0ubports1+0~20260922183534.3+ubports24.04.2~1.gbp5e637d
+file mir1 86fec11056878dfac0e04d69fc0b256d5e5148392cfa82f564fe53b056ffe863 /usr/lib/aarch64-linux-gnu/libmir1server.so.53
+source qtmir 59ab05 0.7.2+0~20261126142233.7+ubports24.04.2~1.gbp59ab05
+file qtmir c313b9fe569da607f227c4d24877388cd1e5a12e8d987a0157ea80e85957817b /usr/lib/aarch64-linux-gnu/qt5/qml/QtMir.0.1/Application/libqtmirapplicationplugin.so
+file qtmir b13606737b2f355680f80f7c6ddb9d9b96e44c0b878a7cca1602dc1935dff808 /usr/lib/aarch64-linux-gnu/libqt5mir1server.so.1
+source qtubuntu b4f0209 0.66~20260611093408.21~b4f0209+ubports24.04.2
+file qtubuntu af0545bad0f3b815f0ce4a419f8e06ea8799a0f910d588b8a8962ca7ac12a372 /usr/lib/aarch64-linux-gnu/qt5/plugins/platforms/libqpa-ubuntumirclient.so
+file qtubuntu 433aff7edaffb80fba89bd67e9c0362d39c765a0c8cea3337b349e79423d17cf /usr/lib/aarch64-linux-gnu/qt6/plugins/platforms/libqpa-ubuntumirclient.so

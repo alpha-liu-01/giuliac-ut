@@ -1,0 +1,105 @@
+From fbe6b81a9c832c3bb97be939b567fa99333eff8b Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 19:00:00 -0500
+Subject: [PATCH] mirserver: don't abort when a window that minimized itself is
+ activated
+
+WrappedWindowManagementPolicy::activate() restores a minimized window to
+the state it had before (ExtraWindowInfo::previousState) and asserted that
+this state is never "minimized". It could be, and Lomiri then aborted with
+the whole session (qtmir is built without QT_NO_DEBUG, as UBports' package
+is, so Q_ASSERT is live). Seen with an X11 game (Aperture Desk Job through
+Xwayland) that iconifies its window whenever it loses focus:
+
+- requestState() saved the current state as the previous one even when
+  the current state was "minimized", so restoring a minimized window made
+  "minimized" the state to restore to next time;
+- a state change the shell did not request (the client minimizing its own
+  window) reaches advise_state_change(), which updated the state but never
+  the previous state.
+
+So after the first restore, the game's next self-minimize left both
+"minimized", and the next activation hit the assert. A window that
+minimized itself before the shell ever set a state would have been
+restored to Mir::UnknownState.
+
+Now neither path records a state the window cannot be restored to
+(minimized, hidden or unknown) as the previous state,
+advise_state_change() records the state a client's own change leaves, and
+activate() restores to Mir::RestoredState, with a warning, if there is
+still nothing else to restore to.
+---
+ .../wrappedwindowmanagementpolicy.cpp         | 36 ++++++++++++++++---
+ 1 file changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp b/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
+index f01384ce..fe5664f2 100644
+--- a/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
++++ b/src/platforms/mirserver/wrappedwindowmanagementpolicy.cpp
+@@ -32,6 +32,15 @@
+ #include <QFileInfo>
+ #include <QTimer>
+ 
++namespace {
++// Whether activating a minimized window may restore it to this state: never to a state that hides
++// it again, nor to one never known.
++bool canRestoreTo(Mir::State state)
++{
++    return state != Mir::MinimizedState && state != Mir::HiddenState && state != Mir::UnknownState;
++}
++} // namespace
++
+ using namespace mir::geometry;
+ 
+ namespace qtmir
+@@ -311,7 +320,14 @@ namespace qtmir
+             // Ignore. That MirWindowState is just a placeholder for a Mir::State value that has no counterpart
+             // in MirWindowState.
+         } else {
+-            extraWinInfo->state = toQtState(state);
++            // A change the shell did not request (a client minimizing or restoring its own window,
++            // as an X11 game iconifying itself when it loses focus): keep the state it leaves as
++            // the one to restore to, as requestState() does for the shell's own changes.
++            const Mir::State newState = toQtState(state);
++            if (newState != extraWinInfo->state && canRestoreTo(extraWinInfo->state)) {
++                extraWinInfo->previousState = extraWinInfo->state;
++            }
++            extraWinInfo->state = newState;
+         }
+ 
+         Q_EMIT d->m_windowModel.windowStateChanged(windowInfo, extraWinInfo->state);
+@@ -658,8 +674,15 @@ void WrappedWindowManagementPolicy::activate(const miral::Window &window)
+             // restore from minimized if needed
+             if (windowInfo.state() == mir_window_state_minimized) {
+                 auto extraInfo = qtmir::getExtraInfo(windowInfo);
+-                Q_ASSERT(extraInfo->previousState != Mir::MinimizedState);
+-                requestState(window, extraInfo->previousState);
++                Mir::State state = extraInfo->previousState;
++                if (!canRestoreTo(state)) {
++                    // Was an assert, which aborted Lomiri with the whole session. Restored is what
++                    // a window gets that never had another state.
++                    qWarning() << "WrappedWindowManagementPolicy::activate: no state to restore the minimized window"
++                               << windowInfo.name().c_str() << "to (previous state" << state << "), restoring it";
++                    state = Mir::RestoredState;
++                }
++                requestState(window, state);
+             }
+         }
+ 
+@@ -724,7 +747,12 @@ void WrappedWindowManagementPolicy::requestState(const miral::Window &window, co
+ 
+         // TODO: What if the window modification fails? Is that possible?
+         //       Assuming here that the state will indeed change
+-        extraWinInfo->previousState = extraWinInfo->state;
++        // Restoring a minimized window must not make "minimized" the state to restore to next time:
++        // a window that then minimizes itself (a client's own request, advise_state_change()) would
++        // have nothing else to go back to.
++        if (canRestoreTo(extraWinInfo->state)) {
++            extraWinInfo->previousState = extraWinInfo->state;
++        }
+         extraWinInfo->state = state;
+ 
+         if (modifications.state() == windowInfo.state()) {
+-- 
+2.53.0
+
