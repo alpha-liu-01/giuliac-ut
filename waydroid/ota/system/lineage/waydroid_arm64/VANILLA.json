@@ -1,0 +1,13 @@
+{
+  "response": [
+    {
+      "datetime": 1798052148,
+      "filename": "lineage-23.2-20261223-arm64-system.zip",
+      "id": "339eb4b11b8c0ba2a4c8cf9f736d6798bebf6977a9cd233b6994209fad6c08fe",
+      "romtype": "VANILLA",
+      "size": 1079107752,
+      "url": "https://github.com/alpha-liu-01/giuliac-ut/releases/download/waydroid-20261223/lineage-23.2-20261223-arm64-system.zip",
+      "version": "20261223"
+    }
+  ]
+}

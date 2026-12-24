@@ -1,0 +1,13 @@
+{
+  "response": [
+    {
+      "datetime": 1798052148,
+      "filename": "lineage-23.2-20261223-arm64-vendor.zip",
+      "id": "47a2628595af92b697d0ef72c204c52c92d1062eaa90ac72f48920bb383915fb",
+      "romtype": "HALIUM",
+      "size": 65504071,
+      "url": "https://github.com/alpha-liu-01/giuliac-ut/releases/download/waydroid-20261223/lineage-23.2-20261223-arm64-vendor.zip",
+      "version": "20261223"
+    }
+  ]
+}
