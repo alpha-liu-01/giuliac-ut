@@ -279,7 +279,7 @@ Each step gets a dated section here. Steps that write to a phone wait for the ma
   qtmir parts.
 - **G5. Release.** Porting guide and `AGENTS.md` (`addons/graphics/docs/porting.md`, `addons/graphics/AGENTS.md`)
   and licences: done 2026-12-22. First installation on an untouched
-  24.04-2.x: the Phone (1), 2026-12-23, X11 included. Open: its own repository, giuliac-ut switches to it.
+  24.04-2.x: the Phone (1), 2026-12-23, X11 included. Its own repository: 2026-12-23. Open: giuliac-ut switches to it.
 
 **W. Android addon**
 
@@ -1073,6 +1073,36 @@ The maintainer decided for own keys before the first release. The release is now
 - **Restarted at 16:04, all of the maintainer's tests passed again.** Android ready in 13 s, one start of its system process, no crash, vibration and
   location connected by themselves, the shared folder in place, the 7 apps there. With this both images have passed on a phone each.
 - The images before are kept in `out/waydroid-images-old-test-keys/`.
+
+### Both addons in repositories of their own, 2026-12-23
+
+At the maintainer's request both addons are released: [ut-graphics-addon](https://github.com/alpha-liu-01/ut-graphics-addon) 0.3.3 and
+[ut-android-addon](https://github.com/alpha-liu-01/ut-android-addon) 0.2.4. Further work on them belongs there. `addons/` here is what
+they were made from.
+
+- **They stand alone.** The Android one also got `patches/waydroid/`, `waydroid-share` and `waydroid-gnss-bridge.py`, which this port's image uses
+  as well: a change to one of these has to be made in both places. The Android image's build stays here.
+- **Licence:** MIT for the maintainer's own files. `compositor`, `refresh-rate` and the build steps came through stone-ut, which is GPL-3.0, but only the
+  maintainer wrote them, so they are MIT as well. Patches keep the licence of the project they change: GPL and LGPL for Mir, Lomiri, qtmir
+  and Waydroid. `compositor/sources.sh` packs the source of the GPL and LGPL libraries, which the release has beside the archive.
+- **Built from the new repositories alone, with empty build folders.** Graphics: every program and library is the same, byte for byte, as in 0.3.2; only texts
+  differ. Android: against 0.2.3, only texts, comments and the image's address differ.
+- **Tests, on stable version 3 and daily:** graphics 109 checks on each, Android 58 on each, and the Android ones for vibration (26) and hardware (17, 1 skipped).
+  0.3.3 and 0.2.4 themselves have not been on a phone.
+- The Android addon has the address of the images' release built in. It was marked as a pre-release until that release was public (next section).
+
+### The Android images are public, 2026-12-24
+
+Published at the maintainer's request, after they made a backup of the signing keys:
+[waydroid-20261223](https://github.com/alpha-liu-01/giuliac-ut/releases/tag/waydroid-20261223), tag on `2e79bbd`, marked as a pre-release. The index files,
+which are what phones read, are in `waydroid/ota/` of this repository (`ae84f91`).
+
+- **The upload.** All six files at once ended in a timeout on the home network (HTTP 408, slow upload). Over a phone's hotspot, one at a time, the two
+  system archives went through on the first try, in 48 and 39 minutes. GitHub cannot resume an upload.
+- **Checked:** GitHub's SHA-256 of all six files against the local ones, before publishing; each index file from outside, with its archive's size
+  (`check.sh`), and its checksum against `SHA256SUMS`. All as they should be.
+- **Not tested:** a phone that gets the images from this address. The tests so far used a download server on the build computer.
+- ut-android-addon 0.2.4 is no longer marked as a pre-release, and the note about the missing image is gone from its text.
 
 ## G1, 2026-12-22: the graphics addon's drivers
 
