@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:55:52 -0500
+Subject: [PATCH] ServiceManagement: return the service manager under its lock
+
+Since "Always re-new ServiceManager", each call of
+defaultServiceManager1_2() sets the shared pointer to nullptr and gets a
+new one, but returned it after the lock was released. A second thread
+could set it to nullptr in between, and the first one got that.
+
+The composer service registers IComposer from its main thread and
+IWaydroidDisplay from hwc_binder_thread at the same time. When the
+second one lost, its thread ended, SurfaceFlinger waited for
+IWaydroidDisplay for good, and Android did not start.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ib07cee2f781d1c637b79e8ab73115f7eeeddf474
+---
+ transport/ServiceManagement.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/transport/ServiceManagement.cpp b/transport/ServiceManagement.cpp
+index 61c8cfe..60add1f 100644
+--- a/transport/ServiceManagement.cpp
++++ b/transport/ServiceManagement.cpp
+@@ -418,9 +418,11 @@ sp<IServiceManager1_2> defaultServiceManager1_2(bool useHostHwBinder) {
+                 sleep(1);
+             }
+         }
+-    }
+ 
+-    return gDefaultServiceManager;
++        // Under the lock: another thread sets it to nullptr first thing, and the caller would get
++        // that. For registerAsService() of two threads it means a service that is never there.
++        return gDefaultServiceManager;
++    }
+ }
+ 
+ static std::vector<std::string> findFiles(const std::string& path, const std::string& prefix,
+-- 
+2.53.0
+

@@ -1089,6 +1089,8 @@ they were made from.
   differ. Android: against 0.2.3, only texts, comments and the image's address differ.
 - **Tests, on stable version 3 and daily:** graphics 109 checks on each, Android 58 on each, and the Android ones for vibration (26) and hardware (17, 1 skipped).
   0.3.3 and 0.2.4 themselves have not been on a phone.
+  Corrected on 2026-12-24: the graphics addon that ran on the Nothing Phone (1) is 0.3.1, not 0.3.2 as the release text said until that day. Compared on the phone, all of its
+  programs and libraries are the same in 0.3.3; only texts differ.
 - The Android addon has the address of the images' release built in. It was marked as a pre-release until that release was public (next section).
 
 ### The Android images are public, 2026-12-24
@@ -1101,8 +1103,67 @@ which are what phones read, are in `waydroid/ota/` of this repository (`ae84f91`
   system archives went through on the first try, in 48 and 39 minutes. GitHub cannot resume an upload.
 - **Checked:** GitHub's SHA-256 of all six files against the local ones, before publishing; each index file from outside, with its archive's size
   (`check.sh`), and its checksum against `SHA256SUMS`. All as they should be.
-- **Not tested:** a phone that gets the images from this address. The tests so far used a download server on the build computer.
 - ut-android-addon 0.2.4 is no longer marked as a pre-release, and the note about the missing image is gone from its text.
+
+**A phone got them from there the same evening:** the Nothing Phone (1), with the public 0.2.4 archive and `install.sh --images ADDRESS`, over 0.2.3 and
+existing Android data.
+
+- The download took two and a half minutes at about 10 MB/s. Both images have the published checksums. Waydroid's update addresses changed from the test server to the
+  public one, and its other settings stayed. Android was ready 20 s after its start.
+- After a restart of the phone all of the maintainer's tests passed. So 0.2.4 has run on a phone now.
+
+**Found in that test: Android's media service can crash on a video's still picture.** `mediaserver` (32-bit) ended once with a null pointer, 69 s after its start. Android
+starts it again by itself, and the maintainer noticed nothing.
+
+- The place, from the build's own symbols (same build ID): `FrameDecoder::handleOutputBufferAsync()`, `FrameDecoder.cpp:818`, `converter.wrap()->data()`.
+  `wrap()` gives nothing if the decoder's picture cannot be used where it lies, for example with too much space between its brightness and colour parts.
+  The two other callers of `wrap()` check for that; this one does not. It is the way thumbnails are made since Android 16's `thumbnail_block_model`.
+- A mistake in Android itself: `main` and `android16-qpr2-release` have the same line on 2026-12-24. The source is the same as in the images before the signing keys.
+- Not known: which video it was, and which decoder. Expected from the code: that thumbnail is missing, and whatever else the service was playing stops.
+- **The fix, 2026-12-25:** `tools/waydroid/patches/generic/frameworks_av/0001`. If `wrap()` gives nothing, the whole stored picture is copied, as the converter's other two
+  users do.
+- **The crash, repeated on purpose with the published image** (Nothing Phone (1), 2026-12-25): `tools/phone-debug/still-test/` makes 27 short test pattern videos and asks
+  Android for a still picture of each, as a gallery does. **17 of the 27 end `mediaserver`**, all at the same place as above: H.264, HEVC, VP9 and MPEG-2, among them 720p, 1080p
+  (lying and upright) and 4K. So on this phone most videos have no thumbnail, and each try interrupts whatever the media service plays. The maintainer's tests had not shown it.
+- **Why some work:** 640x480, 854x480 and 1024x1024 are fine. The phone's decoders round the height up to a multiple of 512 lines, and the colour part
+  comes after that; Android allows for 64. Calculated with 512, this gives the right answer for all nine sizes checked; with 32, for three.
+- Six videos had no picture and no crash: AV1, VP8, H.263 and MPEG-4. The phone's own list has no decoder for them. A gap of its own, open.
+- The four pictures that came are complete. `compare.sh` finds small colour differences in two, as the test videos do not name their colour standard.
+- **First try on the phone:** no crash with any of the 27, and 21 pictures instead of 4; the log has "copied the output, as it cannot be wrapped" 17 times. 20 pictures were right. The
+  video whose visible part starts 32 lines and columns inside the stored picture showed the hidden edge: the first version of the patch copied from the wrong corner. It
+  now copies all of the stored picture and leaves the visible area as the decoder reports it.
+
+**Found in the same test: Android sometimes does not start.** The first start after the swap was not ready after three minutes, and systemd ended it. The next one, with the same
+images, was ready in 25 s.
+
+- Android's own reports from the hang (`data/anr/`): the system waited for SurfaceFlinger, and that for `IWaydroidDisplay`. The composer service, which offers it, was up and connected
+  to Lomiri, but the thread that registers it (`hwc_binder_thread`) was gone: it ends for good if the registration fails.
+- **The cause:** Waydroid's libhidl patch "Always re-new ServiceManager" (`generic/system_libhidl/0004`). Each call sets a shared pointer to nothing and makes a new one under a lock,
+  but returned it after the lock was released. The composer registers two services from two threads at the same time, so one can get nothing. A model of just this
+  locking gives nothing in 2.5 % of the calls of two busy threads, and never if it returns under the lock. The message of the failed registration was not recorded.
+- So it is a matter of chance, and the published images have it too. The fix is `generic/system_libhidl/0009`.
+- `tools/phone-debug/android-start-log.sh` records a start; `android-starts.sh` starts Android several times in a row and says how long each took.
+- **Images with both fixes**, now in `out/waydroid-images/` (arm64_only, build 1798178308) and `out/waydroid-images-waydroid_arm64/` (1798178157), logs
+  `waydroid-23.2-framedecoder3-*.log`. All signed with our keys. Against the published images, these differ: `libstagefright.so`, `libhidlbase.so`, the five APEX modules with a
+  copy of the latter (Bluetooth, media, media codecs, neural networks, NFC) and the `build.prop` files.
+- `waydroid-new-images.sh next FOLDER` puts other images into a running test and keeps Android's data and the way back.
+- **On the Nothing Phone (1), 2026-12-25:** no crash, and all 21 pictures match their videos, the one with the hidden edge too (SSIM of the brightness 0.980 to 1.000). The other 20 are
+  the same, byte for byte, as with the first version of the patch. The first start after the swap took 24 s, and `android-starts.sh` ten more 19 to 21 s each: 11 starts, none
+  stuck. Before, one of nine was. With that rate, 11 good ones in a row happen by luck about one time in four, so this supports the fix and does not prove it.
+- The maintainer's own tests passed there too, with a restart of the phone. Android wrote no report of a crash or a hang from the swap on (`data/anr/`, `data/tombstones/`).
+- **On the Ace 5, 2026-12-25:** the published image does not have the thumbnail crash there: 22 right pictures, no crash, and no picture had to be copied. The new image gives the
+  same 22, byte for byte. Swapped over the existing Android data, all apps there; ten starts in a row, none stuck. Its old hang reports, of 2026-12-10, are other faults
+  (NFC in an early build).
+- Five videos have no picture there: VP8, MPEG-4, H.263 and MPEG-2. The image has ffmpeg's decoders for them and picks these, but no picture comes within 2 s. The Phone (1) has no
+  picture of the first three either, without the wait. Whether such videos play was not tried. Open.
+- The maintainer's own tests passed on the Ace 5 too, with a restart; Android ready in 13 s, no report of a crash or a hang.
+
+### A release with both fixes, prepared 2026-12-25
+
+`out/waydroid-release/` has everything for `waydroid-20261225`, from the very images that ran on the two phones: the archives, the index files, the source list, the texts and the steps
+(`PUBLISH.md`). Checked: each archive's content against the tested image, each index file's checksum, size and address, a later date than the published ones, and the
+version of all 1183 source projects against the tree (48 have patches, as before). The images and files of 2026-12-23 are now in `out/waydroid-images-20261223*/` and
+`out/waydroid-release-20261223/`. Not published yet. `sudo waydroid upgrade` from the public address has not been tried on a phone.
 
 ## G1, 2026-12-22: the graphics addon's drivers
 

@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:47:55 -0500
+Subject: [PATCH] FrameDecoder: copy the output if it cannot be wrapped
+
+In block model mode, handleOutputBufferAsync() takes the data of
+GraphicView2MediaImageConverter::wrap() without a check. wrap() returns
+null if the planes cannot be used where they are, and mediaserver ends
+with a null pointer dereference while it extracts a thumbnail:
+
+  FrameDecoder::handleOutputBufferAsync(int, long long)+928
+  AsyncCodecHandler::onMessageReceived(sp<AMessage> const&)+536
+
+Qualcomm decoders that align the height to 512 lines do this for most
+video sizes: wrap() allows for an alignment to 64. Copy the planes in
+this case, as GraphicBlockBuffer and ConstGraphicBlockBuffer do. The
+copy has the whole picture, with the crop region where the output format
+says it is.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ic0d2dc5e95e080a7e5f28b264a99bb402bdb81a8
+---
+ media/libstagefright/FrameDecoder.cpp | 36 +++++++++++++++++++++++----
+ 1 file changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/media/libstagefright/FrameDecoder.cpp b/media/libstagefright/FrameDecoder.cpp
+index 4bcb961..3dae367 100644
+--- a/media/libstagefright/FrameDecoder.cpp
++++ b/media/libstagefright/FrameDecoder.cpp
+@@ -809,14 +809,40 @@ status_t FrameDecoder::handleOutputBufferAsync(int32_t index, int64_t timeUs) {
+ 
+         std::unique_ptr<const C2GraphicView> view(std::make_unique<const C2GraphicView>(
+             c2buffer->data().graphicBlocks()[0].map().get()));
+-        GraphicView2MediaImageConverter converter(*view, mOutputFormat, false /* copy */);
+-        if (converter.initCheck() != OK) {
+-            ALOGE("Converter init failed: %d", converter.initCheck());
++        auto converter = std::make_unique<GraphicView2MediaImageConverter>(
++                *view, mOutputFormat, false /* copy */);
++        if (converter->initCheck() != OK) {
++            ALOGE("Converter init failed: %d", converter->initCheck());
+             return NO_INIT;
+         }
+ 
+-        uint8_t* frameData = converter.wrap()->data();
+-        sp<ABuffer> imageData = converter.imageData();
++        sp<ABuffer> frameBuffer = converter->wrap();
++        if (frameBuffer == nullptr) {
++            // The planes cannot be used where they are, for example if the chroma plane is too
++            // far behind the luma plane: copy them. All of the picture, not only the crop region,
++            // so that the crop rectangle of the output format stays right.
++            const C2GraphicView whole = view->subView(C2Rect(view->width(), view->height()));
++            converter = std::make_unique<GraphicView2MediaImageConverter>(
++                    whole, mOutputFormat, true /* copy */);
++            if (converter->initCheck() != OK) {
++                ALOGE("Converter init failed: %d", converter->initCheck());
++                return NO_INIT;
++            }
++            frameBuffer = new ABuffer(converter->backBufferSize());
++            if (!converter->setBackBuffer(frameBuffer)) {
++                ALOGE("Converter failed to set back buffer");
++                return NO_MEMORY;
++            }
++            err = converter->copyToMediaImage();
++            if (err != OK) {
++                ALOGE("Converter failed to copy: %d", err);
++                return err;
++            }
++            mOutputFormat->setInt32(KEY_SLICE_HEIGHT, (whole.crop().height + 1) & ~1);
++            ALOGD("copied the output, as it cannot be wrapped");
++        }
++        uint8_t* frameData = frameBuffer->data();
++        sp<ABuffer> imageData = converter->imageData();
+         if (imageData != nullptr) {
+             mOutputFormat->setBuffer("image-data", imageData);
+             MediaImage2 *img = (MediaImage2*) imageData->data();
+-- 
+2.53.0
+

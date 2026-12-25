@@ -1,6 +1,7 @@
 #!/bin/sh
 # Puts other Android images on a phone for a test, with a way back to the images and the data it has:
 #   sudo sh waydroid-new-images.sh begin FOLDER   system.img, vendor.img and SHA256SUMS from FOLDER
+#   sudo sh waydroid-new-images.sh next FOLDER    other images in the same test; Android's data and the way back stay
 #   sudo sh waydroid-new-images.sh back           the images and Android's data from before
 #   sudo sh waydroid-new-images.sh status         which ones are in use
 # Android keeps its data and is updated in place; a copy of the data from before is made first.
@@ -60,6 +61,25 @@ begin)
 	mv "$W/images.new" "$W/images"
 	start
 	echo "To go back: sudo sh $OLD/waydroid-new-images.sh back" ;;
+next)
+	F=${2:?the folder with the new images}
+	for f in system.img vendor.img SHA256SUMS; do [ -f "$F/$f" ] || no "there is no $F/$f"; done
+	[ -d "$OLD/waydroid" ] && [ -d "$W/images.before" ] || no "there is no test yet; first: begin FOLDER"
+	(cd "$F" && sha256sum -c --quiet SHA256SUMS) || no "the images in $F are damaged"
+	need=$(($(du -sk "$F" | cut -f1) + 1048576))
+	[ "$(df -Pk "$W" | awk 'NR==2 { print $4 }')" -gt $need ] || no "not enough space, $((need / 1024)) MB are needed"
+	rm -rf "$W/images.new"
+	mkdir "$W/images.new"
+	cp "$F/system.img" "$F/vendor.img" "$W/images.new/"
+	(cd "$W/images.new" && sha256sum -c --quiet "$F/SHA256SUMS") || no "the images could not be copied"
+	stop
+	tried=$W/images.tried-$(date +%Y%m%d-%H%M%S)
+	mv "$W/images" "$tried"
+	mv "$W/images.new" "$W/images"
+	cp "$0" "$OLD/waydroid-new-images.sh"
+	start
+	echo "The images tried until now: $tried"
+	echo "To go back: sudo sh $OLD/waydroid-new-images.sh back" ;;
 back)
 	[ -d "$OLD/waydroid" ] && [ -d "$W/images.before" ] || no "there is nothing to go back to"
 	[ ! -e "$NEW" ] && [ ! -e "$W/images.tried" ] || no "$NEW or $W/images.tried is there already, from an earlier test"
@@ -74,5 +94,5 @@ back)
 	echo "The images and the data from before are in place. Those of the test: $W/images.tried and $NEW" ;;
 status)
 	[ -d "$W/images.before" ] && echo "in use: the new images; the ones from before are kept" || echo "in use: no test images" ;;
-*) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+*) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
