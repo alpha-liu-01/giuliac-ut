@@ -1181,7 +1181,7 @@ marked as a pre-release, with its index files in `6c2204b`.
   again at its end; without a connection, or when interrupted, it ended before that. The session program then waited for an Android that never came back, and since its service
   (`waydroid-session.service`) still ran, starting it again did nothing. A restart of the phone also clears it. Every phone with the Android addon up to 0.2.4 has this.
 - **The fix**, in two places. `patches/waydroid/0007`: Android starts again however the update ends; if it cannot, the session ends, so that it can be started
-  anew. Waydroid Helper 3.8.4: Start restarts a session that has no Android, and says so if an update is running. In the addon the patch is version 0.2.5, not released.
+  anew. Waydroid Helper 3.8.4: Start restarts a session that has no Android, and says so if an update is running. In the addon the patch is version 0.2.5.
   Checked on the build computer: `tests/test_upgrade.py` of the addon (the published file fails its tests of no connection, an interruption and a failed start), and the installer's 58 checks on
   stable and daily.
 - **On the Ace 5, 09:35:** both installed while the phone was still in that state. One press on Start restarted the session, and Android was ready 13 s later, with the published
@@ -1190,6 +1190,14 @@ marked as a pre-release, with its index files in `6c2204b`.
   download failed with the same error as in the morning, and Android was ready again 12 s later by itself, in the same session. Images and settings unchanged, vibration and location
   connected again, no crash report. A first try with `unshare -n` tested nothing: without the phone's network namespace `lxc-info` does not see the running container, so Android was
   never stopped. An interrupted update was tried only on the build computer.
+- **Published at the maintainer's request:** [ut-android-addon 0.2.5](https://github.com/alpha-liu-01/ut-android-addon/releases/tag/v0.2.5), tag on `377f6c3`, now the latest release. The archive,
+  downloaded again from outside, has the right checksums. The fix is its only program change since 0.2.4. The package itself has not been installed on a phone yet.
+- **The Nothing Phone (1), 10:01:** `sudo waydroid upgrade` from the public address, with addon 0.2.4 and Android stopped. Both images have the published checksums, the settings have the
+  new dates, Android was ready 24 s after its start at 10:10, and the maintainer's tests passed. It had the same images before, too.
+- Addon 0.2.5 was not installed there at the first try: its installer refuses while Android is running (`waydroid session stop` first), and the instructions for the test did not say so.
+- **Addon 0.2.5 on the Nothing Phone (1), 10:23,** over 0.2.4 with Android stopped, from the public archive, then a restart. Android was ready 25 s after its first start. An update made to
+  fail as on the Ace 5 stopped Android at 10:29:59, and it was ready again by itself at 10:30:26. Vibration and location connected again, no report of a crash or a hang since 10:00, and the
+  maintainer noticed nothing wrong. So the public package has run on a phone now.
 - Seen in Android's reports there: its app compiler (`dex2oat64`) gave up twice at 02:08, before the update, on code that one of the maintainer's apps patches by itself. No system
   service was involved.
 
