@@ -1,0 +1,86 @@
+From: alpha-liu-01 <116528196+alpha-liu-01@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:40:00 -0500
+Subject: [PATCH] upgrader: start Android again after a failed update
+
+"waydroid upgrade" stops Android, keeps its session and starts Android
+again at the end. Without a connection, or when it was interrupted, it
+ended before that. The session then waited for an Android that never came
+back, and as its service still ran, starting it again did nothing.
+
+Start Android again however the update ends. If that fails, end the
+session, so that it can be started anew.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/usr/lib/waydroid/tools/actions/upgrader.py
++++ b/usr/lib/waydroid/tools/actions/upgrader.py
+@@ -2,6 +2,9 @@
+ # SPDX-License-Identifier: GPL-3.0-or-later
+ import logging
+ import os
++import signal
++import sys
++from contextlib import suppress
+ from tools import helpers
+ from tools.helpers.version import versiontuple
+ import tools.config
+@@ -31,8 +34,22 @@
+     except Exception as e:
+         logging.debug("Error during migration: %s", e)
+ 
++def restart(args):
++    logging.info("Starting container")
++    try:
++        tools.helpers.ipc.DBusContainerService().Start(args.session)
++    except Exception as e:
++        logging.debug(e)
++        logging.error("Failed to restart container. Please do so manually.")
++        # Left running, it would count as started, and nobody could start Android
++        with suppress(OSError, KeyError, TypeError, ValueError):
++            os.kill(int(args.session["pid"]), signal.SIGUSR1)
++
+ def upgrade(args):
+     get_config(args)
++    # The session waits for its Android, so that has to come back however this ends
++    for sig in (signal.SIGTERM, signal.SIGHUP):
++        signal.signal(sig, lambda *_: sys.exit(1))
+     status = "STOPPED"
+     if os.path.exists(tools.config.defaults["lxc"] + "/waydroid"):
+         status = helpers.lxc.status(args)
+@@ -45,21 +62,18 @@
+         except Exception as e:
+             logging.debug(e)
+             tools.actions.container_manager.stop(args)
+-    migration(args)
+-    helpers.drivers.loadBinderNodes(args)
+-    if not args.offline:
+-        if args.images_path not in tools.config.defaults["preinstalled_images_paths"]:
+-            helpers.images.get(args)
+-        else:
+-            logging.info("Upgrade refused because Waydroid was configured to load pre-installed image from {}.".format(args.images_path))
+-    helpers.drivers.probeAshmemDriver(args)
+-    helpers.lxc.setup_host_perms(args)
+-    helpers.lxc.set_lxc_config(args)
+-    helpers.lxc.make_base_props(args)
+-    if status != "STOPPED":
+-        logging.info("Starting container")
+-        try:
+-            container.Start(args.session)
+-        except Exception as e:
+-            logging.debug(e)
+-            logging.error("Failed to restart container. Please do so manually.")
++    try:
++        migration(args)
++        helpers.drivers.loadBinderNodes(args)
++        if not args.offline:
++            if args.images_path not in tools.config.defaults["preinstalled_images_paths"]:
++                helpers.images.get(args)
++            else:
++                logging.info("Upgrade refused because Waydroid was configured to load pre-installed image from {}.".format(args.images_path))
++        helpers.drivers.probeAshmemDriver(args)
++        helpers.lxc.setup_host_perms(args)
++        helpers.lxc.set_lxc_config(args)
++        helpers.lxc.make_base_props(args)
++    finally:
++        if status != "STOPPED":
++            restart(args)

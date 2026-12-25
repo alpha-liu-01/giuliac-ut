@@ -1163,7 +1163,35 @@ images, was ready in 25 s.
 `out/waydroid-release/` has everything for `waydroid-20261225`, from the very images that ran on the two phones: the archives, the index files, the source list, the texts and the steps
 (`PUBLISH.md`). Checked: each archive's content against the tested image, each index file's checksum, size and address, a later date than the published ones, and the
 version of all 1183 source projects against the tree (48 have patches, as before). The images and files of 2026-12-23 are now in `out/waydroid-images-20261223*/` and
-`out/waydroid-release-20261223/`. Not published yet. `sudo waydroid upgrade` from the public address has not been tried on a phone.
+`out/waydroid-release-20261223/`.
+
+**Published the same day**, at the maintainer's request: [waydroid-20261225](https://github.com/alpha-liu-01/giuliac-ut/releases/tag/waydroid-20261225), tag on `5155e8e`,
+marked as a pre-release, with its index files in `6c2204b`.
+
+- **The upload** took three and a half hours at night on the home network, one file at a time, at 0.1 to 0.25 MB/s. The largest file ended in a timeout after 43 minutes
+  (HTTP 408) and went through on the second try, in 73 minutes.
+- **Checked:** GitHub's SHA-256 of all six files against the local ones, before publishing; from outside, each file's size and each index file (`check.sh`).
+- The text of `waydroid-20261223` now begins with a line that says it is replaced, and why. Its files stay.
+- **The update from the public address, on the Ace 5 the same morning.** The first `sudo waydroid upgrade` failed: `waydroid.cfg` there still had the address of the
+  development server of 2026-12-10 (`http://10.15.19.13:8765`). Only this phone was affected; `INSTALL.md` and the Android addon use the public address.
+- With `system_ota` and `vendor_ota` set to the public address (the old file is kept as `waydroid.cfg.before-20261225`), it went through in 2 min 19 s, about 8 MB/s. Both images have the
+  tested checksums, and Waydroid's settings have the new dates. The phone had the same images before, put there by hand, so this tested the way they arrive and not
+  a change of version. Android's first start after it took 13 s (next points).
+- **Found there: after a failed update Android could not be started again.** Start in Waydroid Helper did nothing. `waydroid upgrade` stops Android, keeps its session program, and starts Android
+  again at its end; without a connection, or when interrupted, it ended before that. The session program then waited for an Android that never came back, and since its service
+  (`waydroid-session.service`) still ran, starting it again did nothing. A restart of the phone also clears it. Every phone with the Android addon up to 0.2.4 has this.
+- **The fix**, in two places. `patches/waydroid/0007`: Android starts again however the update ends; if it cannot, the session ends, so that it can be started
+  anew. Waydroid Helper 3.8.4: Start restarts a session that has no Android, and says so if an update is running. In the addon the patch is version 0.2.5, not released.
+  Checked on the build computer: `tests/test_upgrade.py` of the addon (the published file fails its tests of no connection, an interruption and a failed start), and the installer's 58 checks on
+  stable and daily.
+- **On the Ace 5, 09:35:** both installed while the phone was still in that state. One press on Start restarted the session, and Android was ready 13 s later, with the published
+  images; no report of a crash or a hang, and the maintainer noticed nothing wrong.
+- **A failing update on purpose, 09:41,** with a proxy that does not exist for this one command (`sudo env https_proxy=http://127.0.0.1:9 waydroid upgrade`): Android stopped, the
+  download failed with the same error as in the morning, and Android was ready again 12 s later by itself, in the same session. Images and settings unchanged, vibration and location
+  connected again, no crash report. A first try with `unshare -n` tested nothing: without the phone's network namespace `lxc-info` does not see the running container, so Android was
+  never stopped. An interrupted update was tried only on the build computer.
+- Seen in Android's reports there: its app compiler (`dex2oat64`) gave up twice at 02:08, before the update, on code that one of the maintainer's apps patches by itself. No system
+  service was involved.
 
 ## G1, 2026-12-22: the graphics addon's drivers
 
