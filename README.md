@@ -4,7 +4,7 @@ A port of [Ubuntu Touch](https://ubports.com/) 24.04-2.x to the OnePlus Ace 5 (c
 model PKG110, Snapdragon 8 Gen 3 / SM8650), on Halium 16 with crDroid 12.12's Android 16 vendor
 partitions.
 
-**Status: third public alpha, v0.1.0-alpha.3 (December 2026).** The phone is used daily by its
+**Status: fourth public alpha, v0.1.0-alpha.4 (December 2026).** The phone is used daily by its
 maintainer, and calls, mobile data, Wi-Fi, Bluetooth, cameras, fingerprint unlock and suspend work.
 Expect rough edges, and read [Known limitations](#known-limitations) before installing.
 
@@ -30,6 +30,7 @@ Expect rough edges, and read [Known limitations](#known-limitations) before inst
 | Battery | percentage, charging state, time estimates; deep sleep with the screen off |
 | USB | file transfer with a computer (MTP), while the phone is unlocked; adb in developer mode |
 | Security | AppArmor confinement of apps and services |
+| Android apps | optional, through Waydroid with this port's own Android 16 images: each app in a window of its own, with the phone's GPU, cameras, video hardware, sensors, vibration and GPS |
 
 ## What this port adds to Ubuntu Touch
 
@@ -130,6 +131,25 @@ PC games on Ubuntu Touch), and any other app may use them:
 - **The ringback tone** (what you hear while the other phone rings) stops when the call is
   answered (a one-byte fix to ofono's Qualcomm plugin, `patches/ofono-binder-plugin-ext-qti/`).
 
+### Android apps (Waydroid)
+
+Android itself is a separate download ([INSTALL.md](INSTALL.md#android-apps-waydroid)). What the system
+has for it:
+
+- **A window and an app list entry for each Android app**, upright or in landscape, and Android in a
+  service of its own, so closing a window does not end it (`patches/waydroid/`).
+- **The phone's hardware is found each time Android starts**, so one Android image serves every phone
+  (`addons/android/autoconfig/`).
+- **Android's location from Ubuntu Touch's location service**, with its switch and its permission
+  question (`overlay/.../giuliac/waydroid-gnss-bridge.py`).
+- **Android's vibrations with a strength of their own** (`addons/android/vibration/`).
+- **A folder shared with Android** in the home folder (`overlay/.../giuliac/waydroid-share`).
+- **System Settings > Android** opens
+  [Waydroid Helper](https://github.com/alpha-liu-01/WaydroidHelper), where the options are.
+
+For other phones the same parts are in the
+[Android addon](https://github.com/alpha-liu-01/ut-android-addon).
+
 ### Other improvements
 
 - **Fingerprint unlock with the screen off, with haptic feedback** (`patches/lomiri/` patch 0001).
@@ -157,6 +177,8 @@ PC games on Ubuntu Touch), and any other app may use them:
   ColorOS.
 - No over-the-air updates yet: a new release is installed by flashing (see
   [INSTALL.md](INSTALL.md)).
+- Android apps: no Google apps or services, and no Widevine, so some streaming apps play in low quality
+  or not at all; Android has no Bluetooth or NFC, and its alarms do not wake the phone.
 - The Android system image underneath is Halium's `userdebug` build, as on every Halium port.
 
 ## Building from source

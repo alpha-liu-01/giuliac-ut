@@ -433,3 +433,39 @@ build's own check: no development files.
 - `INSTALL.md` at the tag still names v0.1.0-alpha.2 in its first line, and the README's status
   line too; both name v0.1.0-alpha.3 since, after the tag. The update steps in `INSTALL.md` at the tag
   are already the ones for an update archive.
+
+## v0.1.0-alpha.4, prepared 2026-12-25
+
+The maintainer asked for the next release. Since v0.1.0-alpha.3: Android apps through Waydroid ([stage8-waydroid.md](stage8-waydroid.md),
+[stage9-addons.md](stage9-addons.md)), and `display-config.py` keeps the composer's reply while it reads it. The kernel and `init_boot.img` are v0.1.0-alpha.2's.
+
+### Why a development image first
+
+Waydroid's hook that finds the phone's hardware, the app windows, the shared folder and the vibration bridge have never run from a system image on this phone, only from copies put there by
+hand (`/var/lib/waydroid/giuliac/`, four units in `/etc/systemd/system`, two in `~/.config/systemd/user`). The addon's package has run on the Nothing Phone (1).
+
+Development image `c62eea1d...` (`userdata-ut.img` `381dbed6...`; log `out/build-rootfs-alpha4-devel.log`), from `5028e17`. The one before it, of 2026-12-10, is kept in `out/rootfs-20261210/`.
+
+- **Compared with that one, file by file:** new or changed are Waydroid's tools, `waydroid-autoconfig`, `waydroid-share`, the vibration bridge, their units, the Android page of System
+  Settings, `display-config.py`, and the port's four kernel modules. The modules differ in the commit named in them and in their signature; code, data and symbol checksums are the same.
+- Waydroid's `tools/` folder and `waydroid-session.service` are the same, byte for byte, as in ut-android-addon 0.2.5, and so is the vibration bridge. `waydroid-autoconfig` differs in
+  three comment lines.
+- For the phone: a script that puts the image in place, keeps the old one as `/userdata/ubuntu.img.before`, and moves the hand-made units aside, as they would win over the image's. It can
+  undo all of it. Tried on a made-up folder with the phone's own unit files.
+
+### The boot check (image `c62eea1d...`, 2026-12-25, boot at 10:56)
+
+Put in place with the maintainer's OK, who restarted the phone and ran their tests: all passed. Then read on the phone, at 4 minutes up:
+
+- **Everything runs from the image:** nothing is mounted over Waydroid's `tools/` folder, whose sum is the build's, and all units come from `/usr/lib/systemd`.
+- **Waydroid ran `waydroid-autoconfig` itself,** for the first time on this phone. It found the graphics memory, cameras, IR emitter, vibrator, location and video codecs as before.
+- Android ready 15 s after its start, with the published images of 2026-12-25; location and vibration through their bridges; the shared folder read-only and its Download writable. No report of a
+  crash or a hang.
+- **No failed unit,** the slot marked successful, no new kind of error line: 31 lines, 15 of them from this check's own `lxc-attach` calls (34 and 37 lines in the two boots before).
+- `hci_vhci`, `bluetooth` and `usb_f_mtp` loaded. `ntsync` was not, as the phone has its switch file (`/var/lib/misc/giuliac-ntsync-off`), in earlier boots too.
+- Mobile data was off in Ubuntu Touch, switched off by hand before the update, so this check says nothing about it.
+
+### Documents
+
+`README.md`, `INSTALL.md` and `NOTICE.md` name the new release before its tag this time. `INSTALL.md`'s section on Android is rewritten: a window for each app, no setup assistant, Back, the
+shared folder, the vibration strength, and Waydroid Helper, which needs a public release of its own first: it has none.

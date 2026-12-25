@@ -1,7 +1,6 @@
 # Installing Ubuntu Touch on the OnePlus Ace 5 (giuliac)
 
-Last updated 2026-12-10, for the third public alpha (v0.1.0-alpha.3); the Waydroid section is
-for the next one, v0.1.0-alpha.4.
+Last updated 2026-12-25, for the fourth public alpha (v0.1.0-alpha.4).
 
 > **This erases everything on the phone.** Back up your photos, messages and files first. Installing
 > an alpha release of an unofficial port carries some risk: follow the steps in order, and stop if a
@@ -137,55 +136,60 @@ For ssh over Wi-Fi (key login only; passwords are refused), put your public key 
 
 ## Android apps (Waydroid)
 
-Waydroid runs Android 16 (LineageOS 23.2, without Google's apps) in a window next to Ubuntu
-Touch's apps, for things Ubuntu Touch has no app for, such as navigation and video streaming. It
-needs **release v0.1.0-alpha.4 or later**: Android takes its location from Ubuntu Touch through a
-helper that earlier releases do not have, and without it Android stays on its boot animation.
+Waydroid runs Android 16 (LineageOS 23.2, without Google's apps) next to Ubuntu Touch, for things
+Ubuntu Touch has no app for, such as navigation and video streaming. Each Android app has a window and
+an entry in the app list of its own. It needs **release v0.1.0-alpha.4 or later**: earlier ones lack
+the parts that tell Android about this phone's hardware, and Android does not get past its start.
 
-Use this port's Android images. The images on Waydroid's own servers, which installer apps such as
-Waydroid Helper download, do not start on this phone: its processor runs no 32-bit code, and those
-images need it.
+Use this port's Android images. The images on Waydroid's own servers do not start on this phone: its
+processor runs no 32-bit code, and those images need it.
 
-To install, in a terminal on the phone (the Terminal app, or `adb shell` as above), with about
-3 GB free (the download is about 1 GB):
+You need about 3 GB free; the download is about 1 GB. There are two ways:
 
-```sh
-sudo waydroid init -c https://raw.githubusercontent.com/alpha-liu-01/giuliac-ut/main/waydroid/ota/system -v https://raw.githubusercontent.com/alpha-liu-01/giuliac-ut/main/waydroid/ota/vendor
-```
+- **In a terminal on the phone** (the Terminal app, or `adb shell` as above):
 
-Then open **Waydroid** from the app list. The first start takes about a minute and ends in
-LineageOS's setup. Android's own apps open from Android's window; Waydroid keeps them out of
-Ubuntu Touch's app list.
+  ```sh
+  sudo waydroid init -c https://raw.githubusercontent.com/alpha-liu-01/giuliac-ut/main/waydroid/ota/system -v https://raw.githubusercontent.com/alpha-liu-01/giuliac-ut/main/waydroid/ota/vendor
+  systemctl --user start waydroid-session
+  ```
+
+  The second command starts Android once, which takes up to a minute.
+- **With [Waydroid Helper](https://github.com/alpha-liu-01/WaydroidHelper/releases)**, an app that
+  installs the images and has switches for the options below. Copy its `.click` file to the phone's
+  `/tmp` and install it with
+  `sudo click install --user=phablet --allow-unauthenticated /tmp/<file>.click`. System Settings >
+  Android opens it.
+
+Then **Android Settings** and **Android Browser** are in the app list, and every app you install in
+Android appears there too. Android starts by itself when you open one of them.
 
 What to know:
 
+- **Back** is a short swipe up from the bottom edge. The side edges stay Ubuntu Touch's.
 - **Sound:** Ubuntu Touch's volume controls Android's sound; Android's own volume is fixed at full.
+- **Vibration** has a strength of its own for Android, from 0 to 200 %, in Waydroid Helper's options.
 - **Location** comes from Ubuntu Touch's GPS. With location off in Ubuntu Touch, Android gets none.
 - **Bluetooth and NFC** stay Ubuntu Touch's; Android has neither.
 - **Camera:** one app at a time, Ubuntu Touch's or Android's; the one opened last gets it.
 - **Alarms** set in Android do not wake the phone from sleep.
-- **Closing Waydroid's window** leaves Android running in the background; it does not keep the
-  phone from sleeping. To stop it: `waydroid session stop` (if Ubuntu Touch's camera is in use at
-  that moment, it loses the camera for a few seconds).
-- **Files:** Android's storage is not shown in Ubuntu Touch's apps or over MTP. Copy files in and
-  out with `adb`: in Android, turn on Settings > About phone > Build number (tap it seven times),
-  then System > Developer options > USB debugging. On the phone, run `waydroid adb connect` and
-  tap **Allow** in Android's window. Then, for example:
+- **Closing an app's window** leaves Android running in the background; it does not keep the phone
+  from sleeping. To stop Android: `waydroid session stop`, or Stop in Waydroid Helper (if Ubuntu
+  Touch's camera is in use at that moment, it loses the camera for a few seconds).
+- **Files:** a folder `Android` in your home folder can show Android's storage. You can open and copy
+  everything there, and put files into its `Download` folder. It is off at first; switch it on in
+  Waydroid Helper, or in a terminal, without `sudo`:
 
   ```sh
-  adb -s 192.168.240.112:5555 push ~/Music/song.mp3 /sdcard/Music/
-  adb -s 192.168.240.112:5555 pull /sdcard/DCIM/Camera ~/Pictures/
+  touch ~/.local/share/waydroid/shared-folder     # on
+  rm ~/.local/share/waydroid/shared-folder        # off
   ```
 
-  From a computer, with Ubuntu Touch's developer mode on and the phone connected as above: on the
-  phone `adb -s 192.168.240.112:5555 forward tcp:5556 tcp:5555`, then on the computer
-  `adb forward tcp:5557 tcp:5556` and `adb connect localhost:5557` (Android asks once more, for
-  the computer). `adb -s localhost:5557` then pushes, pulls and installs apps.
-- **Updates:** `sudo waydroid upgrade` downloads newer images when there are any, and restarts
-  Android.
-- **Removing it:** `sudo systemctl stop waydroid-container`, then
-  `sudo sh -c 'rm -r /var/lib/waydroid/*'` (the images and settings; the folder itself is a mount
-  point and stays) and, to delete Android's apps and data too, `rm -r ~/.local/share/waydroid`.
+- **Updates:** `sudo waydroid upgrade`, or Waydroid Helper, downloads newer images when there are any.
+  Your Android apps and data stay.
+- **Removing it:** switch the shared folder off first. Then `waydroid session stop`,
+  `sudo systemctl stop waydroid-container` and `sudo sh -c 'rm -r /var/lib/waydroid/*'` (the images and
+  settings; the folder itself is a mount point and stays) and, to delete Android's apps and data too,
+  `sudo rm -r ~/.local/share/waydroid`.
 
 ## If the phone does not start
 
